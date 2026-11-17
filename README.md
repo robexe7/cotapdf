@@ -33,6 +33,9 @@ target/release/motor capas fichero.pdf
 target/release/motor texto fichero.pdf 12
 target/release/motor buscar fichero.pdf "interest rate swap"
 target/release/motor editar fichero.pdf 11 "texto viejo" "texto nuevo" salida.pdf
+target/release/motor paginas fichero.pdf 3,1,2g90 salida.pdf   # orden, borrar, girar
+target/release/motor extraer fichero.pdf 2,5 salida.pdf
+target/release/motor unir a.pdf b.pdf salida.pdf
 target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
 MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
@@ -118,6 +121,9 @@ cambios sin guardar).
 - [x] **Anotaciones:** se dibujan las de otros programas (apariencia /AP:
       resaltados, notas, sellos, campos rellenados) y se crean resaltados que
       Acrobat y MuPDF reconocen como tales.
+- [x] **Organizar páginas:** desde las miniaturas (selección con Ctrl y
+      Mayús): girar, borrar (Supr), mover arrastrando, insertar otro PDF y
+      extraer a un PDF nuevo y limpio. Todo con deshacer.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, anotaciones.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

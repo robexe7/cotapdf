@@ -1133,7 +1133,29 @@ pub fn draw_toolbar(
 // Miniaturas
 // ----------------------------------------------------------------------
 
-/// Panel de miniaturas de las páginas, a la izquierda.
+/// Botones de la cabecera del panel de miniaturas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbAction {
+    RotateLeft,
+    RotateRight,
+    Delete,
+    Insert,
+    Extract,
+}
+
+impl ThumbAction {
+    fn tip(self) -> &'static str {
+        match self {
+            ThumbAction::RotateLeft => "Girar a la izquierda",
+            ThumbAction::RotateRight => "Girar a la derecha",
+            ThumbAction::Delete => "Borrar páginas (Supr)",
+            ThumbAction::Insert => "Insertar otro PDF detrás",
+            ThumbAction::Extract => "Extraer a un PDF nuevo",
+        }
+    }
+}
+
+/// Panel de miniaturas de las páginas, a la izquierda: navegar y organizar.
 pub struct Thumbs {
     pub open: bool,
     scroll: f32,
@@ -1141,6 +1163,12 @@ pub struct Thumbs {
     last_current: Option<usize>,
     /// Miniaturas ya reducidas: (página, puntero de la vista previa, ancho) → píxeles.
     cache: HashMap<(usize, usize, u32), Arc<(u32, u32, Vec<u32>)>>,
+    /// Páginas seleccionadas para organizar.
+    pub selected: std::collections::BTreeSet<usize>,
+    /// Última página clicada (para seleccionar un rango con Mayús).
+    pub anchor: Option<usize>,
+    /// Arrastrando páginas: hueco donde caerían (0..=n).
+    pub drop_at: Option<usize>,
 }
 
 impl Default for Thumbs {
@@ -1156,6 +1184,9 @@ impl Thumbs {
             scroll: 0.0,
             last_current: None,
             cache: HashMap::new(),
+            selected: Default::default(),
+            anchor: None,
+            drop_at: None,
         }
     }
 
@@ -1167,7 +1198,12 @@ impl Thumbs {
         }
     }
 
-    /// Posición vertical de cada miniatura: (inicio, alto de la imagen).
+    pub fn header_height(scale: f32) -> f32 {
+        40.0 * scale
+    }
+
+    /// Posición vertical de cada miniatura (bajo la cabecera, sin desplazar):
+    /// (inicio, alto de la imagen), y el alto total.
     fn layout(n: usize, aspect: &dyn Fn(usize) -> f32, w: f32, scale: f32) -> (Vec<(f32, f32)>, f32) {
         let pad = 16.0 * scale;
         let label = 22.0 * scale;
@@ -1186,16 +1222,77 @@ impl Thumbs {
         self.scroll = (self.scroll - dy).max(0.0);
     }
 
+    /// Botones de la cabecera: (acción, rectángulo).
+    fn header_buttons(w: f32, scale: f32) -> Vec<(ThumbAction, IRect)> {
+        let hh = Self::header_height(scale) as i32;
+        let acts = [
+            ThumbAction::RotateLeft,
+            ThumbAction::RotateRight,
+            ThumbAction::Delete,
+            ThumbAction::Insert,
+            ThumbAction::Extract,
+        ];
+        let bw = ((w - 8.0 * scale) / acts.len() as f32) as i32;
+        let x0 = (4.0 * scale) as i32;
+        acts.iter()
+            .enumerate()
+            .map(|(i, a)| (*a, (x0 + bw * i as i32, 4, x0 + bw * (i as i32 + 1), hh - 4)))
+            .collect()
+    }
+
+    /// Botón de la cabecera bajo el ratón (coordenadas relativas al panel).
+    pub fn header_hit(&self, x: f32, y: f32, w: f32, scale: f32) -> Option<ThumbAction> {
+        let (x, y) = (x as i32, y as i32);
+        Self::header_buttons(w, scale)
+            .into_iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(a, _)| a)
+    }
+
     /// Página bajo un clic (coordenadas relativas al panel).
     pub fn click(&self, x: f32, y: f32, n: usize, aspect: &dyn Fn(usize) -> f32, w: f32, scale: f32) -> Option<usize> {
+        let hh = Self::header_height(scale);
+        if y < hh {
+            return None;
+        }
         let (pos, _) = Self::layout(n, aspect, w, scale);
-        let yy = y + self.scroll;
+        let yy = y - hh + self.scroll;
         let pad = 16.0 * scale;
         if x < pad * 0.5 || x > w - pad * 0.5 {
             return None;
         }
         pos.iter()
             .position(|&(top, th)| yy >= top - 4.0 && yy <= top + th + 22.0 * scale)
+    }
+
+    /// Hueco (0..=n) donde caerían unas páginas soltadas a la altura `y`.
+    pub fn drop_index(&self, y: f32, n: usize, aspect: &dyn Fn(usize) -> f32, w: f32, scale: f32) -> usize {
+        let hh = Self::header_height(scale);
+        let (pos, _) = Self::layout(n, aspect, w, scale);
+        let yy = y - hh + self.scroll;
+        pos.iter().position(|&(top, th)| yy < top + th / 2.0).unwrap_or(n)
+    }
+
+    /// Clic en una miniatura con las teclas de selección habituales.
+    pub fn select_click(&mut self, page: usize, ctrl: bool, shift: bool) {
+        if shift {
+            let a = self.anchor.unwrap_or(page);
+            if !ctrl {
+                self.selected.clear();
+            }
+            for i in a.min(page)..=a.max(page) {
+                self.selected.insert(i);
+            }
+        } else if ctrl {
+            if !self.selected.remove(&page) {
+                self.selected.insert(page);
+            }
+            self.anchor = Some(page);
+        } else {
+            self.selected.clear();
+            self.selected.insert(page);
+            self.anchor = Some(page);
+        }
     }
 
     /// Dibuja el panel en `cv` (que es solo el panel). `get` da la vista
@@ -1213,81 +1310,175 @@ impl Thumbs {
         scale: f32,
     ) -> (usize, usize) {
         let (w, h) = (cv.w as f32, cv.h as f32);
+        let hh = Self::header_height(scale);
         cv.fill(0, 0, cv.w as i32, cv.h as i32, BG);
         cv.fill(cv.w as i32 - (1.0 * scale).max(1.0) as i32, 0, cv.w as i32, cv.h as i32, EDGE);
-        if n == 0 {
-            return (0, 0);
-        }
-        let (pos, total) = Self::layout(n, aspect, w, scale);
-        // Seguir la página actual cuando cambia (al desplazar el documento).
-        if self.last_current != Some(current) {
-            self.last_current = Some(current);
-            let (top, th) = pos[current.min(n - 1)];
-            if top < self.scroll + 8.0 || top + th + 30.0 * scale > self.scroll + h {
-                self.scroll = top - h / 3.0;
-            }
-        }
-        self.scroll = self.scroll.clamp(0.0, (total - h).max(0.0));
-        let pad = 16.0 * scale;
-        let tw = w - 2.0 * pad;
-        let first = pos.partition_point(|&(top, th)| top + th + 30.0 * scale < self.scroll);
-        let mut last = first;
-        let hover = mouse.and_then(|(mx, my)| self.click(mx, my, n, aspect, w, scale));
-        for (i, &(top, th)) in pos.iter().enumerate().skip(first) {
-            let y = top - self.scroll;
-            if y > h {
-                break;
-            }
-            last = i;
-            let (x0, y0) = (pad, y);
-            // Marco: actual en azul, bajo el ratón en gris claro.
-            let b = (3.0 * scale).max(2.0);
-            if i == current {
-                cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, ACCENT);
-            } else if hover == Some(i) {
-                cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, 0x6A6E76);
-            }
-            cv.fill(x0 as i32, y0 as i32, (x0 + tw) as i32, (y0 + th) as i32, 0xFFFFFF);
-            if let Some(bmp) = get(i) {
-                let dw = tw.round() as u32;
-                let dh = th.round() as u32;
-                let key = (i, Arc::as_ptr(&bmp) as usize, dw);
-                let img = self
-                    .cache
-                    .entry(key)
-                    .or_insert_with(|| Arc::new((dw, dh, downscale(&bmp, dw, dh))))
-                    .clone();
-                let (iw, ih, px) = (&img.0, &img.1, &img.2);
-                for yy in 0..*ih {
-                    let sy = y0 as i32 + yy as i32;
-                    if sy < 0 || sy >= cv.h as i32 {
-                        continue;
-                    }
-                    let row = &px[(yy * iw) as usize..((yy + 1) * iw) as usize];
-                    let dx0 = x0 as usize;
-                    let len = (*iw as usize).min(cv.w.saturating_sub(dx0));
-                    let o = sy as usize * cv.w + dx0;
-                    cv.px[o..o + len].copy_from_slice(&row[..len]);
+        self.selected.retain(|&i| i < n);
+        let mut range = (0, 0);
+        if n > 0 {
+            let (pos, total) = Self::layout(n, aspect, w, scale);
+            let list_h = h - hh;
+            // Seguir la página actual cuando cambia (al desplazar el documento).
+            if self.last_current != Some(current) {
+                self.last_current = Some(current);
+                let (top, th) = pos[current.min(n - 1)];
+                if top < self.scroll + 8.0 || top + th + 30.0 * scale > self.scroll + list_h {
+                    self.scroll = top - list_h / 3.0;
                 }
             }
-            // Número de página.
-            let label = (i + 1).to_string();
-            let size = 12.0 * scale;
-            let lw = text.width(&label, size);
-            text.draw(
-                cv,
-                x0 + tw / 2.0 - lw / 2.0,
-                y0 + th + 16.0 * scale,
-                &label,
-                size,
-                if i == current { TEXT } else { DIM },
-            );
+            self.scroll = self.scroll.clamp(0.0, (total - list_h).max(0.0));
+            let pad = 16.0 * scale;
+            let tw = w - 2.0 * pad;
+            let first = pos.partition_point(|&(top, th)| top + th + 30.0 * scale < self.scroll);
+            let mut last = first;
+            let hover = mouse.and_then(|(mx, my)| self.click(mx, my, n, aspect, w, scale));
+            for (i, &(top, th)) in pos.iter().enumerate().skip(first) {
+                let y = top - self.scroll + hh;
+                if y > h {
+                    break;
+                }
+                last = i;
+                let (x0, y0) = (pad, y);
+                let b = (3.0 * scale).max(2.0);
+                let sel = self.selected.contains(&i);
+                // Fondo de selección; marco azul la actual, gris bajo el ratón.
+                if sel {
+                    cv.fill(
+                        (x0 - 2.0 * b) as i32,
+                        (y0 - 2.0 * b) as i32,
+                        (x0 + tw + 2.0 * b) as i32,
+                        (y0 + th + 22.0 * scale) as i32,
+                        0x34445C,
+                    );
+                }
+                if i == current {
+                    cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, ACCENT);
+                } else if hover == Some(i) {
+                    cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, 0x6A6E76);
+                }
+                cv.fill(x0 as i32, y0 as i32, (x0 + tw) as i32, (y0 + th) as i32, 0xFFFFFF);
+                if let Some(bmp) = get(i) {
+                    let dw = tw.round() as u32;
+                    let dh = th.round() as u32;
+                    let key = (i, Arc::as_ptr(&bmp) as usize, dw);
+                    let img = self
+                        .cache
+                        .entry(key)
+                        .or_insert_with(|| Arc::new((dw, dh, downscale(&bmp, dw, dh))))
+                        .clone();
+                    let (iw, ih, px) = (&img.0, &img.1, &img.2);
+                    for yy in 0..*ih {
+                        let sy = y0 as i32 + yy as i32;
+                        if sy < hh as i32 || sy >= cv.h as i32 {
+                            continue;
+                        }
+                        let row = &px[(yy * iw) as usize..((yy + 1) * iw) as usize];
+                        let dx0 = x0 as usize;
+                        let len = (*iw as usize).min(cv.w.saturating_sub(dx0));
+                        let o = sy as usize * cv.w + dx0;
+                        cv.px[o..o + len].copy_from_slice(&row[..len]);
+                    }
+                }
+                // Número de página.
+                let label = (i + 1).to_string();
+                let size = 12.0 * scale;
+                let lw = text.width(&label, size);
+                text.draw(
+                    cv,
+                    x0 + tw / 2.0 - lw / 2.0,
+                    y0 + th + 16.0 * scale,
+                    &label,
+                    size,
+                    if i == current || sel { TEXT } else { DIM },
+                );
+            }
+            // Línea donde caerían las páginas arrastradas.
+            if let Some(k) = self.drop_at {
+                let y = if k < n {
+                    pos[k].0 - 8.0 * scale
+                } else {
+                    let (top, th) = pos[n - 1];
+                    top + th + 26.0 * scale
+                } - self.scroll
+                    + hh;
+                let t = (3.0 * scale).max(2.0);
+                cv.fill((pad * 0.5) as i32, (y - t / 2.0) as i32, (w - pad * 0.5) as i32, (y + t / 2.0) as i32, ACCENT);
+            }
+            range = (first, last);
+        }
+        // Cabecera (encima de la lista).
+        cv.fill(0, 0, cv.w as i32 - 1, hh as i32, BG);
+        cv.fill(0, hh as i32 - 1, cv.w as i32 - 1, hh as i32, EDGE);
+        let hover_btn = mouse.and_then(|(mx, my)| self.header_hit(mx, my, w, scale));
+        for (a, r) in Self::header_buttons(w, scale) {
+            if hover_btn == Some(a) {
+                cv.fill(r.0 + 1, r.1, r.2 - 1, r.3, if a == ThumbAction::Delete { 0x8A2B2B } else { 0x3A3D43 });
+            }
+            let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+            thumb_icon(cv, a, cx, cy, 8.0 * scale, TEXT);
+        }
+        // Ayuda del botón bajo el ratón.
+        if let Some(a) = hover_btn {
+            let tip = a.tip();
+            let size = 11.5 * scale;
+            let tw = (text.width(tip, size) + 14.0 * scale) as i32;
+            let th = (22.0 * scale) as i32;
+            let tx = ((w as i32 - tw) / 2).max(2);
+            let ty = hh as i32 + (4.0 * scale) as i32;
+            cv.fill(tx, ty, tx + tw, ty + th, 0x101113);
+            text.draw(cv, tx as f32 + 7.0 * scale, ty as f32 + th as f32 / 2.0 + size * 0.36, tip, size, 0xF0F0F0);
         }
         // Que la caché no crezca sin límite.
         if self.cache.len() > 400 {
             self.cache.clear();
         }
-        (first, last)
+        range
+    }
+}
+
+/// Iconos de la cabecera de miniaturas.
+fn thumb_icon(cv: &mut Canvas, a: ThumbAction, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (s / 6.0).max(1.2);
+    match a {
+        ThumbAction::RotateLeft | ThumbAction::RotateRight => {
+            let left = a == ThumbAction::RotateLeft;
+            let r = s * 0.62;
+            let (a0, a1) = if left { (-2.6f32, 1.3f32) } else { (1.84f32, 5.74f32) };
+            cv.poly(&arc_band(cx, cy + s * 0.1, r, t * 1.3, a0, a1), c);
+            let ang = if left { a0 } else { a1 };
+            let (ax, ay) = (cx + r * ang.cos(), cy + s * 0.1 + r * ang.sin());
+            if left {
+                cv.poly(&[(ax - s * 0.55, ay + s * 0.05), (ax + s * 0.35, ay - s * 0.45), (ax + s * 0.25, ay + s * 0.5)], c);
+            } else {
+                cv.poly(&[(ax + s * 0.55, ay + s * 0.05), (ax - s * 0.35, ay - s * 0.45), (ax - s * 0.25, ay + s * 0.5)], c);
+            }
+        }
+        ThumbAction::Delete => {
+            // Papelera.
+            cv.fill((cx - s * 0.8) as i32, (cy - s * 0.6) as i32, (cx + s * 0.8) as i32, (cy - s * 0.6 + t) as i32, c);
+            cv.fill((cx - s * 0.25) as i32, (cy - s * 0.85) as i32, (cx + s * 0.25) as i32, (cy - s * 0.6) as i32, c);
+            frame(cv, cx - s * 0.6, cy - s * 0.45, cx + s * 0.6, cy + s * 0.85, t, c);
+            cv.fill((cx - t / 2.0) as i32, (cy - s * 0.25) as i32, (cx + t / 2.0).ceil() as i32, (cy + s * 0.65) as i32, c);
+        }
+        ThumbAction::Insert => {
+            frame(cv, cx - s * 0.65, cy - s * 0.85, cx + s * 0.65, cy + s * 0.85, t, c);
+            cv.fill((cx - s * 0.35) as i32, (cy - t / 2.0) as i32, (cx + s * 0.35) as i32, (cy + t / 2.0).ceil() as i32, c);
+            cv.fill((cx - t / 2.0) as i32, (cy - s * 0.35) as i32, (cx + t / 2.0).ceil() as i32, (cy + s * 0.35) as i32, c);
+        }
+        ThumbAction::Extract => {
+            frame(cv, cx - s * 0.85, cy - s * 0.55, cx + s * 0.35, cy + s * 0.85, t, c);
+            // Flecha saliendo arriba a la derecha.
+            cv.poly(
+                &[
+                    (cx - s * 0.2 - t * 0.6, cy + s * 0.05 + t * 0.6),
+                    (cx - s * 0.2 + t * 0.6, cy + s * 0.05 - t * 0.6),
+                    (cx + s * 0.55 + t * 0.6, cy - s * 0.7 + t * 0.6),
+                    (cx + s * 0.55 - t * 0.6, cy - s * 0.7 - t * 0.6),
+                ],
+                c,
+            );
+            cv.poly(&[(cx + s * 0.85, cy - s * 0.95), (cx + s * 0.85, cy - s * 0.3), (cx + s * 0.2, cy - s * 0.95)], c);
+        }
     }
 }
 

@@ -21,7 +21,7 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    SelAction, Text, Thumbs, Tool, Toolbar, ToolbarState,
+    SelAction, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -83,6 +83,8 @@ struct App {
     scrollbars: (Option<Scrollbar>, Option<Scrollbar>),
     /// Arrastrando un tirador: (vertical, dónde se cogió).
     drag_scroll: Option<(bool, f64)>,
+    /// Botón pulsado sobre una miniatura (altura del clic): puede ser un arrastre.
+    thumb_press: Option<f64>,
 }
 
 /// Zonas de la ventana: barra arriba, miniaturas a la izquierda, capas a la
@@ -230,6 +232,78 @@ impl App {
     fn over_thumbs(&self) -> bool {
         let z = self.zones();
         self.thumbs.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    /// Páginas sobre las que actúan los botones de miniaturas: las
+    /// seleccionadas o, si no hay, la actual.
+    fn target_pages(&self) -> Vec<usize> {
+        if self.thumbs.selected.is_empty() {
+            self.viewer.as_ref().map(|v| vec![v.current_page()]).unwrap_or_default()
+        } else {
+            self.thumbs.selected.iter().copied().collect()
+        }
+    }
+
+    fn thumb_action(&mut self, a: ThumbAction) {
+        let pages = self.target_pages();
+        let Some(v) = self.viewer.as_mut() else { return };
+        let n = pages.len();
+        let plural = |n: usize| if n == 1 { "página" } else { "páginas" };
+        let msg = match a {
+            ThumbAction::RotateLeft | ThumbAction::RotateRight => {
+                let deg = if a == ThumbAction::RotateRight { 90 } else { -90 };
+                match v.rotate_pages(&pages, deg) {
+                    Ok(()) => format!("{n} {} girada{}. Ctrl+Z deshace", plural(n), if n == 1 { "" } else { "s" }),
+                    Err(e) => format!("No se pudo girar: {e}"),
+                }
+            }
+            ThumbAction::Delete => match v.delete_pages(&pages) {
+                Ok(()) => {
+                    self.thumbs.selected.clear();
+                    format!("{n} {} borrada{}. Ctrl+Z deshace", plural(n), if n == 1 { "" } else { "s" })
+                }
+                Err(e) => format!("No se pudo borrar: {e}"),
+            },
+            ThumbAction::Insert => {
+                let at = pages.iter().max().map(|p| p + 1).unwrap_or(0);
+                match rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+                    None => return,
+                    Some(path) => match v.insert_pdf(&path, at) {
+                        Ok(k) => {
+                            self.thumbs.selected = (at..at + k).collect();
+                            format!("Insertadas {k} {} de {}. Ctrl+Z deshace", plural(k), path.display())
+                        }
+                        Err(e) => format!("No se pudo insertar: {e}"),
+                    },
+                }
+            }
+            ThumbAction::Extract => {
+                let base = self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "documento".into());
+                let name = if n == 1 {
+                    format!("{base} (página {}).pdf", pages[0] + 1)
+                } else {
+                    format!("{base} ({n} páginas).pdf")
+                };
+                let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
+                if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+                    dlg = dlg.set_directory(dir);
+                }
+                match dlg.save_file() {
+                    None => return,
+                    Some(out) => match v.extract_pages(&pages).and_then(|b| std::fs::write(&out, b).map_err(Into::into)) {
+                        Ok(()) => format!("Extraídas {n} {} a {}", plural(n), out.display()),
+                        Err(e) => format!("No se pudo extraer: {e}"),
+                    },
+                }
+            }
+        };
+        *self.status.lock().unwrap() = Some(msg);
+        self.redraw();
     }
 
     /// Acción de un botón de la barra de herramientas.
@@ -509,7 +583,11 @@ impl App {
                 self.goto.clear();
                 self.goto_focus = false;
             }
+            Key::Named(NamedKey::Delete) if self.thumbs.open && !self.thumbs.selected.is_empty() => {
+                self.thumb_action(ThumbAction::Delete);
+            }
             Key::Named(NamedKey::Escape) => {
+                self.thumbs.selected.clear();
                 self.goto.clear();
                 self.goto_focus = false;
                 if let Some(v) = &mut self.viewer {
@@ -932,6 +1010,27 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if self.thumb_press.is_some() => {
+                let start = self.thumb_press.unwrap_or(position.y);
+                self.mouse = position;
+                if (position.y - start).abs() > 6.0 || self.thumbs.drop_at.is_some() {
+                    let z = self.zones();
+                    let scale = self.scale();
+                    if let Some(v) = self.viewer.as_ref() {
+                        let n = v.page_count();
+                        let aspects: Vec<f32> = (0..n).map(|i| v.page_aspect(i)).collect();
+                        let y = (position.y - z.top as f64) as f32;
+                        // Cerca de los bordes, la lista se desplaza sola.
+                        if y < Thumbs::header_height(scale) + 20.0 {
+                            self.thumbs.wheel(12.0);
+                        } else if y > z.vh as f32 - 20.0 {
+                            self.thumbs.wheel(-12.0);
+                        }
+                        self.thumbs.drop_at = Some(self.thumbs.drop_index(y, n, &|i| aspects[i], z.left as f32, scale));
+                    }
+                }
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.drag_scroll.is_some() => {
                 self.mouse = position;
                 let (lx, ly) = self.local();
@@ -1021,23 +1120,47 @@ impl ApplicationHandler<Wake> for App {
                     }
                     return;
                 }
-                // Miniaturas: ir a la página.
+                // Soltar tras arrastrar miniaturas: mover las páginas.
+                if !pressed && button == MouseButton::Left && self.thumb_press.take().is_some() {
+                    if let (Some(k), Some(v)) = (self.thumbs.drop_at.take(), self.viewer.as_mut()) {
+                        let pages: Vec<usize> = self.thumbs.selected.iter().copied().collect();
+                        let msg = match v.move_pages(&pages, k) {
+                            Ok(new) => {
+                                self.thumbs.selected = new.into_iter().collect();
+                                "Páginas movidas. Ctrl+Z deshace".to_string()
+                            }
+                            Err(e) => format!("No se pudo mover: {e}"),
+                        };
+                        *self.status.lock().unwrap() = Some(msg);
+                    }
+                    self.redraw();
+                    return;
+                }
+                // Miniaturas: botones, selección e ir a la página.
                 if left_down && self.over_thumbs() {
                     let z = self.zones();
                     let scale = self.scale();
+                    let (tx, ty) = (self.mouse.x as f32, (self.mouse.y - z.top as f64) as f32);
+                    if let Some(a) = self.thumbs.header_hit(tx, ty, z.left as f32, scale) {
+                        self.thumb_action(a);
+                        return;
+                    }
+                    let ctrl = self.mods.control_key() || self.mods.super_key();
+                    let shift = self.mods.shift_key();
                     if let Some(v) = self.viewer.as_mut() {
                         let n = v.page_count();
                         let aspects: Vec<f32> = (0..n).map(|i| v.page_aspect(i)).collect();
-                        let hit = self.thumbs.click(
-                            self.mouse.x as f32,
-                            (self.mouse.y - z.top as f64) as f32,
-                            n,
-                            &|i| aspects[i],
-                            z.left as f32,
-                            scale,
-                        );
+                        let hit = self.thumbs.click(tx, ty, n, &|i| aspects[i], z.left as f32, scale);
                         if let Some(p) = hit {
-                            v.goto_page(p);
+                            // Pulsar sobre una ya seleccionada (sin teclas) no
+                            // deshace la selección: puede ser el inicio de un arrastre.
+                            if ctrl || shift || !self.thumbs.selected.contains(&p) {
+                                self.thumbs.select_click(p, ctrl, shift);
+                            }
+                            if !ctrl && !shift {
+                                v.goto_page(p);
+                            }
+                            self.thumb_press = Some(self.mouse.y);
                         }
                     }
                     self.redraw();
@@ -1182,6 +1305,7 @@ fn main() {
         goto_focus: false,
         scrollbars: (None, None),
         drag_scroll: None,
+        thumb_press: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

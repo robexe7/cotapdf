@@ -625,8 +625,21 @@ impl Viewer {
                 doc.set_layer_visible(l.id, l.visible);
             }
         }
+        // Si cambian las páginas (organizar, deshacer), se rehace la maquetación.
+        let sizes: Vec<(f64, f64)> = (0..doc.page_count())
+            .map(|i| doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0)))
+            .collect();
+        let relayout = sizes != self.layout.sizes;
         let n2 = self.notify.clone();
         self.engine = Engine::new(doc, Budgets::default(), Box::new(move || n2()));
+        if relayout {
+            let p = self.current_page();
+            self.layout = Layout::new(sizes);
+            self.sizes_rx = None;
+            if !self.layout.is_empty() {
+                self.goto_page(p.min(self.layout.len() - 1));
+            }
+        }
         self.texts = Arc::new(TextCache::new());
         self.page_layers.clear();
         self.selection = None;
@@ -636,6 +649,98 @@ impl Viewer {
             self.search(&q);
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Organizar páginas
+    // ------------------------------------------------------------------
+
+    /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.
+    fn apply_pages(&mut self, bytes: Vec<u8>, focus: usize) -> motor::Result<()> {
+        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.replace_document(bytes)?;
+        self.dirty = true;
+        if !self.layout.is_empty() {
+            self.goto_page(focus.min(self.layout.len() - 1));
+        }
+        Ok(())
+    }
+
+    /// Gira unas páginas `deg` grados (90 = a la derecha).
+    pub fn rotate_pages(&mut self, pages: &[usize], deg: i32) -> motor::Result<()> {
+        let doc = &self.engine.shared.doc;
+        let mut specs = motor::pages::all_pages(doc);
+        for &p in pages {
+            if let Some(s) = specs.get_mut(p) {
+                s.rotate += deg;
+            }
+        }
+        let bytes = motor::pages::rebuild(doc, None, &specs)?;
+        let focus = self.current_page();
+        self.apply_pages(bytes, focus)
+    }
+
+    /// Borra unas páginas (no todas: un PDF necesita al menos una).
+    pub fn delete_pages(&mut self, pages: &[usize]) -> motor::Result<()> {
+        let doc = &self.engine.shared.doc;
+        let gone: std::collections::HashSet<usize> = pages.iter().copied().collect();
+        let specs: Vec<_> = motor::pages::all_pages(doc)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !gone.contains(i))
+            .map(|(_, s)| s)
+            .collect();
+        if specs.is_empty() {
+            return Err(motor::Error::invalid("no se pueden borrar todas las páginas"));
+        }
+        let bytes = motor::pages::rebuild(doc, None, &specs)?;
+        let focus = pages.iter().min().copied().unwrap_or(0);
+        self.apply_pages(bytes, focus)
+    }
+
+    /// Mueve unas páginas al hueco `to` (0..=n). Devuelve sus nuevas posiciones.
+    pub fn move_pages(&mut self, pages: &[usize], to: usize) -> motor::Result<Vec<usize>> {
+        let doc = &self.engine.shared.doc;
+        let n = doc.page_count();
+        let moving: std::collections::BTreeSet<usize> = pages.iter().copied().filter(|&p| p < n).collect();
+        let rest: Vec<usize> = (0..n).filter(|i| !moving.contains(i)).collect();
+        let pos = to.min(n) - moving.iter().filter(|&&p| p < to).count();
+        let mut order: Vec<usize> = rest[..pos].to_vec();
+        order.extend(moving.iter().copied());
+        order.extend_from_slice(&rest[pos..]);
+        if order.iter().copied().eq(0..n) {
+            return Ok(moving.into_iter().collect());
+        }
+        let specs: Vec<_> = order.iter().map(|&i| motor::pages::PageSpec::own(i)).collect();
+        let bytes = motor::pages::rebuild(doc, None, &specs)?;
+        self.apply_pages(bytes, pos)?;
+        Ok((pos..pos + moving.len()).collect())
+    }
+
+    /// Inserta todas las páginas de otro PDF en el hueco `at`. Devuelve cuántas.
+    pub fn insert_pdf(&mut self, path: &Path, at: usize) -> motor::Result<usize> {
+        let other = Document::open(path)?;
+        let doc = &self.engine.shared.doc;
+        let n = doc.page_count();
+        let at = at.min(n);
+        let mut specs: Vec<_> = (0..at).map(motor::pages::PageSpec::own).collect();
+        specs.extend((0..other.page_count()).map(|i| motor::pages::PageSpec {
+            src: motor::pages::PageSrc::Other(i),
+            rotate: 0,
+        }));
+        specs.extend((at..n).map(motor::pages::PageSpec::own));
+        let bytes = motor::pages::rebuild(doc, Some(&other), &specs)?;
+        let count = other.page_count();
+        self.apply_pages(bytes, at)?;
+        Ok(count)
+    }
+
+    /// PDF nuevo con solo estas páginas.
+    pub fn extract_pages(&self, pages: &[usize]) -> motor::Result<Vec<u8>> {
+        motor::pages::extract(&self.engine.shared.doc, pages)
     }
 
     // ------------------------------------------------------------------
