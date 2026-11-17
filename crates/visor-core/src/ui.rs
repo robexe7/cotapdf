@@ -460,12 +460,55 @@ pub fn draw_search_bar(
     area_w: i32,
     query: &str,
     status: &str,
+    mouse: Option<(f64, f64)>,
     scale: f32,
-) {
-    draw_input_bar(cv, text, area_w, query, "Buscar en el documento", status, scale);
+) -> BarHits {
+    draw_input_bar(
+        cv,
+        text,
+        area_w,
+        query,
+        "Buscar en el documento",
+        status,
+        true,
+        mouse,
+        scale,
+    )
+}
+
+/// Botones de la barra de búsqueda / edición.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarButton {
+    Prev,
+    Next,
+    Close,
+}
+
+/// Dónde quedaron la barra y sus botones (para los clics).
+#[derive(Clone, Debug)]
+pub struct BarHits {
+    pub rect: (i32, i32, i32, i32),
+    buttons: Vec<(BarButton, (i32, i32, i32, i32))>,
+}
+
+impl BarHits {
+    pub fn hit(&self, x: f64, y: f64) -> Option<BarButton> {
+        let (x, y) = (x as i32, y as i32);
+        self.buttons
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(b, _)| *b)
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
 }
 
 /// Barra con un campo de texto (búsqueda o edición) arriba a la derecha.
+/// Con `nav`, lleva botones de anterior y siguiente; siempre lleva cerrar.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_input_bar(
     cv: &mut Canvas,
     text: &mut Text,
@@ -473,9 +516,13 @@ pub fn draw_input_bar(
     query: &str,
     placeholder: &str,
     status: &str,
+    nav: bool,
+    mouse: Option<(f64, f64)>,
     scale: f32,
-) {
-    let w = (420.0 * scale) as i32;
+) -> BarHits {
+    let bw = (32.0 * scale) as i32;
+    let nbut = if nav { 3 } else { 1 };
+    let w = (420.0 * scale) as i32 + bw * nbut;
     let h = (40.0 * scale) as i32;
     let m = (12.0 * scale) as i32;
     let x0 = (area_w - w - m).max(0);
@@ -486,7 +533,8 @@ pub fn draw_input_bar(
     let base = y0 as f32 + h as f32 / 2.0 + size * 0.36;
     let pad = 12.0 * scale;
     let sw = text.width(status, 12.5 * scale);
-    let field = w as f32 - pad * 3.0 - sw;
+    let right = (x0 + w - bw * nbut) as f32;
+    let field = right - x0 as f32 - pad * 3.0 - sw;
     let shown = if query.is_empty() {
         None
     } else {
@@ -513,14 +561,45 @@ pub fn draw_input_bar(
         (base + size * 0.2) as i32,
         ACCENT,
     );
-    text.draw(
-        cv,
-        (x0 + w) as f32 - pad - sw,
-        base,
-        status,
-        12.5 * scale,
-        DIM,
-    );
+    text.draw(cv, right - pad - sw, base, status, 12.5 * scale, DIM);
+
+    // Botones: ▲ anterior, ▼ siguiente, ✕ cerrar (dibujados, sin depender de la fuente).
+    let kinds: &[BarButton] = if nav {
+        &[BarButton::Prev, BarButton::Next, BarButton::Close]
+    } else {
+        &[BarButton::Close]
+    };
+    let mut buttons = Vec::new();
+    let sep = (1.0 * scale).max(1.0) as i32;
+    cv.fill(right as i32 - sep, y0 + h / 5, right as i32, y0 + h - h / 5, EDGE);
+    for (i, &k) in kinds.iter().enumerate() {
+        let r = (right as i32 + bw * i as i32, y0, right as i32 + bw * (i as i32 + 1), y0 + h);
+        let over = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+        });
+        if over {
+            cv.fill(r.0, r.1 + 1, r.2, r.3 - 1, if k == BarButton::Close { 0x8A2B2B } else { 0x45484F });
+        }
+        let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+        let s = 5.0 * scale;
+        let col = if over { 0xFFFFFF } else { TEXT };
+        match k {
+            BarButton::Prev => cv.poly(&[(cx - s, cy + s * 0.55), (cx + s, cy + s * 0.55), (cx, cy - s * 0.7)], col),
+            BarButton::Next => cv.poly(&[(cx - s, cy - s * 0.55), (cx + s, cy - s * 0.55), (cx, cy + s * 0.7)], col),
+            BarButton::Close => {
+                let t = 0.9 * scale;
+                let d = s * 0.95;
+                cv.poly(&[(cx - d - t, cy - d + t), (cx - d + t, cy - d - t), (cx + d + t, cy + d - t), (cx + d - t, cy + d + t)], col);
+                cv.poly(&[(cx + d - t, cy - d - t), (cx + d + t, cy - d + t), (cx - d + t, cy + d + t), (cx - d - t, cy + d - t)], col);
+            }
+        }
+        buttons.push((k, r));
+    }
+    BarHits {
+        rect: (x0, y0, x0 + w, y0 + h),
+        buttons,
+    }
 }
 
 // ----------------------------------------------------------------------

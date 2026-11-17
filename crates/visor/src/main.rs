@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_inline_editor, draw_input_bar, draw_search_bar, group_layers, ActionBar, Canvas,
-    LayerPanel, LayerRow, PanelAction, SelAction, Text,
+    draw_inline_editor, draw_input_bar, draw_search_bar, group_layers, ActionBar, BarButton,
+    BarHits, Canvas, LayerPanel, LayerRow, PanelAction, SelAction, Text,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -71,6 +71,8 @@ struct App {
     editing: Option<String>,
     /// Barra flotante sobre la selección (Copiar, Editar, Buscar, Resaltar).
     action_bar: Option<ActionBar>,
+    /// Barra de búsqueda o edición de arriba (con sus botones).
+    top_bar: Option<BarHits>,
 }
 
 impl App {
@@ -613,6 +615,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 let sel_box = self.viewer.as_ref().and_then(|v| v.selection_box());
                 self.action_bar = None;
+                self.top_bar = None;
                 if let (Some(edit), Some(sb), Some(t)) = (&self.editing, sel_box, self.ui_text.as_mut()) {
                     // Edición encima del propio texto.
                     let mut cv = Canvas {
@@ -629,15 +632,17 @@ impl ApplicationHandler<Wake> for App {
                             w: fw,
                             h: fh,
                         };
-                        draw_input_bar(
+                        self.top_bar = Some(draw_input_bar(
                             &mut cv,
                             t,
                             area,
                             edit,
                             "Texto nuevo",
                             "Intro aplica · Esc cancela",
+                            false,
+                            Some((self.mouse.x, self.mouse.y)),
                             scale,
-                        );
+                        ));
                     }
                 } else if self.search_open {
                     if self.ui_text.is_none() {
@@ -664,7 +669,8 @@ impl ApplicationHandler<Wake> for App {
                             w: fw,
                             h: fh,
                         };
-                        draw_search_bar(&mut cv, t, area, &self.query, &status, scale);
+                        let m = Some((self.mouse.x, self.mouse.y));
+                        self.top_bar = Some(draw_search_bar(&mut cv, t, area, &self.query, &status, m, scale));
                     }
                 }
                 // Barra flotante sobre la selección (cuando se ha soltado el ratón).
@@ -729,6 +735,8 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if self.action_bar.as_ref().is_some_and(|b| {
                     b.contains(position.x, position.y) || b.contains(self.mouse.x, self.mouse.y)
+                }) || self.top_bar.as_ref().is_some_and(|b| {
+                    b.contains(position.x, position.y) || b.contains(self.mouse.x, self.mouse.y)
                 }) {
                     self.redraw();
                 }
@@ -776,6 +784,30 @@ impl ApplicationHandler<Wake> for App {
                         self.sel_action(a);
                     }
                     return;
+                }
+                // Botones de la barra de arriba: anterior, siguiente, cerrar.
+                if let Some(tb) = self.top_bar.as_ref().filter(|_| pressed && button == MouseButton::Left) {
+                    if tb.contains(self.mouse.x, self.mouse.y) {
+                        match tb.hit(self.mouse.x, self.mouse.y) {
+                            Some(BarButton::Close) => {
+                                if self.editing.take().is_none() {
+                                    self.search_open = false;
+                                    self.query.clear();
+                                    if let Some(v) = &mut self.viewer {
+                                        v.clear_search();
+                                    }
+                                }
+                            }
+                            Some(b @ (BarButton::Prev | BarButton::Next)) => {
+                                if let Some(v) = &mut self.viewer {
+                                    v.search_step(b == BarButton::Next);
+                                }
+                            }
+                            None => {}
+                        }
+                        self.redraw();
+                        return;
+                    }
                 }
                 // Un clic fuera mientras se edita: se cancela la edición.
                 if pressed && self.editing.is_some() {
@@ -844,6 +876,7 @@ fn main() {
         path: None,
         editing: None,
         action_bar: None,
+        top_bar: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

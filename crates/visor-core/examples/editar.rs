@@ -99,6 +99,15 @@ pub fn capture(v: &mut Viewer, fb: &mut [u32], out: &Path) {
         draw_inline_editor(&mut cv, &mut t, sb, &format!("{text} nuevo"), 1.0);
     }
     save_png(fb, &out.with_extension("editor.png"));
+    // Barra de búsqueda con sus botones (ratón sobre cerrar).
+    settle(v, fb);
+    let mut cv = Canvas { px: fb, w: W as usize, h: H as usize };
+    let hits = visor_core::ui::draw_search_bar(&mut cv, &mut t, W as i32, "interest rate", "3 de 79", None, 1.0);
+    let (cx, cy) = ((hits.rect.2 - 16) as f64, (hits.rect.1 + 20) as f64);
+    let mut cv = Canvas { px: fb, w: W as usize, h: H as usize };
+    visor_core::ui::draw_search_bar(&mut cv, &mut t, W as i32, "interest rate", "3 de 79", Some((cx, cy)), 1.0);
+    assert_eq!(hits.hit(cx, cy), Some(visor_core::ui::BarButton::Close));
+    save_png(fb, &out.with_extension("busqueda.png"));
 }
 
 fn save_png(fb: &[u32], path: &Path) {
