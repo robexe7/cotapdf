@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use super::color::ColorSpace;
+use crate::codec::{ccitt, jbig2};
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::filter;
@@ -17,6 +18,80 @@ pub struct Image {
     pub height: u32,
     /// RGBA sin premultiplicar.
     pub rgba: Vec<u8>,
+    /// Versiones reducidas a la mitad, a la cuarta parte... (mipmaps), para
+    /// pintar suave una imagen que se ve más pequeña que su resolución (un
+    /// escaneo a página completa). Se calculan la primera vez que hacen falta.
+    mips: std::sync::OnceLock<Vec<Level>>,
+}
+
+/// Un nivel reducido de una imagen.
+pub struct Level {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
+        Image {
+            width,
+            height,
+            rgba,
+            mips: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Nivel `n` (1 = mitad, 2 = cuarta parte...). El 0 es la propia imagen.
+    pub fn level(&self, n: usize) -> Option<&Level> {
+        if n == 0 {
+            return None;
+        }
+        let mips = self.mips.get_or_init(|| self.build_mips());
+        mips.get(n - 1).or(mips.last())
+    }
+
+    fn build_mips(&self) -> Vec<Level> {
+        let mut out: Vec<Level> = Vec::new();
+        let (mut w, mut h) = (self.width, self.height);
+        while w > 1 || h > 1 {
+            let (src, sw, sh) = match out.last() {
+                Some(l) => (&l.rgba[..], l.width, l.height),
+                None => (&self.rgba[..], self.width, self.height),
+            };
+            w = sw.div_ceil(2);
+            h = sh.div_ceil(2);
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    // Media 2x2 ponderada por la opacidad (sin halos en bordes transparentes).
+                    let (mut c, mut a, mut n) = ([0u32; 3], 0u32, 0u32);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let (sx, sy) = ((2 * x + dx).min(sw - 1), (2 * y + dy).min(sh - 1));
+                        let i = ((sy * sw + sx) * 4) as usize;
+                        let pa = src[i + 3] as u32;
+                        for k in 0..3 {
+                            c[k] += src[i + k] as u32 * pa;
+                        }
+                        a += pa;
+                        n += 1;
+                    }
+                    let o = ((y * w + x) * 4) as usize;
+                    if a > 0 {
+                        for k in 0..3 {
+                            rgba[o + k] = ((c[k] + a / 2) / a) as u8;
+                        }
+                    }
+                    rgba[o + 3] = ((a + n / 2) / n) as u8;
+                }
+            }
+            out.push(Level {
+                width: w,
+                height: h,
+                rgba,
+            });
+        }
+        out
+    }
 }
 
 fn last_filter(d: &Dict) -> Option<Vec<u8>> {
@@ -50,12 +125,77 @@ fn samples(doc: &Document, s: &Stream) -> Result<(Vec<u8>, Option<(usize, usize,
             let (data, w, h, n) = decode_jpeg(&raw)?;
             Ok((data, Some((w, h, n))))
         }
+        Some(f) if f == b"CCITTFaxDecode" || f == b"CCF" => {
+            let raw = doc.decode_stream(s)?;
+            let p = last_parms(doc, &s.dict);
+            let int = |k: &[u8]| p.as_ref().and_then(|d| d.get_int(k));
+            let flag = |k: &[u8], def: bool| {
+                p.as_ref()
+                    .and_then(|d| d.get(k))
+                    .and_then(|o| o.as_bool())
+                    .unwrap_or(def)
+            };
+            let height = s.dict.get_int(b"Height").unwrap_or(0).max(0) as usize;
+            let params = ccitt::Params {
+                k: int(b"K").unwrap_or(0),
+                columns: int(b"Columns").unwrap_or(1728).clamp(1, 1 << 16) as usize,
+                rows: match int(b"Rows") {
+                    Some(r) if r > 0 => r as usize,
+                    _ => height,
+                },
+                end_of_block: flag(b"EndOfBlock", true),
+                byte_align: flag(b"EncodedByteAlign", false),
+                black_is_1: flag(b"BlackIs1", false),
+            };
+            let data = ccitt::decode(&raw, &params);
+            let w = s.dict.get_int(b"Width").unwrap_or(0).max(0) as usize;
+            Ok((repack(data, params.columns, w), None))
+        }
+        Some(f) if f == b"JBIG2Decode" => {
+            let raw = doc.decode_stream(s)?;
+            let globals = last_parms(doc, &s.dict)
+                .and_then(|p| p.get(b"JBIG2Globals").cloned())
+                .and_then(|g| doc.resolve(&g).ok().map(|o| (*o).clone()))
+                .and_then(|g| g.as_stream().and_then(|gs| doc.decode_stream(gs).ok()));
+            let (jw, _, data) =
+                jbig2::decode(&raw, globals.as_deref()).map_err(Error::invalid)?;
+            let w = s.dict.get_int(b"Width").unwrap_or(0).max(0) as usize;
+            Ok((repack(data, jw, w), None))
+        }
         Some(f) if filter::is_image_filter(&f) => Err(Error::Unsupported(format!(
             "imagen {}",
             String::from_utf8_lossy(&f)
         ))),
         _ => Ok((doc.decode_stream(s)?, None)),
     }
+}
+
+/// `/DecodeParms` del último filtro (el de imagen), ya resuelto.
+fn last_parms(doc: &Document, d: &Dict) -> Option<Dict> {
+    let p = doc.resolve(d.get(b"DecodeParms").or_else(|| d.get(b"DP"))?).ok()?;
+    let last = match &*p {
+        Object::Array(a) => a.last()?.clone(),
+        o => o.clone(),
+    };
+    doc.resolve(&last).ok()?.as_dict().cloned()
+}
+
+/// Reempaqueta filas de 1 bit de `from` columnas a `to` columnas (si el
+/// diccionario y los datos no coinciden).
+fn repack(data: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
+    if from == to || to == 0 || from == 0 {
+        return data;
+    }
+    let (fs, ts) = (from.div_ceil(8), to.div_ceil(8));
+    let rows = data.len() / fs;
+    let mut out = vec![0xFFu8; rows * ts];
+    for r in 0..rows {
+        let src = &data[r * fs..(r + 1) * fs];
+        let dst = &mut out[r * ts..(r + 1) * ts];
+        let n = fs.min(ts);
+        dst[..n].copy_from_slice(&src[..n]);
+    }
+    out
 }
 
 /// ¿Lleva el JPEG la marca APP14 de Adobe? (sus CMYK van invertidos)
@@ -166,11 +306,7 @@ pub fn decode(
                 rgba[o + 3] = if paint { 255 } else { 0 };
             }
         }
-        return Ok(Arc::new(Image {
-            width: ow as u32,
-            height: oh as u32,
-            rgba,
-        }));
+        return Ok(Arc::new(Image::new(ow as u32, oh as u32, rgba)));
     }
 
     let mut cs = match d.get(b"ColorSpace").or_else(|| d.get(b"CS")) {
@@ -268,11 +404,7 @@ pub fn decode(
         }
     }
 
-    Ok(Arc::new(Image {
-        width: ow as u32,
-        height: oh as u32,
-        rgba,
-    }))
+    Ok(Arc::new(Image::new(ow as u32, oh as u32, rgba)))
 }
 
 /// Decodifica una imagen de un canal (máscaras) como (ancho, alto, valores 0..255).

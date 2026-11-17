@@ -914,11 +914,7 @@ impl<'d> Interpreter<'d> {
             item: self.list.items.len(),
         });
         self.list.items.push(Item::Image {
-            image: Arc::new(image::Image {
-                width: 0,
-                height: 0,
-                rgba: Vec::new(),
-            }),
+            image: Arc::new(image::Image::new(0, 0, Vec::new())),
             matrix: m,
             alpha: self.gs.fill_alpha,
             bbox,

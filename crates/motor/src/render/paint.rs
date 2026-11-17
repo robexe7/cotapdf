@@ -273,6 +273,70 @@ fn draw_image(pix: &mut Pixmap, img: &super::image::Image, m: &Matrix, alpha: f3
     let a = (alpha * 255.0) as u32;
     let pw = pix.width;
     let mask = clip.mask.as_deref();
+    // Píxeles de imagen por píxel de pantalla. Si la imagen se ve más pequeña
+    // que su resolución, se muestrea un nivel reducido con interpolación
+    // bilineal: un escaneo a página completa se ve suave y legible en vez de
+    // pixelado (y sin parpadeos al cambiar de zoom).
+    let rx = ((inv.a * iw).powi(2) + (inv.b * ih).powi(2)).sqrt();
+    let ry = ((inv.c * iw).powi(2) + (inv.d * ih).powi(2)).sqrt();
+    let ratio = rx.max(ry);
+    if ratio > 1.0 {
+        let lvl = ratio.log2().floor().max(0.0) as usize;
+        let (lw, lh, data) = match img.level(lvl) {
+            Some(l) => (l.width, l.height, &l.rgba[..]),
+            None => (img.width, img.height, &img.rgba[..]),
+        };
+        let (fw, fh) = (lw as f32, lh as f32);
+        let (mx, my) = (lw as i32 - 1, lh as i32 - 1);
+        for y in y0..y1 {
+            let py = y as f64 + 0.5;
+            for x in x0..x1 {
+                let (u, v) = inv.apply(x as f64 + 0.5, py);
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    continue;
+                }
+                let fx = u as f32 * fw - 0.5;
+                let fy = (1.0 - v as f32) * fh - 0.5;
+                let (bx, by) = (fx.floor(), fy.floor());
+                let (tx, ty) = (fx - bx, fy - by);
+                let (bx, by) = (bx as i32, by as i32);
+                let mut c = [0f32; 3];
+                let mut sa = 0f32;
+                for (dx, dy, wgt) in [
+                    (0, 0, (1.0 - tx) * (1.0 - ty)),
+                    (1, 0, tx * (1.0 - ty)),
+                    (0, 1, (1.0 - tx) * ty),
+                    (1, 1, tx * ty),
+                ] {
+                    let sx = (bx + dx).clamp(0, mx) as usize;
+                    let sy = (by + dy).clamp(0, my) as usize;
+                    let i = (sy * lw as usize + sx) * 4;
+                    let wa = wgt * data[i + 3] as f32;
+                    c[0] += wa * data[i] as f32;
+                    c[1] += wa * data[i + 1] as f32;
+                    c[2] += wa * data[i + 2] as f32;
+                    sa += wa;
+                }
+                if sa <= 0.0 {
+                    continue;
+                }
+                let mut k = (sa + 0.5) as u32 * a;
+                if let Some(mk) = mask {
+                    k = k * mk.data[(y * pw + x) as usize] as u32 / 255;
+                }
+                if k == 0 {
+                    continue;
+                }
+                let col = [
+                    (c[0] / sa + 0.5) as u8,
+                    (c[1] / sa + 0.5) as u8,
+                    (c[2] / sa + 0.5) as u8,
+                ];
+                pix.blend_pixel(x, y, col, k.min(65025));
+            }
+        }
+        return;
+    }
     for y in y0..y1 {
         let py = y as f64 + 0.5;
         for x in x0..x1 {
