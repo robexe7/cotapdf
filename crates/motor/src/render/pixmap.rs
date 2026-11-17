@@ -5,7 +5,8 @@ use std::io::Write;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 
-/// Imagen RGBA de 8 bits (opaca: el fondo de la página es blanco).
+/// Imagen RGBA de 8 bits con alfa premultiplicado. La página es opaca (fondo
+/// blanco); las capas de los grupos de transparencia empiezan transparentes.
 #[derive(Clone)]
 pub struct Pixmap {
     pub width: u32,
@@ -20,6 +21,15 @@ impl Pixmap {
             width,
             height,
             data: vec![255u8; width as usize * height as usize * 4],
+        }
+    }
+
+    /// Lienzo totalmente transparente (capas de grupos de transparencia).
+    pub fn transparent(width: u32, height: u32) -> Pixmap {
+        Pixmap {
+            width,
+            height,
+            data: vec![0u8; width as usize * height as usize * 4],
         }
     }
 
@@ -50,14 +60,19 @@ impl Pixmap {
                 continue;
             }
             // k está en 0..=255*255
-            let p = &mut px[i * 4..i * 4 + 3];
+            let p = &mut px[i * 4..i * 4 + 4];
             if k >= 255 * 255 {
-                p.copy_from_slice(&color);
+                p[..3].copy_from_slice(&color);
+                p[3] = 255;
             } else {
                 for c in 0..3 {
                     let d = p[c] as u32;
                     let s = color[c] as u32;
                     p[c] = ((s * k + d * (65025 - k) + 32512) / 65025) as u8;
+                }
+                // En la página (opaca) el alfa ya es 255 y no cambia.
+                if p[3] != 255 {
+                    p[3] = ((255 * k + p[3] as u32 * (65025 - k) + 32512) / 65025) as u8;
                 }
             }
         }
@@ -67,11 +82,14 @@ impl Pixmap {
     #[inline]
     pub fn blend_pixel(&mut self, x: u32, y: u32, color: [u8; 3], k: u32) {
         let i = (y as usize * self.width as usize + x as usize) * 4;
-        let p = &mut self.data[i..i + 3];
+        let p = &mut self.data[i..i + 4];
         for c in 0..3 {
             let d = p[c] as u32;
             let s = color[c] as u32;
             p[c] = ((s * k + d * (65025 - k) + 32512) / 65025) as u8;
+        }
+        if p[3] != 255 {
+            p[3] = ((255 * k + p[3] as u32 * (65025 - k) + 32512) / 65025) as u8;
         }
     }
 

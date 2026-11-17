@@ -11,6 +11,7 @@ use std::sync::Arc;
 use super::geom::{BBox, Matrix, Pt, Seg};
 use super::image::Image;
 use super::shading::{Shading, Tiling};
+use super::transparency::{Blend, SoftMask};
 use super::stroke::{Cap, Join};
 
 /// Trazado guardado en la arena de la display list.
@@ -125,6 +126,16 @@ pub enum Item {
         alpha: f32,
         bbox: BBox,
     },
+    /// Abre un grupo de transparencia: lo que sigue se pinta en una capa
+    /// aparte y al cerrarlo se compone con opacidad, máscara suave y modo
+    /// de fusión.
+    PushGroup {
+        bbox: BBox,
+        alpha: f32,
+        blend: Blend,
+        smask: Option<Arc<SoftMask>>,
+    },
+    PopGroup,
     PushClip {
         path: PathRef,
         even_odd: bool,
@@ -205,7 +216,7 @@ impl DisplayList {
                 Item::Stroke { .. } => s += 1,
                 Item::Image { .. } => i += 1,
                 Item::PushClip { .. } => c += 1,
-                Item::PopClip => {}
+                Item::PopClip | Item::PushGroup { .. } | Item::PopGroup => {}
             }
         }
         (f, s, i, c)

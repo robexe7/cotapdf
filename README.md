@@ -77,8 +77,11 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
       (mipmaps), degradados de los 7 tipos (función, axial, radial, mallas de
       triángulos, parches de Coons y tensoriales), patrones de degradado y de
       mosaico, funciones PDF muestreadas de N entradas y PostScript.
-- [ ] **Compatibilidad 3:** máscaras suaves, modos de fusión, grupos de
-      transparencia, Type3, JPEG2000, CMaps predefinidos (CJK sin incrustar).
+- [x] **Transparencias:** grupos de transparencia (capas con alfa
+      premultiplicado), máscaras suaves de luminosidad y de alfa (con /BC y
+      /TR), los 16 modos de fusión.
+- [ ] **Compatibilidad 3:** grupos knockout y no aislados con fusión, Type3,
+      JPEG2000, CMaps predefinidos (CJK sin incrustar).
 - [x] **Fase 1c. Visor (base):** núcleo portable, mosaicos con caché LRU por
       zoom, trabajadores con prioridad y cancelación, capas de respaldo (vista
       previa y zoom anterior) para que el zoom nunca se pare, recortes

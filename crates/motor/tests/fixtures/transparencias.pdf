@@ -1,0 +1,106 @@
+%PDF-1.7
+1 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> /Resources << /Shading << /S << /ShadingType 2 /ColorSpace /DeviceGray /Coords [10 0 90 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> /Extend [true true] >> >> >> /Length 5 >>
+stream
+/S sh
+endstream
+endobj
+2 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >> /Resources << /ExtGState << /H << /ca 0.4 >> >> >> /Length 67 >>
+stream
+/H gs 0 0 0 rg 20 50 m 50 95 l 80 50 l h f 1 0 0 rg 0 0 100 30 re f
+endstream
+endobj
+3 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceGray >> /Length 21 >>
+stream
+0.25 g 0 0 50 45 re f
+endstream
+endobj
+4 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 50 100] /Group << /S /Transparency >> /Length 50 >>
+stream
+1 0 0 rg 5 20 30 40 re f 0 0 1 rg 15 40 30 40 re f
+endstream
+endobj
+5 0 obj
+<< /Type /Catalog /Pages 6 0 R >>
+endobj
+6 0 obj
+<< /Type /Pages /Kids [8 0 R 10 0 R 12 0 R 14 0 R] /Count 4 >>
+endobj
+7 0 obj
+<<  /Length 1225 >>
+stream
+1 0.5 0 rg 0 0 50 100 re f 0.2 0.4 0.8 rg 50 0 50 100 re f
+q /B0 gs 0.3 0.8 0.5 rg 2 2 20 20 re f 0.9 0.1 0.6 rg 14 14 8 8 re f Q
+q /B1 gs 0.3 0.8 0.5 rg 27 2 20 20 re f 0.9 0.1 0.6 rg 39 14 8 8 re f Q
+q /B2 gs 0.3 0.8 0.5 rg 52 2 20 20 re f 0.9 0.1 0.6 rg 64 14 8 8 re f Q
+q /B3 gs 0.3 0.8 0.5 rg 77 2 20 20 re f 0.9 0.1 0.6 rg 89 14 8 8 re f Q
+q /B4 gs 0.3 0.8 0.5 rg 2 27 20 20 re f 0.9 0.1 0.6 rg 14 39 8 8 re f Q
+q /B5 gs 0.3 0.8 0.5 rg 27 27 20 20 re f 0.9 0.1 0.6 rg 39 39 8 8 re f Q
+q /B6 gs 0.3 0.8 0.5 rg 52 27 20 20 re f 0.9 0.1 0.6 rg 64 39 8 8 re f Q
+q /B7 gs 0.3 0.8 0.5 rg 77 27 20 20 re f 0.9 0.1 0.6 rg 89 39 8 8 re f Q
+q /B8 gs 0.3 0.8 0.5 rg 2 52 20 20 re f 0.9 0.1 0.6 rg 14 64 8 8 re f Q
+q /B9 gs 0.3 0.8 0.5 rg 27 52 20 20 re f 0.9 0.1 0.6 rg 39 64 8 8 re f Q
+q /B10 gs 0.3 0.8 0.5 rg 52 52 20 20 re f 0.9 0.1 0.6 rg 64 64 8 8 re f Q
+q /B11 gs 0.3 0.8 0.5 rg 77 52 20 20 re f 0.9 0.1 0.6 rg 89 64 8 8 re f Q
+q /B12 gs 0.3 0.8 0.5 rg 2 77 20 20 re f 0.9 0.1 0.6 rg 14 89 8 8 re f Q
+q /B13 gs 0.3 0.8 0.5 rg 27 77 20 20 re f 0.9 0.1 0.6 rg 39 89 8 8 re f Q
+q /B14 gs 0.3 0.8 0.5 rg 52 77 20 20 re f 0.9 0.1 0.6 rg 64 89 8 8 re f Q
+q /B15 gs 0.3 0.8 0.5 rg 77 77 20 20 re f 0.9 0.1 0.6 rg 89 89 8 8 re f Q
+
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /B0 << /BM /Normal >> /B1 << /BM /Multiply >> /B2 << /BM /Screen >> /B3 << /BM /Overlay >> /B4 << /BM /Darken >> /B5 << /BM /Lighten >> /B6 << /BM /ColorDodge >> /B7 << /BM /ColorBurn >> /B8 << /BM /HardLight >> /B9 << /BM /SoftLight >> /B10 << /BM /Difference >> /B11 << /BM /Exclusion >> /B12 << /BM /Hue >> /B13 << /BM /Saturation >> /B14 << /BM /Color >> /B15 << /BM /Luminosity >> >> >> /Contents 7 0 R >>
+endobj
+9 0 obj
+<<  /Length 102 >>
+stream
+0 0 1 rg 0 0 100 100 re f 1 1 0 rg 0 0 50 50 re f 50 50 50 50 re f q /M gs 1 0 0 rg 10 10 80 80 re f Q
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /M << /SMask << /S /Luminosity /G 1 0 R >> >> >> >> /Contents 9 0 R >>
+endobj
+11 0 obj
+<<  /Length 107 >>
+stream
+0.9 0.9 0.9 rg 0 0 100 100 re f q /A gs 0 0.5 1 rg 0 0 100 100 re f Q q /L gs 0.6 0 0.6 rg 5 5 90 40 re f Q
+endstream
+endobj
+12 0 obj
+<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /A << /SMask << /S /Alpha /G 2 0 R >> >> /L << /SMask << /S /Luminosity /G 3 0 R /BC [1] /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >> >> >> >> >> /Contents 11 0 R >>
+endobj
+13 0 obj
+<<  /Length 120 >>
+stream
+0 0.6 0 rg 0 45 100 10 re f q /T gs /F Do Q q /T gs 1 0 0 1 50 0 cm 1 0 0 rg 5 20 30 40 re f 0 0 1 rg 15 40 30 40 re f Q
+endstream
+endobj
+14 0 obj
+<< /Type /Page /Parent 6 0 R /MediaBox [0 0 100 100] /Resources << /ExtGState << /T << /ca 0.5 >> >> /XObject << /F 4 0 R >> >> /Contents 13 0 R >>
+endobj
+xref
+0 15
+0000000000 65535 f
+0000000009 00000 n
+0000000346 00000 n
+0000000594 00000 n
+0000000761 00000 n
+0000000940 00000 n
+0000000989 00000 n
+0000001067 00000 n
+0000002345 00000 n
+0000002852 00000 n
+0000003006 00000 n
+0000003174 00000 n
+0000003334 00000 n
+0000003613 00000 n
+0000003786 00000 n
+trailer
+<< /Size 15 /Root 5 0 R >>
+startxref
+3950
+%%EOF

@@ -9,6 +9,7 @@ use super::geom::{axis_rect, flatten, BBox, Matrix, Polylines};
 use super::pixmap::{Mask, Pixmap};
 use super::raster::Rasterizer;
 use super::shading;
+use super::transparency;
 use super::stroke::{self, StrokeParams, Stroker};
 use crate::document::Page;
 
@@ -32,6 +33,16 @@ pub fn page_matrix(page: &Page, zoom: f64) -> (Matrix, u32, u32) {
         (pw * zoom).ceil().max(1.0) as u32,
         (ph * zoom).ceil().max(1.0) as u32,
     )
+}
+
+/// Capa de un grupo de transparencia abierto.
+struct Layer {
+    pix: Pixmap,
+    /// Zona del mosaico que ocupa el grupo.
+    rect: [u32; 4],
+    alpha: f32,
+    blend: transparency::Blend,
+    smask: Option<Arc<transparency::SoftMask>>,
 }
 
 /// Recorte activo: un rectángulo de píxeles (casi siempre basta: en planos CAD
@@ -95,8 +106,8 @@ fn blend(pix: &mut Pixmap, clip: &Clip, y: u32, x: u32, c: &[u8], color: [u8; 3]
 
 /// Pinta `list` en `pix`. `m` lleva de coordenadas de página a píxeles de `pix`
 /// (para un mosaico basta con añadir la traslación al origen del mosaico).
-pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
-    let (w, h) = (pix.width, pix.height);
+pub fn paint(list: &DisplayList, m: &Matrix, base: &mut Pixmap) {
+    let (w, h) = (base.width, base.height);
     let scale = m.expansion() as f32;
     let mut ras = Rasterizer::new(w, h);
     let mut lines = Polylines::default();
@@ -111,14 +122,19 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
         mask: None,
     };
     let mut clips: Vec<Clip> = Vec::new();
-    // >0: dentro de un recorte vacío en este mosaico; se salta todo hasta su cierre.
+    // >0: dentro de un recorte vacío (o de un grupo invisible) en este
+    // mosaico; se salta todo hasta su cierre.
     let mut skip = 0usize;
+    // Grupos de transparencia abiertos: cada uno pinta en su propia capa.
+    let mut layers: Vec<Layer> = Vec::new();
+    let mut pool: Vec<Pixmap> = Vec::new();
+    let mut masks = transparency::MaskCache::default();
 
     for item in &list.items {
         if skip > 0 {
             match item {
-                Item::PushClip { .. } => skip += 1,
-                Item::PopClip => skip -= 1,
+                Item::PushClip { .. } | Item::PushGroup { .. } => skip += 1,
+                Item::PopClip | Item::PopGroup => skip -= 1,
                 _ => {}
             }
             continue;
@@ -126,6 +142,47 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
         let clip = clips.last().unwrap_or(&full).clone();
         let view = clip.bbox();
         match item {
+            Item::PushGroup {
+                bbox,
+                alpha,
+                blend,
+                smask,
+            } => {
+                let r = clip.intersect(&bbox.transform(m).expand(2.0));
+                if r.is_empty() || *alpha <= 0.0 {
+                    skip = 1;
+                    continue;
+                }
+                let mut layer = pool.pop().unwrap_or_else(|| Pixmap::transparent(w, h));
+                transparency::clear(&mut layer, [r.x0, r.y0, r.x1, r.y1]);
+                layers.push(Layer {
+                    pix: layer,
+                    rect: [r.x0, r.y0, r.x1, r.y1],
+                    alpha: *alpha,
+                    blend: *blend,
+                    smask: smask.clone(),
+                });
+                continue;
+            }
+            Item::PopGroup => {
+                let Some(l) = layers.pop() else { continue };
+                let mask = l.smask.as_ref().map(|sm| masks.get(sm, m, w, h));
+                let dst = match layers.last_mut() {
+                    Some(p) => &mut p.pix,
+                    None => &mut *base,
+                };
+                transparency::composite(dst, &l.pix, l.rect, l.alpha, l.blend, mask.as_ref().map(|v| v.as_slice()));
+                pool.push(l.pix);
+                continue;
+            }
+            _ => {}
+        }
+        let pix: &mut Pixmap = match layers.last_mut() {
+            Some(l) => &mut l.pix,
+            None => &mut *base,
+        };
+        match item {
+            Item::PushGroup { .. } | Item::PopGroup => {}
             Item::Fill {
                 path,
                 even_odd,

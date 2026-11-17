@@ -13,6 +13,8 @@ use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
 use super::shading::{Shading, Tiling};
+use super::transparency::{Blend, SoftMask};
+use super::color::Function;
 use super::stroke::{Cap, Join};
 use crate::document::{Document, Page};
 use crate::error::Result;
@@ -71,6 +73,8 @@ struct GState {
     stroke_paint: Option<Paint>,
     fill_alpha: f32,
     stroke_alpha: f32,
+    blend: Blend,
+    smask: Option<Arc<SoftMask>>,
     line_width: f64,
     cap: Cap,
     join: Join,
@@ -94,6 +98,8 @@ impl GState {
             stroke_paint: None,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            blend: Blend::Normal,
+            smask: None,
             line_width: 1.0,
             cap: Cap::Butt,
             join: Join::Miter,
@@ -148,6 +154,8 @@ pub struct Interpreter<'d> {
     base_ctm: Matrix,
     patterns: HashMap<usize, Option<PatDef>>,
     shadings: HashMap<usize, Option<Arc<Shading>>>,
+    /// Máscaras suaves ya interpretadas: por objeto, con la CTM con que se fijaron.
+    smasks: HashMap<usize, (Matrix, Arc<SoftMask>)>,
 }
 
 /// Interpreta una página completa.
@@ -266,6 +274,7 @@ impl<'d> Interpreter<'d> {
             base_ctm: Matrix::IDENTITY,
             patterns: HashMap::new(),
             shadings: HashMap::new(),
+            smasks: HashMap::new(),
         }
     }
 
@@ -715,10 +724,37 @@ impl<'d> Interpreter<'d> {
         }
     }
 
+    /// Con modo de fusión o máscara suave, cada objeto se pinta como un grupo
+    /// propio para componerlo después. Devuelve si se abrió el grupo.
+    fn group_begin(&mut self, bbox: BBox) -> bool {
+        if self.gs.blend == Blend::Normal && self.gs.smask.is_none() {
+            return false;
+        }
+        self.list.items.push(Item::PushGroup {
+            bbox,
+            alpha: 1.0,
+            blend: self.gs.blend,
+            smask: self.gs.smask.clone(),
+        });
+        true
+    }
+
+    fn group_end(&mut self, open: bool) {
+        if open {
+            self.list.items.push(Item::PopGroup);
+        }
+    }
+
     fn emit_fill(&mut self, path: PathRef, even_odd: bool, bbox: BBox) {
         if self.hidden() {
             return;
         }
+        let g = self.group_begin(bbox);
+        self.emit_fill_inner(path, even_odd, bbox);
+        self.group_end(g);
+    }
+
+    fn emit_fill_inner(&mut self, path: PathRef, even_odd: bool, bbox: BBox) {
         if let Some(p) = self.gs.fill_paint.clone() {
             // Relleno con patrón: el trazado recorta y dentro se pinta el patrón.
             self.list.items.push(Item::PushClip {
@@ -758,6 +794,15 @@ impl<'d> Interpreter<'d> {
         if self.hidden() {
             return;
         }
+        let grow = (self.gs.line_width * self.gs.ctm.expansion()) as f32
+            * self.gs.miter_limit.min(4.0) as f32
+            + 2.0;
+        let g = self.group_begin(bbox.expand(grow));
+        self.emit_stroke_inner(path, bbox);
+        self.group_end(g);
+    }
+
+    fn emit_stroke_inner(&mut self, path: PathRef, bbox: BBox) {
         let ex = self.gs.ctm.expansion();
         let width = (self.gs.line_width * ex) as f32;
         let style = StrokeStyle {
@@ -841,19 +886,28 @@ impl<'d> Interpreter<'d> {
                 b"CA" => self.gs.stroke_alpha = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
                 b"ca" => self.gs.fill_alpha = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
                 b"SMask" => {
-                    if v.as_name() != Some(b"None") {
-                        self.warn("máscaras suaves (SMask)");
-                    }
+                    self.gs.smask = match &*v {
+                        Object::Dict(sd) => {
+                            let sm = self.load_smask(sd);
+                            if sm.is_none() {
+                                self.warn("máscara suave no válida");
+                            }
+                            sm
+                        }
+                        _ => None,
+                    };
                 }
                 b"BM" => {
-                    let normal = match &*v {
-                        Object::Name(n) => n == b"Normal" || n == b"Compatible",
-                        Object::Array(a) => a.first().and_then(|o| o.as_name()) == Some(b"Normal"),
-                        _ => true,
+                    // Puede ser una lista: vale el primer modo que conozcamos.
+                    let names: Vec<&[u8]> = match &*v {
+                        Object::Name(n) => vec![n.as_slice()],
+                        Object::Array(a) => a.iter().filter_map(|o| o.as_name()).collect(),
+                        _ => Vec::new(),
                     };
-                    if !normal {
-                        self.warn("modos de fusión");
-                    }
+                    self.gs.blend = names
+                        .iter()
+                        .find_map(|n| Blend::from_name(n))
+                        .unwrap_or(Blend::Normal);
                 }
                 _ => {}
             }
@@ -936,6 +990,43 @@ impl<'d> Interpreter<'d> {
         self.gs.ctm = m.then(&self.gs.ctm);
         let saved_base = std::mem::replace(&mut self.base_ctm, self.gs.ctm);
 
+        // Grupo de transparencia: el contenido se compone como un todo con la
+        // opacidad, el modo de fusión y la máscara actuales (que dentro se
+        // reinician). Si no cambia nada, no hace falta capa aparte.
+        let is_group = d
+            .get(b"Group")
+            .map(|o| self.doc.resolve_deep(o, 0))
+            .is_some_and(|g| g.as_dict().is_some_and(|g| g.get_name(b"S") == Some(b"Transparency")));
+        let open_group = is_group
+            && !self.hidden()
+            && (self.gs.fill_alpha < 1.0 || self.gs.blend != Blend::Normal || self.gs.smask.is_some());
+        if open_group {
+            let bbox = d
+                .get(b"BBox")
+                .and_then(|o| o.as_array())
+                .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
+                .filter(|v| v.len() >= 4)
+                .map(|v| {
+                    let mut p = Path::new();
+                    p.move_to(self.user(v[0], v[1]));
+                    p.line_to(self.user(v[2], v[1]));
+                    p.line_to(self.user(v[2], v[3]));
+                    p.line_to(self.user(v[0], v[3]));
+                    p.bbox()
+                })
+                .unwrap_or(HUGE);
+            self.list.items.push(Item::PushGroup {
+                bbox,
+                alpha: self.gs.fill_alpha,
+                blend: self.gs.blend,
+                smask: self.gs.smask.clone(),
+            });
+            self.gs.fill_alpha = 1.0;
+            self.gs.stroke_alpha = 1.0;
+            self.gs.blend = Blend::Normal;
+            self.gs.smask = None;
+        }
+
         if let Some(bb) = d.get(b"BBox").and_then(|o| o.as_array()) {
             let v: Vec<f64> = bb.iter().map(num_of).collect();
             if v.len() >= 4 {
@@ -976,6 +1067,9 @@ impl<'d> Interpreter<'d> {
         while self.stack.len() > base {
             self.restore();
         }
+        if open_group {
+            self.list.items.push(Item::PopGroup);
+        }
         self.path = saved_path;
         self.current = saved_cur;
         self.base_ctm = saved_base;
@@ -1011,12 +1105,92 @@ impl<'d> Interpreter<'d> {
             .bounds
             .map(|b| b.transform(&self.gs.ctm))
             .unwrap_or(HUGE);
+        let g = self.group_begin(bbox);
         self.list.items.push(Item::Shade {
             shade,
             matrix: self.gs.ctm,
             alpha: self.gs.fill_alpha,
             bbox,
         });
+        self.group_end(g);
+    }
+
+    /// Lee una máscara suave: interpreta su grupo (/G) con la CTM actual.
+    fn load_smask(&mut self, d: &Dict) -> Option<Arc<SoftMask>> {
+        let luminosity = d.get_name(b"S") != Some(b"Alpha");
+        let (num, g) = match d.get(b"G")? {
+            Object::Ref(r) => (Some(r.num as usize), self.doc.get(*r).ok()?),
+            o => (None, Arc::new(o.clone())),
+        };
+        if let Some(n) = num {
+            if let Some((m, sm)) = self.smasks.get(&n) {
+                if *m == self.gs.ctm {
+                    return Some(sm.clone());
+                }
+            }
+        }
+        let gs = g.as_stream()?;
+        if self.depth >= MAX_FORM_DEPTH {
+            return None;
+        }
+        // Fondo de la máscara de luminosidad, en el espacio de color del grupo.
+        let backdrop = match d.get(b"BC").map(|o| self.doc.resolve_deep(o, 0)) {
+            Some(Object::Array(a)) => {
+                let comps: Vec<f32> = a.iter().filter_map(|v| v.as_f64()).map(|v| v as f32).collect();
+                let cs = gs
+                    .dict
+                    .get(b"Group")
+                    .map(|o| self.doc.resolve_deep(o, 0))
+                    .and_then(|o| o.as_dict().and_then(|g| g.get(b"CS").cloned()))
+                    .and_then(|c| ColorSpace::parse(self.doc, &c, None))
+                    .unwrap_or(match comps.len() {
+                        3 => ColorSpace::Rgb,
+                        4 => ColorSpace::Cmyk,
+                        _ => ColorSpace::Gray,
+                    });
+                cs.to_rgb8(&comps)
+            }
+            _ => [0, 0, 0],
+        };
+        let transfer = match d.get(b"TR") {
+            Some(o) if self.doc.resolve(o).ok().and_then(|v| v.as_name().map(|n| n == b"Identity")) != Some(true) => {
+                Function::parse(self.doc, o).map(|f| {
+                    (0..256)
+                        .map(|i| {
+                            let v = f.eval(&[i as f32 / 255.0]);
+                            (v.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        })
+                        .collect::<Vec<u8>>()
+                })
+            }
+            _ => None,
+        };
+        let mut sub = Interpreter::new(self.doc);
+        sub.gs.ctm = self.gs.ctm;
+        sub.base_ctm = self.gs.ctm;
+        sub.depth = self.depth + 1;
+        sub.forms = self.forms.clone();
+        sub.form(num, gs, &Dict::new());
+        sub.decode_images();
+        while !sub.stack.is_empty() {
+            sub.restore();
+        }
+        for _ in 0..sub.gs.clips {
+            sub.list.items.push(Item::PopClip);
+        }
+        for w in std::mem::take(&mut sub.list.warnings) {
+            self.warn(&w);
+        }
+        let sm = Arc::new(SoftMask {
+            luminosity,
+            list: sub.list,
+            backdrop,
+            transfer,
+        });
+        if let Some(n) = num {
+            self.smasks.insert(n, (self.gs.ctm, sm.clone()));
+        }
+        Some(sm)
     }
 
     fn load_pattern(&mut self, name: &[u8], res: &Dict) -> Option<PatDef> {
@@ -1133,6 +1307,7 @@ impl<'d> Interpreter<'d> {
         if let Some(cs) = res.get(b"ColorSpace") {
             cs_res.insert(b"ColorSpace".to_vec(), cs.clone());
         }
+        let g = self.group_begin(bbox);
         self.pending.push(PendingImage {
             num: num.map(|n| n as u32),
             stream: s.clone(),
@@ -1146,6 +1321,7 @@ impl<'d> Interpreter<'d> {
             alpha: self.gs.fill_alpha,
             bbox,
         });
+        self.group_end(g);
     }
 
     /// Decodifica todas las imágenes apuntadas repartiéndolas entre hilos.
