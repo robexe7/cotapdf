@@ -23,6 +23,6 @@ pub mod parser;
 pub mod render;
 pub mod xref;
 
-pub use document::{Document, Page, Rect};
+pub use document::{text_string, Document, Layer, Page, Rect};
 pub use error::{Error, Result};
 pub use object::{Dict, ObjRef, Object, Stream, StreamData};

@@ -4,8 +4,10 @@
 //!   motor page  <fichero.pdf> <n>        (n empieza en 1)
 //!   motor obj   <fichero.pdf> <num>
 //!   motor bench <fichero.pdf>
+//!   motor capas <fichero.pdf>
 //!   motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16]
 //!                [--threads N] [--tile 256] [--crop x,y,w,h]
+//!                [--todas-capas] [--mostrar NOMBRE] [--ocultar NOMBRE]
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -28,6 +30,8 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
         .unwrap_or(4);
     let mut tile = 256u32;
     let mut crop: Option<[u32; 4]> = None;
+    // Capas: (nombre o "*", visible)
+    let mut layer_changes: Vec<(String, bool)> = Vec::new();
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut val = || it.next().cloned().ok_or(format!("falta el valor de {a}"));
@@ -44,6 +48,9 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
                 }
                 crop = Some([v[0], v[1], v[2], v[3]]);
             }
+            "--todas-capas" => layer_changes.push(("*".into(), true)),
+            "--mostrar" => layer_changes.push((val()?, true)),
+            "--ocultar" => layer_changes.push((val()?, false)),
             other => return Err(format!("opción desconocida {other}")),
         }
     }
@@ -52,6 +59,13 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     }
 
     let (doc, t_open) = open(path)?;
+    for (name, visible) in &layer_changes {
+        for l in doc.layers() {
+            if name == "*" || l.name == *name {
+                doc.set_layer_visible(l.id, *visible);
+            }
+        }
+    }
     let t = Instant::now();
     let page = doc.page(n - 1).map_err(|e| e.to_string())?;
     let t_page = t.elapsed();
@@ -127,6 +141,18 @@ fn open(path: &str) -> Result<(Document, Duration), String> {
     let doc = Document::open_with_password(path, pw.as_bytes())
         .map_err(|e| format!("no se pudo abrir '{path}': {e}"))?;
     Ok((doc, t.elapsed()))
+}
+
+fn layers(path: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let ls = doc.layers();
+    if ls.is_empty() {
+        println!("El documento no tiene capas.");
+    }
+    for l in ls {
+        println!("[{}] {}", if l.default_visible { "x" } else { " " }, l.name);
+    }
+    Ok(())
 }
 
 fn info(path: &str) -> Result<(), String> {
@@ -276,6 +302,7 @@ fn main() -> ExitCode {
         (Some("page"), Some(f), Some(n)) => page(f, n),
         (Some("obj"), Some(f), Some(n)) => obj(f, n),
         (Some("bench"), Some(f), _) => bench(f),
+        (Some("capas"), Some(f), _) => layers(f),
         _ => return usage(),
     };
     match r {

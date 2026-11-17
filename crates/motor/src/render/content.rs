@@ -111,6 +111,8 @@ pub struct Interpreter<'d> {
     fonts: HashMap<usize, Arc<Font>>,
     last_style: Option<Arc<StrokeStyle>>,
     pending: Vec<PendingImage>,
+    /// Pila de contenido marcado: true si ese nivel está en una capa apagada.
+    marked: Vec<bool>,
 }
 
 /// Interpreta una página completa.
@@ -225,6 +227,7 @@ impl<'d> Interpreter<'d> {
             fonts: HashMap::new(),
             last_style: None,
             pending: Vec::new(),
+            marked: Vec::new(),
         }
     }
 
@@ -576,7 +579,11 @@ impl<'d> Interpreter<'d> {
             b"d0" | b"d1" => {}
 
             // Contenido marcado, compatibilidad: sin efecto visual (de momento).
-            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" => {}
+            b"BMC" | b"BDC" => self.begin_marked(a, res),
+            b"EMC" => {
+                self.marked.pop();
+            }
+            b"MP" | b"DP" | b"BX" | b"EX" => {}
             _ => {}
         }
     }
@@ -641,6 +648,9 @@ impl<'d> Interpreter<'d> {
     }
 
     fn emit_fill(&mut self, path: PathRef, even_odd: bool, bbox: BBox) {
+        if self.hidden() {
+            return;
+        }
         self.list.items.push(Item::Fill {
             path,
             even_odd,
@@ -651,6 +661,9 @@ impl<'d> Interpreter<'d> {
     }
 
     fn emit_stroke(&mut self, path: PathRef, bbox: BBox) {
+        if self.hidden() {
+            return;
+        }
         let ex = self.gs.ctm.expansion();
         let width = (self.gs.line_width * ex) as f32;
         let style = StrokeStyle {
@@ -758,10 +771,43 @@ impl<'d> Interpreter<'d> {
             return;
         };
         let Some(s) = obj.as_stream() else { return };
+        // XObject asignado a una capa apagada: no se dibuja.
+        if self.hidden() || s.dict.get(b"OC").is_some_and(|oc| !self.doc.oc_visible(oc)) {
+            return;
+        }
         match s.dict.get_name(b"Subtype") {
             Some(b"Form") => self.form(num, s, res),
             Some(b"Image") => self.image(num, s, res),
             _ => {}
+        }
+    }
+
+    /// ¿Estamos dentro de contenido de una capa apagada?
+    #[inline]
+    fn hidden(&self) -> bool {
+        self.marked.last().copied().unwrap_or(false)
+    }
+
+    /// BMC / BDC: abre contenido marcado; si es /OC de una capa apagada, se oculta.
+    fn begin_marked(&mut self, a: &[Object], res: &Dict) {
+        let parent = self.hidden();
+        let mut hide = parent;
+        if !parent && a.first().and_then(|o| o.as_name()) == Some(b"OC") {
+            let visible = match a.get(1) {
+                Some(Object::Name(n)) => match self.lookup(res, b"Properties", n) {
+                    Some((Some(num), _)) => self
+                        .doc
+                        .oc_visible(&Object::Ref(crate::object::ObjRef::new(num as u32, 0))),
+                    Some((None, o)) => self.doc.oc_visible(&o),
+                    None => true,
+                },
+                Some(o @ Object::Dict(_)) => self.doc.oc_visible(o),
+                _ => true,
+            };
+            hide = !visible;
+        }
+        if self.marked.len() < 4096 {
+            self.marked.push(hide);
         }
     }
 
@@ -822,10 +868,13 @@ impl<'d> Interpreter<'d> {
             .and_then(|r| self.doc.resolve(r).ok())
             .and_then(|r| r.as_dict().cloned());
         self.depth += 1;
+        let marked = self.marked.len();
         match own_res {
             Some(r) => self.run(&data, &r),
             None => self.run(&data, parent_res),
         }
+        // El contenido marcado no puede cruzar streams: se equilibra.
+        self.marked.truncate(marked);
         self.depth -= 1;
 
         // Equilibra los q/Q internos que quedaran abiertos.
@@ -841,6 +890,9 @@ impl<'d> Interpreter<'d> {
 
     /// Apunta la imagen; se decodifica después, en paralelo con las demás.
     fn image(&mut self, num: Option<usize>, s: &Stream, res: &Dict) {
+        if self.hidden() {
+            return;
+        }
         let m = self.gs.ctm;
         let bbox = BBox {
             x0: 0.0,

@@ -27,6 +27,9 @@ target/release/motor obj   fichero.pdf 12
 target/release/motor render fichero.pdf 1 salida.png --dpi 150
 target/release/motor render fichero.pdf 1 zoom.png --dpi 1200 --crop 26000,13000,1600,1000
 target/release/motor render fichero.pdf 1 eink.png --eink 16
+target/release/motor capas fichero.pdf
+target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
+MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
 cargo test
 target/release/visor fichero.pdf
@@ -63,16 +66,20 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
 - [x] **Rendimiento con planos reales:** contenido descomprimido en paralelo
       (zlib-rs), imágenes decodificadas en paralelo y sin duplicados, JPEG,
       display list en arena compacta (9 bytes por línea).
-- [ ] **Fase 1b (resto):** JPEG2000/JBIG2/CCITT, fuentes CFF y Type1,
-      Type3, degradados y patrones, máscaras suaves, modos de fusión, capas
-      (contenido opcional), cifrado RC4/AES.
+- [x] **Compatibilidad 1:** PDFs cifrados (RC4 40-128, AES-128, AES-256,
+      contraseña de usuario y de propietario), fuentes CFF / OpenType-CFF /
+      CID-CFF / Type1 escritas desde cero, capas (contenido opcional: OCG,
+      OCMD, contenido marcado, XObjects con /OC).
+- [ ] **Compatibilidad 2:** escaneos en blanco y negro (CCITT, JBIG2),
+      degradados y patrones, máscaras suaves, modos de fusión, Type3,
+      JPEG2000, CMaps predefinidos (CJK sin incrustar).
 - [x] **Fase 1c. Visor (base):** núcleo portable, mosaicos con caché LRU por
       zoom, trabajadores con prioridad y cancelación, capas de respaldo (vista
       previa y zoom anterior) para que el zoom nunca se pare, recortes
       rectangulares sin máscara, trazos finos sin uniones invisibles.
 - [ ] **Fase 1c (resto):** índice espacial de la display list, nivel de
       detalle para planos muy alejados, composición en GPU, gestos táctiles,
-      barra de herramientas y miniaturas.
-- [ ] **Fase 2:** texto (extracción, selección, búsqueda), cifrado (RC4/AES).
+      barra de herramientas, miniaturas y panel de capas.
+- [ ] **Fase 2:** texto (extracción, selección, búsqueda).
 - [ ] **Fase 3:** edición de texto y guardado incremental.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

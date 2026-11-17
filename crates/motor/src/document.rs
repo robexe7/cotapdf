@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use memchr::memmem;
 use memmap2::Mmap;
@@ -173,6 +173,44 @@ pub struct Document {
     crypt: Option<Crypt>,
     /// Número del diccionario /Encrypt (nunca se descifra).
     encrypt_num: Option<u32>,
+    /// Capas (contenido opcional), leídas la primera vez que se piden.
+    layers: OnceLock<Vec<Layer>>,
+    /// Visibilidad actual de cada capa (número de objeto → visible).
+    layer_state: RwLock<HashMap<u32, bool>>,
+}
+
+/// Una capa del documento (grupo de contenido opcional, OCG).
+#[derive(Debug, Clone)]
+pub struct Layer {
+    pub id: ObjRef,
+    pub name: String,
+    /// Visible por defecto según el propio PDF.
+    pub default_visible: bool,
+    /// Visible ahora (puede haberlo cambiado el usuario).
+    pub visible: bool,
+}
+
+/// Convierte una cadena de texto PDF (UTF-16 con BOM, UTF-8 con BOM o
+/// PDFDocEncoding) a texto.
+pub fn text_string(b: &[u8]) -> String {
+    if b.starts_with(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = b[2..]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
+        String::from_utf16_lossy(&u)
+    } else if b.starts_with(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = b[2..]
+            .chunks(2)
+            .map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+            .collect();
+        String::from_utf16_lossy(&u)
+    } else if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        String::from_utf8_lossy(&b[3..]).into_owned()
+    } else {
+        // PDFDocEncoding coincide con Latin-1 en lo habitual.
+        b.iter().map(|&c| c as char).collect()
+    }
 }
 
 impl Document {
@@ -223,6 +261,8 @@ impl Document {
             flat_pages: OnceLock::new(),
             crypt: None,
             encrypt_num: None,
+            layers: OnceLock::new(),
+            layer_state: RwLock::new(HashMap::new()),
         };
 
         // Cifrado: se prepara antes de leer nada más, para que todo lo que se
@@ -309,6 +349,134 @@ impl Document {
     /// true si la tabla xref estaba rota y se reconstruyó.
     pub fn was_repaired(&self) -> bool {
         self.xref.reconstructed || self.recovered.get().is_some()
+    }
+
+    // ------------------------------------------------------------------
+    // Capas (contenido opcional)
+    // ------------------------------------------------------------------
+
+    /// Capas del documento, en el orden del PDF, con su visibilidad actual.
+    pub fn layers(&self) -> Vec<Layer> {
+        let base = self.layers.get_or_init(|| self.read_layers());
+        let state = self.layer_state.read().unwrap();
+        base.iter()
+            .map(|l| Layer {
+                visible: *state.get(&l.id.num).unwrap_or(&l.default_visible),
+                ..l.clone()
+            })
+            .collect()
+    }
+
+    /// Enciende o apaga una capa. Las páginas ya interpretadas hay que volver a
+    /// interpretarlas para que el cambio se vea.
+    pub fn set_layer_visible(&self, id: ObjRef, visible: bool) {
+        self.layer_state.write().unwrap().insert(id.num, visible);
+    }
+
+    /// ¿Es visible el grupo de contenido opcional con este número de objeto?
+    pub fn ocg_visible(&self, num: u32) -> bool {
+        if let Some(v) = self.layer_state.read().unwrap().get(&num) {
+            return *v;
+        }
+        let base = self.layers.get_or_init(|| self.read_layers());
+        base.iter()
+            .find(|l| l.id.num == num)
+            .map(|l| l.default_visible)
+            .unwrap_or(true)
+    }
+
+    /// Visibilidad de un objeto /OC (un OCG o un OCMD con su política).
+    pub fn oc_visible(&self, o: &Object) -> bool {
+        let id = o.as_objref();
+        let Ok(r) = self.resolve(o) else { return true };
+        let Some(d) = r.as_dict() else { return true };
+        match d.get_name(b"Type") {
+            Some(b"OCMD") => {
+                let groups: Vec<u32> = match d.get(b"OCGs") {
+                    Some(Object::Ref(g)) => vec![g.num],
+                    Some(Object::Array(a)) => a
+                        .iter()
+                        .filter_map(|g| g.as_objref())
+                        .map(|g| g.num)
+                        .collect(),
+                    Some(other) => match self.resolve(other).ok().as_deref() {
+                        Some(Object::Array(a)) => a
+                            .iter()
+                            .filter_map(|g| g.as_objref())
+                            .map(|g| g.num)
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    None => Vec::new(),
+                };
+                if groups.is_empty() {
+                    return true;
+                }
+                let vis = groups.iter().map(|&g| self.ocg_visible(g));
+                match d.get_name(b"P").unwrap_or(b"AnyOn") {
+                    b"AllOn" => vis.clone().all(|v| v),
+                    b"AnyOff" => vis.clone().any(|v| !v),
+                    b"AllOff" => vis.clone().all(|v| !v),
+                    _ => vis.clone().any(|v| v),
+                }
+            }
+            _ => id.map(|r| self.ocg_visible(r.num)).unwrap_or(true),
+        }
+    }
+
+    fn read_layers(&self) -> Vec<Layer> {
+        let Ok(cat) = self.catalog() else {
+            return Vec::new();
+        };
+        let Some(ocp) = cat.as_dict().and_then(|c| c.get(b"OCProperties")).cloned() else {
+            return Vec::new();
+        };
+        let raw = self.resolve(&ocp).ok().map(|r| (*r).clone());
+        let raw = raw.as_ref().and_then(|o| o.as_dict());
+        let refs = |d: Option<&Dict>, key: &[u8]| -> Vec<ObjRef> {
+            let Some(v) = d.and_then(|d| d.get(key)) else {
+                return Vec::new();
+            };
+            match self.resolve(v).ok().as_deref() {
+                Some(Object::Array(a)) => a.iter().filter_map(|x| x.as_objref()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let all = refs(raw, b"OCGs");
+        let d_raw = raw
+            .and_then(|r| r.get(b"D"))
+            .and_then(|d| self.resolve(d).ok().map(|x| (*x).clone()));
+        let d_raw = d_raw.as_ref().and_then(|d| d.as_dict());
+        let off: HashSet<u32> = refs(d_raw, b"OFF").into_iter().map(|r| r.num).collect();
+        let on: HashSet<u32> = refs(d_raw, b"ON").into_iter().map(|r| r.num).collect();
+        let base_off = d_raw.and_then(|d| d.get_name(b"BaseState")) == Some(b"OFF");
+        all.into_iter()
+            .map(|id| {
+                let name = self
+                    .get(id)
+                    .ok()
+                    .and_then(|o| {
+                        o.as_dict()
+                            .and_then(|d| d.get(b"Name"))
+                            .and_then(|n| n.as_string())
+                            .map(text_string)
+                    })
+                    .unwrap_or_else(|| format!("Capa {}", id.num));
+                let visible = if off.contains(&id.num) {
+                    false
+                } else if on.contains(&id.num) {
+                    true
+                } else {
+                    !base_off
+                };
+                Layer {
+                    id,
+                    name,
+                    default_visible: visible,
+                    visible,
+                }
+            })
+            .collect()
     }
 
     pub fn catalog(&self) -> Result<Arc<Object>> {
