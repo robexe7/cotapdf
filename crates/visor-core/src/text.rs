@@ -29,7 +29,7 @@ impl TextCache {
         self.pages.lock().unwrap().0.get(&page).cloned()
     }
 
-    fn insert(&self, page: usize, t: Arc<TextPage>) {
+    pub fn insert(&self, page: usize, t: Arc<TextPage>) {
         let mut g = self.pages.lock().unwrap();
         if g.0.insert(page, t).is_none() {
             g.1.push_back(page);

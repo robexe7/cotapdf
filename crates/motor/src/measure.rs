@@ -554,7 +554,7 @@ fn paper_long_mm(s: &str) -> Option<f64> {
 /// Busca escalas en la hoja: barras de escala gráfica (marcas del dibujo con
 /// sus números 0, 10, 50... al lado) y rótulos "ESCALA 1:100" (ignorando las
 /// pendientes "1:20" sueltas). `page_long` = lado largo de la página en pt.
-pub fn detect_scales(text: &crate::render::text::TextPage, geom: &crate::snap::Geometry, page_long: f64) -> Vec<Detected> {
+pub fn detect_scales<S: crate::snap::Segments + ?Sized>(text: &crate::render::text::TextPage, geom: &S, page_long: f64) -> Vec<Detected> {
     let ws = words(text);
     let mut out: Vec<Detected> = Vec::new();
 
@@ -667,11 +667,11 @@ pub fn detect_scales(text: &crate::render::text::TextPage, geom: &crate::snap::G
 
 /// Ajusta una barra de escala: busca las marcas del dibujo junto a los
 /// números y la relación "valor → posición" que mejor las explica.
-fn fit_bar(
+fn fit_bar<S: crate::snap::Segments + ?Sized>(
     ws: &[Word],
     nums: &[(usize, f64)],
     run: &[usize],
-    geom: &crate::snap::Geometry,
+    geom: &S,
     u: (f64, f64),
     v: (f64, f64),
 ) -> Option<Detected> {

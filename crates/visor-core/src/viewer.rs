@@ -84,8 +84,9 @@ pub struct Viewer {
 
 /// Lo que se sabe de una hoja para medir en ella.
 pub struct PageMeasure {
-    /// Todos los trazos, para engancharse a esquinas, cruces y líneas.
-    pub geom: motor::snap::Geometry,
+    /// Todos los trazos, para engancharse a esquinas, cruces y líneas
+    /// (llega un poco después que la escala).
+    pub geom: std::sync::OnceLock<motor::snap::Geometry>,
     /// Escalas encontradas en el dibujo (barras y rótulos), por zonas.
     pub scales: Vec<motor::measure::Detected>,
 }
@@ -497,7 +498,19 @@ impl Viewer {
         true
     }
 
+    /// El texto que sale al pintar cada página va directo a la caché de
+    /// texto (buscar, seleccionar, medir no tienen que volver a leerla).
+    fn connect_texts(&self) {
+        let texts = Arc::downgrade(&self.texts);
+        self.engine.shared.set_text_sink(Box::new(move |page, t| {
+            if let Some(c) = texts.upgrade() {
+                c.insert(page, t);
+            }
+        }));
+    }
+
     fn with_fields(mut self) -> Viewer {
+        self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
         let d = &self.engine.shared.doc;
         self.page_ids = (0..d.page_count()).filter_map(|i| d.page(i).ok().map(|p| p.id)).collect();
@@ -718,6 +731,7 @@ impl Viewer {
             }
         }
         self.texts = Arc::new(TextCache::new());
+        self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
         self.annots.lock().unwrap().clear();
         // El análisis para medir sigue valiendo si las hojas son las mismas
@@ -945,13 +959,20 @@ impl Viewer {
                 std::thread::sleep(Duration::from_millis(20));
             };
             if let (Some(list), Some(text)) = (list, texts.load(&shared.doc, page)) {
-                let geom = motor::snap::Geometry::from_display_list(&list);
+                // 1. La escala: solo hacen falta las líneas junto a los números
+                //    de las posibles barras de escala (milisegundos).
                 let long = shared.doc.page(page).map(|p| {
                     let (w, h) = p.size();
                     w.max(h)
                 });
-                let scales = motor::measure::detect_scales(&text, &geom, long.unwrap_or(842.0));
-                measures.lock().unwrap().insert(page, Arc::new(PageMeasure { geom, scales }));
+                let scales =
+                    motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), long.unwrap_or(842.0));
+                let m = Arc::new(PageMeasure { geom: std::sync::OnceLock::new(), scales });
+                measures.lock().unwrap().insert(page, m.clone());
+                notify();
+                // 2. El imán: índice de todas las líneas (en un plano enorme,
+                //    unas décimas de segundo; para entonces el ratón aún va de camino).
+                let _ = m.geom.set(motor::snap::Geometry::from_display_list(&list));
             }
             measuring.lock().unwrap().remove(&page);
             notify();
@@ -961,7 +982,7 @@ impl Viewer {
     /// Punto del dibujo al que engancharse cerca de `p` (radio en puntos).
     pub fn snap(&self, page: usize, p: Pt, radius: f32) -> Option<motor::snap::Snap> {
         match self.page_measure(page) {
-            Some(m) => m.geom.snap(p, radius),
+            Some(m) => m.geom.get().and_then(|g| g.snap(p, radius)),
             None => {
                 self.want_measure(page);
                 None

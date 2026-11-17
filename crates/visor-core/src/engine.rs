@@ -155,9 +155,21 @@ pub struct Shared {
     /// Fotograma actual (para la LRU).
     pub frame: AtomicU64,
     notify: Box<dyn Fn() + Send + Sync>,
+    /// A quién dar el texto que sale al interpretar cada página (se saca en
+    /// la misma pasada que el dibujo: en un plano, leerlo dos veces cuesta
+    /// segundos).
+    text_sink: Mutex<Option<TextSink>>,
 }
 
+/// Recibe el texto de cada página interpretada.
+pub type TextSink = Box<dyn Fn(usize, Arc<motor::render::text::TextPage>) + Send + Sync>;
+
 impl Shared {
+    /// Quién recibe el texto de las páginas que se van interpretando.
+    pub fn set_text_sink(&self, sink: TextSink) {
+        *self.text_sink.lock().unwrap() = Some(sink);
+    }
+
     pub fn tile(&self, j: &Job) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
         self.tiles.lock().unwrap().get(j, now)
@@ -214,8 +226,13 @@ impl Shared {
             .doc
             .page(page)
             .ok()
-            .and_then(|p| render::build_display_list(&self.doc, &p).ok())
-            .map(Arc::new);
+            .and_then(|p| render::build_display_list_and_text(&self.doc, &p).ok())
+            .map(|(l, t)| {
+                if let Some(sink) = self.text_sink.lock().unwrap().as_ref() {
+                    sink(page, Arc::new(t));
+                }
+                Arc::new(l)
+            });
         // Si las capas cambiaron mientras tanto, el resultado ya no vale.
         if let Some(l) = built.as_ref().filter(|_| self.gen() == gen) {
             let bytes = l.memory_bytes();
@@ -296,6 +313,7 @@ impl Engine {
             stop: AtomicBool::new(false),
             frame: AtomicU64::new(1),
             notify,
+            text_sink: Mutex::new(None),
         });
         // Dejamos un núcleo libre para la interfaz.
         let n = std::thread::available_parallelism()

@@ -47,40 +47,8 @@ impl Geometry {
     pub fn from_display_list(list: &DisplayList) -> Geometry {
         let mut segs: Vec<[f32; 4]> = Vec::new();
         for it in &list.items {
-            let path = match it {
-                Item::Fill { path, .. } | Item::Stroke { path, .. } => *path,
-                _ => continue,
-            };
-            let (mut cur, mut first) = (Pt::new(0.0, 0.0), Pt::new(0.0, 0.0));
-            for s in list.path(path).iter() {
-                match s {
-                    Seg::Move(p) => {
-                        cur = p;
-                        first = p;
-                    }
-                    Seg::Line(p) => {
-                        push(&mut segs, cur, p);
-                        cur = p;
-                    }
-                    Seg::Cubic(c1, c2, p) => {
-                        let mut prev = cur;
-                        for k in 1..=CURVE_STEPS {
-                            let t = k as f32 / CURVE_STEPS as f32;
-                            let u = 1.0 - t;
-                            let q = Pt::new(
-                                u * u * u * cur.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p.x,
-                                u * u * u * cur.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p.y,
-                            );
-                            push(&mut segs, prev, q);
-                            prev = q;
-                        }
-                        cur = p;
-                    }
-                    Seg::Close => {
-                        push(&mut segs, cur, first);
-                        cur = first;
-                    }
-                }
+            if let Item::Fill { path, .. } | Item::Stroke { path, .. } = it {
+                path_segments(list, *path, &mut segs);
             }
         }
         Geometry::from_segments(segs)
@@ -252,6 +220,72 @@ impl Geometry {
             take(project(p, s), SnapKind::Line, r, &mut best);
         }
         best.map(|b| b.1)
+    }
+}
+
+/// Segmentos de un trazado (las curvas, en tramos rectos).
+fn path_segments(list: &DisplayList, path: crate::render::display::PathRef, segs: &mut Vec<[f32; 4]>) {
+    let (mut cur, mut first) = (Pt::new(0.0, 0.0), Pt::new(0.0, 0.0));
+    for s in list.path(path).iter() {
+        match s {
+            Seg::Move(p) => {
+                cur = p;
+                first = p;
+            }
+            Seg::Line(p) => {
+                push(segs, cur, p);
+                cur = p;
+            }
+            Seg::Cubic(c1, c2, p) => {
+                let mut prev = cur;
+                for k in 1..=CURVE_STEPS {
+                    let t = k as f32 / CURVE_STEPS as f32;
+                    let u = 1.0 - t;
+                    let q = Pt::new(
+                        u * u * u * cur.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * p.x,
+                        u * u * u * cur.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * p.y,
+                    );
+                    push(segs, prev, q);
+                    prev = q;
+                }
+                cur = p;
+            }
+            Seg::Close => {
+                push(segs, cur, first);
+                cur = first;
+            }
+        }
+    }
+}
+
+/// Algo que da los segmentos de una zona de la página.
+pub trait Segments {
+    fn in_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<[f32; 4]>;
+}
+
+impl Segments for Geometry {
+    fn in_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<[f32; 4]> {
+        Geometry::in_rect(self, x0, y0, x1, y1)
+    }
+}
+
+/// Segmentos leídos directamente de la display list, sin índice: para unas
+/// pocas consultas (buscar la escala) sale mucho más barato que indexar toda
+/// la página.
+pub struct ListSegments<'a>(pub &'a DisplayList);
+
+impl Segments for ListSegments<'_> {
+    fn in_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<[f32; 4]> {
+        let mut segs = Vec::new();
+        for it in &self.0.items {
+            if let Item::Fill { path, bbox, .. } | Item::Stroke { path, bbox, .. } = it {
+                if bbox.x1 >= x0 && bbox.x0 <= x1 && bbox.y1 >= y0 && bbox.y0 <= y1 {
+                    path_segments(self.0, *path, &mut segs);
+                }
+            }
+        }
+        segs.retain(|s| s[0].max(s[2]) >= x0 && s[0].min(s[2]) <= x1 && s[1].max(s[3]) >= y0 && s[1].min(s[3]) <= y1);
+        segs
     }
 }
 

@@ -178,7 +178,21 @@ type SrcSeg = (Option<ObjRef>, usize, usize);
 
 /// Interpreta una página completa.
 pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
+    build(doc, page, false).map(|(l, _)| l)
+}
+
+/// Interpreta una página y, en la misma pasada, saca su texto (igual que
+/// `extract_text`). En un plano de decenas de MB leer el contenido es lo
+/// caro: así se lee una vez en vez de dos.
+pub fn build_display_list_and_text(doc: &Document, page: &Page) -> Result<(DisplayList, TextPage)> {
+    build(doc, page, true).map(|(l, t)| (l, t.unwrap_or_default()))
+}
+
+fn build(doc: &Document, page: &Page, with_text: bool) -> Result<(DisplayList, Option<TextPage>)> {
     let mut it = Interpreter::new(doc);
+    if with_text {
+        it.text = Some(Vec::new());
+    }
     let resources = match &page.resources {
         Some(r) => doc.resolve(r).ok().and_then(|r| r.as_dict().cloned()),
         None => None,
@@ -186,10 +200,15 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
     .unwrap_or_default();
     let timing = std::env::var_os("MOTOR_TIMING").is_some();
     let t = std::time::Instant::now();
-    let (data, _) = page_contents(doc, page);
+    let (data, segs) = page_contents(doc, page);
     let t_decode = t.elapsed();
     let t = std::time::Instant::now();
+    if with_text {
+        it.src = segs;
+    }
     it.run(&data, &resources);
+    // El texto es el del contenido de la página (no el de las anotaciones).
+    let text = it.text.take().map(|g| text_page(page, g));
     // Anotaciones (resaltados, notas, sellos, campos de formulario...).
     it.annotations(page, &resources);
     let t_run = t.elapsed();
@@ -209,7 +228,22 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
     for _ in 0..open {
         it.list.items.push(Item::PopClip);
     }
-    Ok(it.list)
+    Ok((it.list, text))
+}
+
+/// Letras recogidas → texto de la página (sin lo que cae fuera de ella:
+/// notas del orador, restos de plantillas...).
+fn text_page(page: &Page, mut glyphs: Vec<RawGlyph>) -> TextPage {
+    let cb = page.crop_box;
+    glyphs.retain(|g| {
+        let cx = (g.quad[0].x + g.quad[2].x) as f64 / 2.0;
+        let cy = (g.quad[0].y + g.quad[2].y) as f64 / 2.0;
+        cx >= cb.x0.min(cb.x1) - 1.0
+            && cx <= cb.x0.max(cb.x1) + 1.0
+            && cy >= cb.y0.min(cb.y1) - 1.0
+            && cy <= cb.y0.max(cb.y1) + 1.0
+    });
+    TextPage::build(&glyphs)
 }
 
 /// Extrae el texto de una página con la posición de cada letra.
@@ -225,18 +259,7 @@ pub fn extract_text(doc: &Document, page: &Page) -> Result<TextPage> {
     let (data, segs) = page_contents(doc, page);
     it.src = segs;
     it.run(&data, &resources);
-    // Fuera de la página no se ve (notas del orador, restos de plantillas...).
-    let cb = page.crop_box;
-    let mut glyphs = it.text.take().unwrap_or_default();
-    glyphs.retain(|g| {
-        let cx = (g.quad[0].x + g.quad[2].x) as f64 / 2.0;
-        let cy = (g.quad[0].y + g.quad[2].y) as f64 / 2.0;
-        cx >= cb.x0.min(cb.x1) - 1.0
-            && cx <= cb.x0.max(cb.x1) + 1.0
-            && cy >= cb.y0.min(cb.y1) - 1.0
-            && cy <= cb.y0.max(cb.y1) + 1.0
-    });
-    Ok(TextPage::build(&glyphs))
+    Ok(text_page(page, it.text.take().unwrap_or_default()))
 }
 
 /// Concatena el contenido de la página (puede ser un stream o un array de streams).
@@ -409,6 +432,11 @@ impl<'d> Interpreter<'d> {
         let n = |i: usize| a.get(i).map(num).unwrap_or(0.0);
         // Camino rápido: en un plano CAD casi todo son l/c/m/h/S/f. Se despachan
         // por un solo byte antes de la comparación general de operadores.
+        // Extrayendo solo el texto: los trazados no importan (ni su recorte),
+        // y en un plano son millones; se saltan sin construirlos.
+        if self.text_only && is_path_op(op) {
+            return;
+        }
         if op.len() == 1 {
             match op[0] {
                 b'l' if a.len() >= 2 => {
@@ -1816,4 +1844,12 @@ impl<'d> Interpreter<'d> {
 
 fn num_of(o: &Object) -> f64 {
     num(o)
+}
+
+/// Operadores que solo construyen, pintan o recortan trazados.
+fn is_path_op(op: &[u8]) -> bool {
+    matches!(
+        op,
+        b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" | b"W" | b"W*"
+    )
 }
