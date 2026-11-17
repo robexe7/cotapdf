@@ -85,9 +85,28 @@ fn main() {
     if let Some((x, y)) = started {
         v.select_to(x as f64 + 400.0, y as f64 + 60.0);
         settle(&mut v, &mut fb);
-        println!("Seleccionado:\n{}", v.selected_text().unwrap_or_default());
+        println!("Seleccionado:\n{}", copy(&v).0);
         save(&fb, &out.join("seleccion.png"));
     } else {
         println!("No se encontró texto para seleccionar");
     }
+
+    // Seleccionar todo el documento y copiarlo.
+    v.select_all();
+    let t = Instant::now();
+    let (text, pages) = copy(&v);
+    println!(
+        "Copiar todo: {} caracteres de {pages} páginas en {:.0} ms",
+        text.chars().count(),
+        t.elapsed().as_secs_f64() * 1e3
+    );
+}
+
+/// Copia la selección (en segundo plano) y espera al resultado.
+fn copy(v: &Viewer) -> (String, usize) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    v.copy_selection(Box::new(move |s, n| {
+        let _ = tx.send((s, n));
+    }));
+    rx.recv_timeout(Duration::from_secs(60)).unwrap_or_default()
 }

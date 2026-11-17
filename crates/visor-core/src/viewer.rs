@@ -266,6 +266,22 @@ impl Viewer {
         t.char_near(p, 0.5).is_some()
     }
 
+    /// Página y punto PDF bajo un punto de la pantalla, aunque caiga fuera
+    /// de la hoja (entre páginas): para arrastrar una selección.
+    fn page_point_any(&self, sx: f64, sy: f64) -> Option<(usize, Pt)> {
+        if self.layout.is_empty() {
+            return None;
+        }
+        let z = self.zoom;
+        let i = self.layout.page_at(self.y + sy / z);
+        let (px, py, _, _) = self.layout.rect(i);
+        let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
+        let page = self.engine.shared.doc.page(i).ok()?;
+        let (m, _, _) = motor::render::page_matrix(&page, z);
+        let (x, y) = m.invert()?.apply(lx, ly);
+        Some((i, Pt::new(x as f32, y as f32)))
+    }
+
     /// Empieza una selección si el punto está sobre texto (true) o la quita.
     pub fn select_start(&mut self, sx: f64, sy: f64) -> bool {
         self.selection = None;
@@ -282,30 +298,33 @@ impl Viewer {
             return false;
         };
         self.selection = Some(Selection {
-            page: i,
-            anchor: c,
-            head: c,
+            anchor: (i, c),
+            head: (i, c),
         });
         true
     }
 
-    /// Extiende la selección hasta el punto (dentro de la misma página).
+    /// Extiende la selección hasta el punto (puede pasar a otras páginas).
     pub fn select_to(&mut self, sx: f64, sy: f64) {
         let Some(sel) = self.selection else { return };
-        let Some(t) = self.texts.get(sel.page) else {
+        let Some((i, p)) = self.page_point_any(sx, sy) else {
             return;
         };
-        let z = self.zoom;
-        let (px, py, _, _) = self.layout.rect(sel.page);
-        let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
-        let Ok(page) = self.engine.shared.doc.page(sel.page) else {
+        let Some(t) = self.texts.get(i) else { return };
+        if t.chars.is_empty() {
+            // Página sin texto: la selección llega hasta su principio o su final.
+            let c = if (i, 0) < sel.anchor { usize::MAX } else { 0 };
+            self.selection = Some(Selection {
+                head: (i, c),
+                ..sel
+            });
             return;
-        };
-        let (m, _, _) = motor::render::page_matrix(&page, z);
-        let Some(inv) = m.invert() else { return };
-        let (x, y) = inv.apply(lx, ly);
-        if let Some(c) = t.caret_near(Pt::new(x as f32, y as f32), f32::MAX) {
-            self.selection = Some(Selection { head: c, ..sel });
+        }
+        if let Some(c) = t.caret_near(p, f32::MAX) {
+            self.selection = Some(Selection {
+                head: (i, c),
+                ..sel
+            });
         }
     }
 
@@ -313,24 +332,69 @@ impl Viewer {
         self.selection = None;
     }
 
-    /// Texto seleccionado (para copiar).
-    pub fn selected_text(&self) -> Option<String> {
-        let sel = self.selection?;
-        let t = self.texts.get(sel.page)?;
-        let (a, b) = sel.range();
-        (b > a).then(|| t.range_text(a, b))
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|s| !s.is_empty())
     }
 
-    /// Selecciona todo el texto de la página actual.
-    pub fn select_page(&mut self) {
-        let i = self.current_page();
-        if let Some(t) = self.texts.load(&self.engine.shared.doc, i) {
+    /// Selecciona todo el documento.
+    pub fn select_all(&mut self) {
+        let n = self.layout.len();
+        if n > 0 {
             self.selection = Some(Selection {
-                page: i,
-                anchor: 0,
-                head: t.chars.len(),
+                anchor: (0, 0),
+                head: (n - 1, usize::MAX),
             });
         }
+    }
+
+    /// Copia en segundo plano: extrae el texto de todas las páginas
+    /// seleccionadas (en paralelo) y llama a `done(texto, páginas)`.
+    /// Con un documento enorme la ventana sigue respondiendo.
+    pub fn copy_selection(&self, done: Box<dyn FnOnce(String, usize) + Send>) {
+        let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let (s, e) = sel.ordered();
+        let (first, last) = (s.0, e.0);
+        let shared = self.engine.shared.clone();
+        let texts = self.texts.clone();
+        std::thread::spawn(move || {
+            let n = last - first + 1;
+            let parts: Vec<std::sync::Mutex<String>> =
+                (0..n).map(|_| std::sync::Mutex::new(String::new())).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(n);
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(|| loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= n {
+                            break;
+                        }
+                        let p = first + k;
+                        let Some((a, b)) = sel.page_range(p) else { continue };
+                        // Lo guardado se reaprovecha; lo demás no se guarda.
+                        let t = texts.get(p).or_else(|| {
+                            let pg = shared.doc.page(p).ok()?;
+                            motor::render::extract_text(&shared.doc, &pg).ok().map(Arc::new)
+                        });
+                        if let Some(t) = t {
+                            *parts[k].lock().unwrap() = t.range_text(a, b);
+                        }
+                    });
+                }
+            });
+            let text = parts
+                .into_iter()
+                .map(|m| m.into_inner().unwrap())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            done(text, n);
+        });
     }
 
     /// Pinta resaltados (búsqueda y selección) de las páginas visibles.
@@ -350,13 +414,13 @@ impl Viewer {
             }
         }
         if let Some(sel) = self.selection {
-            if (first..=last).contains(&sel.page) {
-                if let Some(t) = self.texts.get(sel.page) {
-                    let (a, b) = sel.range();
-                    for q in t.range_quads(a, b) {
-                        if let Some(bx) = self.screen_box(sel.page, &q) {
-                            tint(fb, fw, fh, bx, SELECT.0, SELECT.1);
-                        }
+            for p in first..=last {
+                let (Some((a, b)), Some(t)) = (sel.page_range(p), self.texts.get(p)) else {
+                    continue;
+                };
+                for q in t.range_quads(a, b) {
+                    if let Some(bx) = self.screen_box(p, &q) {
+                        tint(fb, fw, fh, bx, SELECT.0, SELECT.1);
                     }
                 }
             }

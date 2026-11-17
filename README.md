@@ -49,7 +49,7 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
 L: panel de capas (se abre solo en los planos con capas; clic para encender
 o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista) ·
 Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
-arrastrar sobre texto: seleccionar · Ctrl+C copiar · Ctrl+A seleccionar la página.
+arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento.
 
 ## Principios de rendimiento
 

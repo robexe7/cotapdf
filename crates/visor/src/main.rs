@@ -7,7 +7,7 @@
 //! Ctrl+1 tamaño real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
 //! L: panel de capas (clic en una capa la enciende o apaga) ·
 //! Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
-//! arrastrar sobre texto: seleccionar · Ctrl+C copiar · Ctrl+A seleccionar la página.
+//! arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -58,8 +58,9 @@ struct App {
     search_open: bool,
     query: String,
     ui_text: Option<Text>,
-    clipboard: Option<arboard::Clipboard>,
     cursor_text: bool,
+    /// Aviso pasajero en la barra de título (p. ej. "Copiado: …").
+    status: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl App {
@@ -125,6 +126,9 @@ impl App {
                 );
                 if !self.goto.is_empty() {
                     t.push_str(&format!(" — ir a la página: {}", self.goto));
+                }
+                if let Some(s) = self.status.lock().unwrap().as_ref() {
+                    t.push_str(&format!(" — {s}"));
                 }
                 t
             }
@@ -282,8 +286,10 @@ impl App {
                 "c" | "C" => self.copy(),
                 "a" | "A" => {
                     if let Some(v) = &mut self.viewer {
-                        v.select_page();
+                        v.select_all();
                     }
+                    *self.status.lock().unwrap() =
+                        Some("Todo seleccionado: Ctrl+C para copiar".into());
                 }
                 "q" | "w" => el.exit(),
                 _ => {}
@@ -330,17 +336,30 @@ impl App {
 }
 
 impl App {
-    /// Copia el texto seleccionado al portapapeles.
+    /// Copia el texto seleccionado al portapapeles (en segundo plano: con
+    /// miles de páginas tarda un poco y la ventana no debe congelarse).
     fn copy(&mut self) {
-        let Some(text) = self.viewer.as_ref().and_then(|v| v.selected_text()) else {
+        let Some(v) = self.viewer.as_ref().filter(|v| v.has_selection()) else {
             return;
         };
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        if let Some(cb) = &mut self.clipboard {
-            let _ = cb.set_text(text);
-        }
+        *self.status.lock().unwrap() = Some("Copiando…".into());
+        let status = self.status.clone();
+        let proxy = self.proxy.clone();
+        v.copy_selection(Box::new(move |text, pages| {
+            let chars = text.chars().count();
+            let ok = arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(text))
+                .is_ok();
+            *status.lock().unwrap() = Some(if ok {
+                format!(
+                    "Copiado: {chars} caracteres de {pages} página{}",
+                    if pages == 1 { "" } else { "s" }
+                )
+            } else {
+                "No se pudo copiar al portapapeles".into()
+            });
+            let _ = proxy.send_event(Wake);
+        }));
     }
 
     fn toggle_panel(&mut self) {
@@ -559,6 +578,10 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let is_copy = matches!(event.logical_key.as_ref(), Key::Character("c" | "C" | "a" | "A"));
+                if !is_copy {
+                    *self.status.lock().unwrap() = None;
+                }
                 self.key(event.logical_key, el);
                 self.update_title();
             }
@@ -594,8 +617,8 @@ fn main() {
         search_open: false,
         query: String::new(),
         ui_text: None,
-        clipboard: None,
         cursor_text: false,
+        status: Arc::new(std::sync::Mutex::new(None)),
     };
     let _ = event_loop.run_app(&mut app);
 }

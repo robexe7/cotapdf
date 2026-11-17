@@ -237,16 +237,33 @@ impl Drop for Search {
     }
 }
 
-/// Selección de texto dentro de una página: caracteres [a, b) (sin ordenar).
+/// Selección de texto, que puede abarcar varias páginas: desde `anchor`
+/// (donde empezó) hasta `head` (donde está ahora), como (página, carácter).
+/// `usize::MAX` como carácter significa "hasta el final de la página".
 #[derive(Clone, Copy, Debug)]
 pub struct Selection {
-    pub page: usize,
-    pub anchor: usize,
-    pub head: usize,
+    pub anchor: (usize, usize),
+    pub head: (usize, usize),
 }
 
 impl Selection {
-    pub fn range(&self) -> (usize, usize) {
+    /// (inicio, fin) en orden de lectura.
+    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
         (self.anchor.min(self.head), self.anchor.max(self.head))
+    }
+
+    /// Caracteres [a, b) seleccionados en la página `p`, si alguno.
+    pub fn page_range(&self, p: usize) -> Option<(usize, usize)> {
+        let (s, e) = self.ordered();
+        if p < s.0 || p > e.0 {
+            return None;
+        }
+        let a = if p == s.0 { s.1 } else { 0 };
+        let b = if p == e.0 { e.1 } else { usize::MAX };
+        (b > a).then_some((a, b))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.head
     }
 }
