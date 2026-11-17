@@ -21,11 +21,12 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_inline_editor_hint, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, draw_badge, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource};
+use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -119,6 +120,8 @@ struct App {
     cursor_cross: bool,
     /// Midiendo un área: página y esquinas (en puntos de la página).
     area_pts: Option<(usize, Vec<Pt>)>,
+    /// Punto del dibujo al que se ha enganchado el cursor al medir.
+    snap: Option<(usize, Snap)>,
 }
 
 /// Cómo se describe una escala al usuario.
@@ -127,6 +130,9 @@ fn describe_scale(s: &Scale) -> String {
         ScaleSource::Pdf if s.ratio.is_empty() => "escala del PDF".into(),
         ScaleSource::Pdf => format!("escala {} (del PDF)", s.ratio),
         ScaleSource::Calibrated => format!("escala {} (calibrada)", s.ratio),
+        ScaleSource::Bar if s.ratio.is_empty() => format!("escala gráfica en {}", s.unit),
+        ScaleSource::Bar => format!("escala {} (escala gráfica del plano)", s.ratio),
+        ScaleSource::Text => format!("escala {} (rótulo del plano)", s.ratio),
         ScaleSource::Paper => "sin escala: mide mm de papel (usa Calibrar)".into(),
     }
 }
@@ -374,6 +380,16 @@ impl App {
     fn toggle_place(&mut self, p: Place, msg: &str) {
         self.annot_sel = None;
         self.area_pts = None;
+        if matches!(p, Place::Measure | Place::Area | Place::Calibrate) {
+            if let Some(v) = self.viewer.as_ref() {
+                let c = v.current_page();
+                for pg in [c, c + 1, c.saturating_sub(1)] {
+                    if pg < v.page_count() {
+                        v.want_measure(pg);
+                    }
+                }
+            }
+        }
         if self.place == Some(p) {
             self.place = None;
             *self.status.lock().unwrap() = None;
@@ -381,6 +397,53 @@ impl App {
             self.place = Some(p);
             *self.status.lock().unwrap() = Some(msg.into());
         }
+    }
+
+    /// Herramienta de medir activa.
+    fn measuring(&self) -> bool {
+        matches!(self.place, Some(Place::Measure | Place::Area | Place::Calibrate))
+    }
+
+    /// Busca a qué engancharse bajo el ratón (si se está midiendo; Alt lo evita).
+    fn update_snap(&mut self) -> bool {
+        let before = self.snap.map(|(p, s)| (p, s.pt, s.kind));
+        self.snap = None;
+        if self.measuring() && !self.mods.alt_key() && !self.mods.shift_key() {
+            let (lx, ly) = self.local();
+            let r = 10.0 * self.scale() as f64;
+            if let Some(v) = self.viewer.as_ref() {
+                if let Some((page, p)) = v.page_point(lx, ly) {
+                    self.snap = v.snap(page, p, (r / v.zoom()) as f32).map(|s| (page, s));
+                }
+            }
+        }
+        before != self.snap.map(|(p, s)| (p, s.pt, s.kind))
+    }
+
+    /// Punto donde cae la medida para el ratón en (lx, ly): el enganchado si
+    /// lo hay; con Mayús, en línea recta (0°, 45°, 90°...) desde el anterior.
+    fn measure_point(&self, lx: f64, ly: f64) -> (f64, f64) {
+        let Some(v) = self.viewer.as_ref() else { return (lx, ly) };
+        if self.mods.shift_key() {
+            let anchor = match (&self.drawing, &self.area_pts) {
+                (Some((_, pts)), _) if !pts.is_empty() => Some(pts[0]),
+                (_, Some((page, pts))) => pts.last().and_then(|p| v.page_to_screen(*page, *p)),
+                _ => None,
+            };
+            if let Some((ax, ay)) = anchor {
+                let (dx, dy) = (lx - ax, ly - ay);
+                let len = dx.hypot(dy);
+                let step = std::f64::consts::FRAC_PI_4;
+                let ang = (dy.atan2(dx) / step).round() * step;
+                return (ax + len * ang.cos(), ay + len * ang.sin());
+            }
+        }
+        if let Some((page, s)) = self.snap {
+            if let Some(p) = v.page_to_screen(page, s.pt) {
+                return p;
+            }
+        }
+        (lx, ly)
     }
 
     /// Escala con la que se medirá en el centro de la vista.
@@ -402,6 +465,13 @@ impl App {
         }
         let px = self.scale() as f64;
         let Some(v) = self.viewer.as_mut() else { return };
+        if v.page_measure(page).is_none() {
+            v.want_measure(page);
+            self.area_pts = Some((page, pts));
+            *self.status.lock().unwrap() =
+                Some("Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo".into());
+            return;
+        }
         let msg = match v.add_area(page, &pts, px / v.zoom()) {
             Ok(l) => format!("Área: {l} · Ctrl+Z deshace · Esc para terminar"),
             Err(e) => format!("No se pudo medir: {e}"),
@@ -419,11 +489,16 @@ impl App {
         if let Some(v) = self.viewer.as_mut() {
             if let TextTarget::Calibrate(len) = target {
                 let msg = match visor_core::motor::measure::parse_calibration(&text) {
-                    Some(c) => {
-                        let s = v.calibrate(len, c);
-                        self.place = Some(Place::Measure);
-                        format!("Escala calibrada: {}. Ya puedes medir (arrastra) · Esc para terminar", s.ratio)
-                    }
+                    Some(c) => match v.calibrate(page, len, c) {
+                        Ok(s) => {
+                            self.place = Some(Place::Measure);
+                            format!(
+                                "Escala de esta hoja calibrada: {}. Se guarda en el PDF · Ya puedes medir (arrastra)",
+                                s.ratio
+                            )
+                        }
+                        Err(e) => format!("No se pudo calibrar: {e}"),
+                    },
                     None => format!("No entiendo «{}»: escribe por ejemplo 3,5 m, 350 cm o 1:50", text.trim()),
                 };
                 *self.status.lock().unwrap() = Some(msg);
@@ -461,6 +536,12 @@ impl App {
                 let len = ((pb.x - pa.x) as f64).hypot((pb.y - pa.y) as f64);
                 self.text_input = Some((page, pb, (b.0, b.1 + 10.0 * px), String::new()));
                 self.text_target = TextTarget::Calibrate(len);
+                return;
+            }
+            if v.page_measure(page).is_none() {
+                v.want_measure(page);
+                *self.status.lock().unwrap() =
+                    Some("Un momento: aún estoy leyendo la escala de esta hoja. Vuelve a medir en un segundo".into());
                 return;
             }
             let msg = match v.add_distance(page, pa, pb, px / v.zoom()) {
@@ -1354,6 +1435,8 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::RedrawRequested => {
                 let z = self.zones();
                 let local = Some(self.local());
+                let measure_pt = local.map(|(x, y)| self.measure_point(x, y)).unwrap_or((0.0, 0.0));
+                let measuring = self.measuring();
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
                     return;
                 };
@@ -1490,6 +1573,8 @@ impl ApplicationHandler<Wake> for App {
                                     let len = ((pb.x - pa.x) as f64).hypot((pb.y - pa.y) as f64);
                                     let label = if place == Place::Calibrate {
                                         "Suelta y escribe la medida real".to_string()
+                                    } else if v.page_measure(*page).is_none() {
+                                        "Analizando la hoja…".to_string()
                                     } else {
                                         v.measure_scale(*page, pa).fmt_distance(len)
                                     };
@@ -1504,7 +1589,8 @@ impl ApplicationHandler<Wake> for App {
                                 .map(|(x, y)| (x as f32, y as f32))
                                 .collect();
                             let mut all = pts.clone();
-                            if let Some((mx, my)) = local {
+                            if local.is_some() {
+                                let (mx, my) = measure_pt;
                                 sp.push((mx as f32, my as f32));
                                 if let Some(p) = v.page_point_on(*page, mx, my) {
                                     all.push(p);
@@ -1519,11 +1605,61 @@ impl ApplicationHandler<Wake> for App {
                                 let r = 3.5 * scale;
                                 cv.fill((x - r) as i32, (y - r) as i32, (x + r) as i32, (y + r) as i32, 0x1F6FE0);
                             }
-                            if let (Some((mx, my)), true) = (local, all.len() >= 3) {
+                            if let (Some(_), true) = (local, all.len() >= 3) {
                                 let s = v.measure_scale(*page, all[0]);
                                 let label = s.fmt_area(visor_core::motor::measure::polygon_area(&all));
-                                draw_tag(&mut cv, t, mx, my, &label, scale);
+                                draw_tag(&mut cv, t, measure_pt.0, measure_pt.1, &label, scale);
                             }
+                        }
+                        // Imán: dónde se ha enganchado el cursor.
+                        if let Some((page, sn)) = self.snap.filter(|_| measuring) {
+                            if let Some((x, y)) = v.page_to_screen(page, sn.pt) {
+                                let (x, y) = (x as f32, y as f32);
+                                let r = 6.0 * scale;
+                                let c = 0xFF7A00;
+                                let lw = (1.8 * scale).max(1.5);
+                                match sn.kind {
+                                    SnapKind::End => draw_stroke(
+                                        &mut cv,
+                                        &[(x - r, y - r), (x + r, y - r), (x + r, y + r), (x - r, y + r), (x - r, y - r)],
+                                        lw,
+                                        c,
+                                    ),
+                                    SnapKind::Cross => {
+                                        draw_stroke(&mut cv, &[(x - r, y - r), (x + r, y + r)], lw, c);
+                                        draw_stroke(&mut cv, &[(x - r, y + r), (x + r, y - r)], lw, c);
+                                    }
+                                    SnapKind::Mid => draw_stroke(
+                                        &mut cv,
+                                        &[(x, y - r), (x + r, y + r * 0.8), (x - r, y + r * 0.8), (x, y - r)],
+                                        lw,
+                                        c,
+                                    ),
+                                    SnapKind::Line => draw_stroke(
+                                        &mut cv,
+                                        &[(x, y - r), (x + r, y), (x, y + r), (x - r, y), (x, y - r)],
+                                        lw,
+                                        c,
+                                    ),
+                                }
+                            }
+                        }
+                        // Escala de la hoja bajo el ratón (siempre a la vista al medir).
+                        if measuring {
+                            let at = local.and_then(|(x, y)| v.page_point(x, y)).unwrap_or((v.current_page(), Pt::new(0.0, 0.0)));
+                            let label = if v.page_measure(at.0).is_none() {
+                                v.want_measure(at.0);
+                                "Analizando la hoja…".to_string()
+                            } else {
+                                let s = v.measure_scale(at.0, at.1);
+                                let mut l = describe_scale(&s);
+                                if s.guessed {
+                                    l.push_str(" · calibra si no cuadra");
+                                }
+                                l
+                            };
+                            let top = if self.top_bar.is_some() { 52.0 } else { 10.0 };
+                            draw_badge(&mut cv, t, 10.0 * scale as f64, top * scale as f64, &format!("Medir · {label}"), scale);
                         }
                     }
                     // Trazo o forma que se está dibujando.
@@ -1788,6 +1924,11 @@ impl ApplicationHandler<Wake> for App {
                 });
                 self.update_title();
             }
+            WindowEvent::ModifiersChanged(m) if self.measuring() => {
+                self.mods = m.state();
+                self.update_snap();
+                self.redraw();
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -1840,7 +1981,8 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } if self.drawing.is_some() => {
                 self.mouse = position;
-                let p = self.local();
+                self.update_snap();
+                let p = if self.measuring() { self.measure_point(self.local().0, self.local().1) } else { self.local() };
                 let pen = self.place == Some(Place::Pen);
                 if let Some((_, pts)) = self.drawing.as_mut() {
                     if pen {
@@ -1905,7 +2047,10 @@ impl ApplicationHandler<Wake> for App {
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.area_pts.is_some() {
+                if self.measuring() {
+                    // Imán, goma elástica del área y la escala de la hoja bajo el ratón.
+                    self.mouse = position;
+                    self.update_snap();
                     self.redraw();
                 }
                 let old = self.local();
@@ -2058,12 +2203,14 @@ impl ApplicationHandler<Wake> for App {
                         Some(Place::Area) => {
                             let near = 10.0 * self.scale() as f64;
                             let mut finish = false;
+                            let (ex, ey) = self.measure_point(lx, ly);
                             if let Some(v) = self.viewer.as_ref() {
-                                if let Some((page, p)) = v.page_point(lx, ly) {
+                                let page = self.area_pts.as_ref().map(|a| a.0).or_else(|| v.page_point(lx, ly).map(|h| h.0));
+                                if let Some((page, p)) = page.and_then(|pg| v.page_point_on(pg, ex, ey).map(|p| (pg, p))) {
                                     match self.area_pts.as_mut() {
                                         Some((pg, pts)) if *pg == page => {
                                             let first = v.page_to_screen(page, pts[0]);
-                                            if pts.len() >= 3 && first.is_some_and(|f| (f.0 - lx).hypot(f.1 - ly) < near) {
+                                            if pts.len() >= 3 && first.is_some_and(|f| (f.0 - ex).hypot(f.1 - ey) < near) {
                                                 finish = true;
                                             } else {
                                                 pts.push(p);
@@ -2083,8 +2230,9 @@ impl ApplicationHandler<Wake> for App {
                             if self.text_input.is_some() {
                                 self.commit_text_input();
                             }
+                            let start = if self.measuring() { self.measure_point(lx, ly) } else { (lx, ly) };
                             if let Some((page, _)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
-                                self.drawing = Some((page, vec![(lx, ly)]));
+                                self.drawing = Some((page, vec![start]));
                                 self.dragging = true;
                                 self.drag_view = false;
                             }
@@ -2366,6 +2514,7 @@ fn main() {
         hover_annot: None,
         cursor_cross: false,
         area_pts: None,
+        snap: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

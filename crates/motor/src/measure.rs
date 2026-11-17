@@ -11,7 +11,10 @@ use crate::render::geom::Pt;
 use crate::writer::{write_real, write_string, Update};
 
 /// Puntos PDF por metro de papel.
-const PT_PER_M: f64 = 72.0 / 0.0254;
+pub const PT_PER_M: f64 = 72.0 / 0.0254;
+
+/// Nombre de la zona de escala que escribimos al calibrar una hoja.
+const CALIBRATED: &str = "Calibrada";
 
 /// De dónde sale la escala.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +23,10 @@ pub enum ScaleSource {
     Pdf,
     /// Calibrada por el usuario.
     Calibrated,
+    /// Escala gráfica dibujada en el plano (barra con 0, 10, 50... m).
+    Bar,
+    /// Rótulo de escala del plano ("ESCALA 1:100").
+    Text,
     /// Sin escala: se mide el papel.
     Paper,
 }
@@ -34,17 +41,19 @@ pub struct Scale {
     /// Texto de la escala ("1:50", "1 in = 10 ft"...).
     pub ratio: String,
     pub source: ScaleSource,
+    /// La unidad es una suposición (el PDF no la decía).
+    pub guessed: bool,
 }
 
 impl Scale {
     /// Sin escala: milímetros sobre el papel.
     pub fn paper() -> Scale {
-        Scale { per_pt: 25.4 / 72.0, unit: "mm".into(), ratio: "papel".into(), source: ScaleSource::Paper }
+        Scale { per_pt: 25.4 / 72.0, unit: "mm".into(), ratio: "papel".into(), source: ScaleSource::Paper, guessed: false }
     }
 
     /// Escala 1:n con el dibujo a su tamaño de papel; mide en metros.
     pub fn ratio(n: f64) -> Scale {
-        Scale { per_pt: n / PT_PER_M, unit: "m".into(), ratio: format!("1:{}", fmt_num(n, 0)), source: ScaleSource::Calibrated }
+        Scale { per_pt: n / PT_PER_M, unit: "m".into(), ratio: format!("1:{}", fmt_num(n, 0)), source: ScaleSource::Calibrated, guessed: false }
     }
 
     /// Calibrada: `pts` puntos de la página miden `real_m` metros.
@@ -53,7 +62,7 @@ impl Scale {
         let n = per_pt * PT_PER_M;
         // Escala equivalente, redondeada a algo legible (1:49,7 → 1:50).
         let round = if n >= 20.0 { n.round() } else { (n * 10.0).round() / 10.0 };
-        Scale { per_pt, unit: "m".into(), ratio: format!("≈1:{}", fmt_num(round, if n >= 20.0 { 0 } else { 1 })), source: ScaleSource::Calibrated }
+        Scale { per_pt, unit: "m".into(), ratio: format!("≈1:{}", fmt_num(round, if n >= 20.0 { 0 } else { 1 })), source: ScaleSource::Calibrated, guessed: false }
     }
 
     pub fn distance(&self, pts: f64) -> f64 {
@@ -152,10 +161,13 @@ pub fn scale_at(doc: &Document, page: usize, p: Pt) -> Option<Scale> {
         let unit = fd.get(b"U").and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
         let ratio = m.get(b"R").and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
         let ratio = ratio.trim().to_string();
-        found = Some(if unit.trim().is_empty() {
+        let ours = d.get(b"Name").and_then(|o| o.as_string()) == Some(CALIBRATED.as_bytes());
+        found = Some(if ours {
+            Scale { per_pt: c, unit: unit.trim().to_string(), ratio, source: ScaleSource::Calibrated, guessed: false }
+        } else if unit.trim().is_empty() {
             unitless(c, ratio)
         } else {
-            Scale { per_pt: c, unit: unit.trim().to_string(), ratio, source: ScaleSource::Pdf }
+            Scale { per_pt: c, unit: unit.trim().to_string(), ratio, source: ScaleSource::Pdf, guessed: false }
         });
     }
     found
@@ -176,9 +188,9 @@ fn unitless(c: f64, ratio: String) -> Scale {
     let k = c / (25.4 / 72.0);
     if let Some(&n) = COMMON.iter().find(|&&n| (k - n).abs() <= n * 0.002) {
         let r = if ratio.is_empty() { format!("1:{}", fmt_num(n, 0)) } else { ratio };
-        return Scale { per_pt: c / 1000.0, unit: "m".into(), ratio: format!("{r} (mm supuestos)"), source: ScaleSource::Pdf };
+        return Scale { per_pt: c / 1000.0, unit: "m".into(), ratio: format!("{r} (mm supuestos)"), source: ScaleSource::Pdf, guessed: true };
     }
-    Scale { per_pt: c, unit: "ud".into(), ratio, source: ScaleSource::Pdf }
+    Scale { per_pt: c, unit: "ud".into(), ratio, source: ScaleSource::Pdf, guessed: true }
 }
 
 /// Área (en puntos²) de un polígono.
@@ -400,5 +412,482 @@ pub fn add_area(doc: &Document, page: usize, pts: &[Pt], scale: &Scale, px: f64)
     set_ap(&mut d, ap);
     let annot = up.add(Object::Dict(d));
     attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
+// ----------------------------------------------------------------------
+// Detección automática de la escala de cada zona de la hoja
+// ----------------------------------------------------------------------
+
+/// Escala encontrada en el propio dibujo.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Detected {
+    pub scale: Scale,
+    /// Dónde está (centro de la barra o del rótulo), para saber a qué zona
+    /// de la hoja se refiere.
+    pub at: Pt,
+}
+
+/// Palabra de la página con su posición.
+#[derive(Clone, Debug)]
+struct Word {
+    text: String,
+    /// Centro.
+    c: (f64, f64),
+    /// Dirección de lectura (unitaria).
+    dir: (f64, f64),
+    /// Alto de la letra.
+    h: f64,
+    /// Medio largo a lo largo de la lectura.
+    half: f64,
+}
+
+/// Junta las letras en palabras (con su orientación, que en planos girados
+/// no es horizontal).
+fn words(t: &crate::render::text::TextPage) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut cur: Vec<&crate::render::text::TextChar> = Vec::new();
+    let flush = |cur: &mut Vec<&crate::render::text::TextChar>, out: &mut Vec<Word>| {
+        if cur.is_empty() {
+            return;
+        }
+        let a = cur[0].quad;
+        let b = cur[cur.len() - 1].quad;
+        let (bx, by) = ((a[0].x + a[3].x) as f64 / 2.0, (a[0].y + a[3].y) as f64 / 2.0);
+        let (ex, ey) = ((b[1].x + b[2].x) as f64 / 2.0, (b[1].y + b[2].y) as f64 / 2.0);
+        let len = (ex - bx).hypot(ey - by);
+        let h = ((a[3].x - a[0].x) as f64).hypot((a[3].y - a[0].y) as f64);
+        let dir = if len > 1e-6 {
+            ((ex - bx) / len, (ey - by) / len)
+        } else {
+            let (dx, dy) = ((a[1].x - a[0].x) as f64, (a[1].y - a[0].y) as f64);
+            let l = dx.hypot(dy).max(1e-9);
+            (dx / l, dy / l)
+        };
+        out.push(Word {
+            text: cur.iter().map(|c| c.c).collect(),
+            c: ((bx + ex) / 2.0, (by + ey) / 2.0),
+            dir,
+            h: h.max(0.1),
+            half: len / 2.0,
+        });
+        cur.clear();
+    };
+    for ch in &t.chars {
+        if ch.c.is_whitespace() || cur.last().is_some_and(|l| l.line != ch.line) {
+            flush(&mut cur, &mut out);
+        }
+        if !ch.c.is_whitespace() {
+            cur.push(ch);
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// Unidades de las escalas gráficas y su nombre normalizado.
+const UNITS: [(&str, &str); 13] = [
+    ("metres", "m"),
+    ("meters", "m"),
+    ("metros", "m"),
+    ("mts", "m"),
+    ("mm", "mm"),
+    ("cm", "cm"),
+    ("km", "km"),
+    ("ft", "ft"),
+    ("feet", "ft"),
+    ("\u{27}", "ft"),
+    ("mt", "m"),
+    ("m.", "m"),
+    ("m", "m"),
+];
+
+/// Número de una etiqueta de escala ("50", "100m", "2,5").
+fn label_value(s: &str) -> Option<(f64, Option<&'static str>)> {
+    let lower = s.to_lowercase();
+    let (num, unit) = UNITS
+        .iter()
+        .find_map(|(u, canon)| lower.strip_suffix(u).filter(|n| !n.is_empty()).map(|n| (n.to_string(), Some(*canon))))
+        .unwrap_or((lower.clone(), None));
+    let num = num.replace(',', ".");
+    if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    Some((num.parse().ok()?, unit))
+}
+
+fn unit_word(s: &str) -> Option<&'static str> {
+    let l = s.to_lowercase();
+    UNITS.iter().find(|(u, _)| *u == l).map(|(_, c)| *c)
+}
+
+/// "1:100", "1/500" → 100, 500.
+fn ratio_value(s: &str) -> Option<f64> {
+    let t = s.trim_end_matches([',', '.', ';', ')']);
+    let r = t.strip_prefix("1:").or_else(|| t.strip_prefix("1/"))?;
+    let n: f64 = r.replace(',', ".").parse().ok()?;
+    (1.0..=100_000.0).contains(&n).then_some(n)
+}
+
+/// Texto "1:N" para una escala en metros por punto.
+fn ratio_label(per_pt_m: f64) -> String {
+    let n = per_pt_m * PT_PER_M;
+    match COMMON.iter().find(|&&c| (n - c).abs() <= c * 0.015) {
+        Some(c) => format!("1:{}", fmt_num(*c, 0)),
+        None => format!("≈1:{}", fmt_num(n.round(), 0)),
+    }
+}
+
+/// Lado largo, en mm, de los tamaños de papel que se citan en los cajetines
+/// ("1:500 @ A1").
+fn paper_long_mm(s: &str) -> Option<f64> {
+    match s.trim_start_matches('@').to_uppercase().as_str() {
+        "A0" => Some(1189.0),
+        "A1" => Some(841.0),
+        "A2" => Some(594.0),
+        "A3" => Some(420.0),
+        "A4" => Some(297.0),
+        _ => None,
+    }
+}
+
+/// Busca escalas en la hoja: barras de escala gráfica (marcas del dibujo con
+/// sus números 0, 10, 50... al lado) y rótulos "ESCALA 1:100" (ignorando las
+/// pendientes "1:20" sueltas). `page_long` = lado largo de la página en pt.
+pub fn detect_scales(text: &crate::render::text::TextPage, geom: &crate::snap::Geometry, page_long: f64) -> Vec<Detected> {
+    let ws = words(text);
+    let mut out: Vec<Detected> = Vec::new();
+
+    // --- 1. Barras de escala gráfica ---
+    // Números agrupados por renglón (misma dirección, altura y línea).
+    let nums: Vec<(usize, f64)> =
+        ws.iter().enumerate().filter_map(|(i, w)| label_value(&w.text).map(|(v, _)| (i, v))).collect();
+    let mut used = vec![false; nums.len()];
+    for a in 0..nums.len() {
+        if used[a] {
+            continue;
+        }
+        let wa = &ws[nums[a].0];
+        let (u, v) = (wa.dir, (-wa.dir.1, wa.dir.0));
+        let along = |p: (f64, f64)| p.0 * u.0 + p.1 * u.1;
+        let across = |p: (f64, f64)| p.0 * v.0 + p.1 * v.1;
+        let mut group: Vec<usize> = Vec::new();
+        for b in a..nums.len() {
+            let wb = &ws[nums[b].0];
+            let same_dir = wb.dir.0 * u.0 + wb.dir.1 * u.1 > 0.985;
+            let same_size = (wb.h / wa.h - 1.0).abs() < 0.35;
+            if !used[b] && same_dir && same_size && (across(wb.c) - across(wa.c)).abs() < wa.h * 0.6 {
+                group.push(b);
+            }
+        }
+        for &g in &group {
+            used[g] = true;
+        }
+        // En un renglón puede haber varias barras o textos: se trocea donde
+        // hay huecos muy grandes.
+        group.sort_by(|&x, &y| along(ws[nums[x].0].c).total_cmp(&along(ws[nums[y].0].c)));
+        let mut runs: Vec<Vec<usize>> = Vec::new();
+        for &g in &group {
+            let w = &ws[nums[g].0];
+            match runs.last_mut() {
+                Some(r) if along(w.c) - along(ws[nums[*r.last().unwrap()].0].c) < w.h * 60.0 => r.push(g),
+                _ => runs.push(vec![g]),
+            }
+        }
+        for run in runs {
+            if run.len() < 2 || !run.iter().any(|&g| nums[g].1 == 0.0) {
+                continue;
+            }
+            let vals: Vec<f64> = run.iter().map(|&g| nums[g].1).collect();
+            let inc = vals.windows(2).all(|p| p[1] > p[0]);
+            let dec = vals.windows(2).all(|p| p[1] < p[0]);
+            if !inc && !dec {
+                continue;
+            }
+            if let Some(d) = fit_bar(&ws, &nums, &run, geom, u, v) {
+                out.push(d);
+            }
+        }
+    }
+
+    // --- 2. Rótulos de escala ---
+    for (i, w) in ws.iter().enumerate() {
+        let Some(n) = ratio_value(&w.text) else { continue };
+        let prev = ws[i.saturating_sub(3)..i].iter().any(|p| {
+            let l = p.text.to_lowercase();
+            let l = l.trim_end_matches([':', '.']);
+            matches!(l, "scale" | "escala" | "esc" | "e" | "echelle" | "échelle" | "maßstab" | "massstab" | "scala")
+        });
+        let paper = ws.get(i + 1).and_then(|nx| {
+            if nx.text == "@" {
+                ws.get(i + 2).and_then(|p| paper_long_mm(&p.text))
+            } else if nx.text.starts_with('@') {
+                paper_long_mm(&nx.text)
+            } else {
+                None
+            }
+        });
+        let dist = |d: &Detected| (d.at.x as f64 - w.c.0).hypot(d.at.y as f64 - w.c.1);
+        let near_bar = out.iter().any(|d| d.scale.source == ScaleSource::Bar && dist(d) < w.h * 40.0);
+        if !(prev || paper.is_some() || near_bar) {
+            continue; // probablemente una pendiente ("1:20")
+        }
+        // Si el cajetín dice "@ A1" y la hoja es de otro tamaño, el dibujo se
+        // ha impreso ampliado o reducido: se corrige.
+        let k = paper.map(|mm| mm / (page_long / 72.0 * 25.4)).filter(|k| (k - 1.0).abs() > 0.02).unwrap_or(1.0);
+        let per_pt = n / PT_PER_M * k;
+        // Junto a una barra: la barra manda (y si dicen lo mismo, se usa el
+        // rótulo exacto como nombre).
+        if let Some(b) = out
+            .iter_mut()
+            .find(|d| d.scale.source == ScaleSource::Bar && d.scale.unit == "m" && dist(d) < w.h * 40.0)
+        {
+            if (b.scale.per_pt / per_pt - 1.0).abs() < 0.02 {
+                b.scale.ratio = format!("1:{}", fmt_num(n, 0));
+            } else if !b.scale.ratio.contains("rótulo") {
+                // No coinciden: la barra está dibujada con el plano y se
+                // escala con él; el rótulo suele ser de un detalle pegado a
+                // otra escala. Se fía de la barra, pero se avisa.
+                b.scale.ratio = format!("{} (el rótulo dice 1:{})", b.scale.ratio, fmt_num(n, 0));
+            }
+            continue;
+        }
+        let ratio = if k != 1.0 {
+            format!("{} (impreso a otro tamaño)", ratio_label(per_pt))
+        } else {
+            format!("1:{}", fmt_num(n, 0))
+        };
+        out.push(Detected {
+            scale: Scale { per_pt, unit: "m".into(), ratio, source: ScaleSource::Text, guessed: false },
+            at: Pt::new(w.c.0 as f32, w.c.1 as f32),
+        });
+    }
+    out
+}
+
+/// Ajusta una barra de escala: busca las marcas del dibujo junto a los
+/// números y la relación "valor → posición" que mejor las explica.
+fn fit_bar(
+    ws: &[Word],
+    nums: &[(usize, f64)],
+    run: &[usize],
+    geom: &crate::snap::Geometry,
+    u: (f64, f64),
+    v: (f64, f64),
+) -> Option<Detected> {
+    let along = |p: (f64, f64)| p.0 * u.0 + p.1 * u.1;
+    let across = |p: (f64, f64)| p.0 * v.0 + p.1 * v.1;
+    let h = run.iter().map(|&g| ws[nums[g].0].h).fold(0.0, f64::max);
+    let labels: Vec<(f64, f64, f64)> = run
+        .iter()
+        .map(|&g| {
+            let w = &ws[nums[g].0];
+            (nums[g].1, along(w.c), w.half)
+        })
+        .collect();
+    let line = across(ws[nums[run[0]].0].c);
+    let lo = labels.iter().map(|l| l.1).fold(f64::MAX, f64::min);
+    let hi = labels.iter().map(|l| l.1).fold(f64::MIN, f64::max);
+    // Zona donde buscar la barra (pasada a coordenadas de la página).
+    let corners = [(lo - 6.0 * h, line - 8.0 * h), (hi + 10.0 * h, line - 8.0 * h), (lo - 6.0 * h, line + 8.0 * h), (hi + 10.0 * h, line + 8.0 * h)];
+    let pts: Vec<(f64, f64)> = corners.iter().map(|&(a, c)| (a * u.0 + c * v.0, a * u.1 + c * v.1)).collect();
+    let x0 = pts.iter().map(|p| p.0).fold(f64::MAX, f64::min);
+    let x1 = pts.iter().map(|p| p.0).fold(f64::MIN, f64::max);
+    let y0 = pts.iter().map(|p| p.1).fold(f64::MAX, f64::min);
+    let y1 = pts.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+    // Segmentos de la zona en coordenadas (a lo largo, a lo ancho).
+    let segs: Vec<(f64, f64, f64, f64)> = geom
+        .in_rect(x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+        .iter()
+        .map(|s| {
+            let (a, b) = ((s[0] as f64, s[1] as f64), (s[2] as f64, s[3] as f64));
+            (along(a), across(a), along(b), across(b))
+        })
+        .filter(|&(_, va, _, vb)| (va - line).abs() <= 8.0 * h && (vb - line).abs() <= 8.0 * h)
+        .collect();
+    // La barra: líneas largas paralelas a los números (al menos media escala).
+    // Así no se confunden con las marcas los trazos de las propias letras,
+    // que en los planos de CAD también son líneas.
+    // Tiene que pasar pegada a los números (a menos de tres alturas de letra)
+    // y por debajo de todos ellos, del primero al último.
+    let span = (hi - lo).max(h);
+    let first = labels.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let last = labels.iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+    let rails: Vec<(f64, f64, f64)> = segs
+        .iter()
+        .filter(|s| (s.3 - s.1).abs() < 0.02 * (s.2 - s.0).abs() && (s.2 - s.0).abs() >= 0.5 * span)
+        .map(|s| ((s.1 + s.3) / 2.0, s.0.min(s.2), s.0.max(s.2)))
+        .filter(|r| {
+            (r.0 - line).abs() <= 3.0 * h
+                && r.1 <= first.1 + first.2 + h
+                && r.2 >= last.1 - last.2 - h
+        })
+        .collect();
+    if rails.is_empty() {
+        return None;
+    }
+    let eps = 0.6;
+    let on_rail = |u: f64, v: f64| rails.iter().any(|r| (v - r.0).abs() <= eps && u >= r.1 - eps && u <= r.2 + eps);
+    let crosses_rail = |u: f64, va: f64, vb: f64| {
+        rails.iter().any(|r| r.0 >= va.min(vb) - eps && r.0 <= va.max(vb) + eps && u >= r.1 - eps && u <= r.2 + eps)
+    };
+    let mut ticks: Vec<f64> = Vec::new();
+    for &(ua, va, ub, vb) in &segs {
+        let (du, dv) = ((ub - ua).abs(), (vb - va).abs());
+        if du < 0.05 * dv.max(1e-9) && dv < 10.0 * h {
+            // Marca perpendicular que toca la barra.
+            let u = (ua + ub) / 2.0;
+            if crosses_rail(u, va, vb) {
+                ticks.push(u);
+            }
+        } else if dv < 0.02 * du {
+            // Tramos blancos y negros de la barra: sus extremos son marcas.
+            for (u, v) in [(ua, va), (ub, vb)] {
+                if on_rail(u, v) {
+                    ticks.push(u);
+                }
+            }
+        }
+    }
+    ticks.sort_by(f64::total_cmp);
+    ticks.dedup_by(|a, b| (*a - *b).abs() < 0.15);
+    let close = |t: f64, l: &(f64, f64, f64)| (t - l.1).abs() <= l.2 + 1.5 * h;
+    let nearest = |t: f64| ticks.iter().copied().min_by(|a, b| (a - t).abs().total_cmp(&(b - t).abs()));
+    let tol = 0.6;
+    // Valor → marca para una recta dada (solo las que encajan).
+    let matches = |k: f64, b: f64| -> Vec<(f64, f64)> {
+        labels
+            .iter()
+            .filter_map(|l| {
+                let t = b + k * l.0;
+                nearest(t).filter(|&x| (x - t).abs() <= tol && close(t, l)).map(|x| (l.0, x))
+            })
+            .collect()
+    };
+    let mut best: Option<(usize, f64, f64, f64)> = None; // (aciertos, error, k, b)
+    for i in 0..labels.len() {
+        for j in i + 1..labels.len() {
+            let (li, lj) = (&labels[i], &labels[j]);
+            for &ti in ticks.iter().filter(|&&t| close(t, li)) {
+                for &tj in ticks.iter().filter(|&&t| close(t, lj)) {
+                    let k = (tj - ti) / (lj.0 - li.0);
+                    if k.abs() < 1e-6 {
+                        continue;
+                    }
+                    let b = ti - k * li.0;
+                    let m = matches(k, b);
+                    let err: f64 = m.iter().map(|&(v, t)| (b + k * v - t).abs()).sum();
+                    if best.is_none_or(|bb| m.len() > bb.0 || (m.len() == bb.0 && err < bb.1)) {
+                        best = Some((m.len(), err, k, b));
+                    }
+                }
+            }
+        }
+    }
+    let (hits, _, k0, b0) = best?;
+    // Ajuste fino por mínimos cuadrados con todas las marcas que encajan.
+    let m = matches(k0, b0);
+    // El cero de la escala tiene que caer en una marca.
+    if !m.iter().any(|p| p.0 == 0.0) {
+        return None;
+    }
+    let n = m.len() as f64;
+    let (sv, st) = (m.iter().map(|p| p.0).sum::<f64>(), m.iter().map(|p| p.1).sum::<f64>());
+    let svv: f64 = m.iter().map(|p| p.0 * p.0).sum();
+    let svt: f64 = m.iter().map(|p| p.0 * p.1).sum();
+    let den = n * svv - sv * sv;
+    let (k, b) = if m.len() >= 2 && den.abs() > 1e-9 {
+        let k = (n * svt - sv * st) / den;
+        (k, (st - k * sv) / n)
+    } else {
+        (k0, b0)
+    };
+    // Unidad: pegada al número ("100m") o palabra suelta cerca ("m", "METERS").
+    let mut unit = run.iter().find_map(|&g| label_value(&ws[nums[g].0].text).and_then(|x| x.1));
+    if unit.is_none() {
+        unit = ws.iter().find_map(|w| {
+            let near = (across(w.c) - line).abs() < h * 1.5 && along(w.c) > lo - 3.0 * h && along(w.c) < hi + 12.0 * h;
+            if near {
+                unit_word(&w.text)
+            } else {
+                None
+            }
+        });
+    }
+    if hits < 3 {
+        return None;
+    }
+    let unit = unit.unwrap_or("m");
+    // Unidades del dibujo por punto, pasadas a metros (o pies).
+    let per_pt = 1.0 / k.abs();
+    let (per_pt, unit) = match unit {
+        "mm" => (per_pt / 1000.0, "m"),
+        "cm" => (per_pt / 100.0, "m"),
+        "km" => (per_pt * 1000.0, "m"),
+        u => (per_pt, u),
+    };
+    if unit == "m" && !(0.5..=100_000.0).contains(&(per_pt * PT_PER_M)) {
+        return None;
+    }
+    // Muy cerca (1 %) de una escala normalizada: es esa; la diferencia es
+    // imprecisión del dibujo de la barra, no una escala rara.
+    let per_pt = if unit == "m" {
+        let n = per_pt * PT_PER_M;
+        COMMON.iter().find(|&&c| (n - c).abs() <= c * 0.01).map(|&c| c / PT_PER_M).unwrap_or(per_pt)
+    } else {
+        per_pt
+    };
+    let ratio = if unit == "m" { ratio_label(per_pt) } else { String::new() };
+    let mid = b + k * (labels.iter().map(|l| l.0).fold(0.0, f64::max) / 2.0);
+    let at = (mid * u.0 + line * v.0, mid * u.1 + line * v.1);
+    Some(Detected {
+        scale: Scale { per_pt, unit: unit.into(), ratio, source: ScaleSource::Bar, guessed: false },
+        at: Pt::new(at.0 as f32, at.1 as f32),
+    })
+}
+
+/// Escala detectada que corresponde al punto `p`: si todas dicen lo mismo,
+/// esa; si la hoja tiene varias zonas a distinta escala, la más cercana.
+pub fn pick(found: &[Detected], p: Pt) -> Option<&Detected> {
+    let first = found.first()?;
+    if found.iter().all(|d| d.scale.unit == first.scale.unit && (d.scale.per_pt / first.scale.per_pt - 1.0).abs() < 0.01) {
+        return found.iter().find(|d| d.scale.source == ScaleSource::Bar).or(Some(first));
+    }
+    found.iter().min_by(|a, b| {
+        let da = ((a.at.x - p.x) as f64).hypot((a.at.y - p.y) as f64);
+        let db = ((b.at.x - p.x) as f64).hypot((b.at.y - p.y) as f64);
+        da.total_cmp(&db)
+    })
+}
+
+/// Guarda en la hoja la escala calibrada (como zona /VP que cubre toda la
+/// página), para que al volver a abrir el PDF, aquí o en Acrobat, ya mida bien.
+pub fn set_page_scale(doc: &Document, page: usize, scale: &Scale) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let pg = doc.page(page)?;
+    let mb = pg.media_box;
+    let mut vp = Dict::new();
+    vp.insert(b"Type".to_vec(), Object::Name(b"Viewport".to_vec()));
+    vp.insert(b"BBox".to_vec(), Object::Array(vec![real(mb.x0), real(mb.y0), real(mb.x1), real(mb.y1)]));
+    vp.insert(b"Name".to_vec(), Object::String(CALIBRATED.as_bytes().to_vec()));
+    vp.insert(b"Measure".to_vec(), Object::Dict(measure_dict(scale)));
+    // Se quitan calibraciones nuestras anteriores y se pone la nueva al
+    // final (manda la última zona que contiene el punto).
+    let mut list: Vec<Object> = match pg.dict.get(b"VP") {
+        Some(o) => doc.resolve(o)?.as_array().map(|a| a.to_vec()).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    list.retain(|o| {
+        let name = doc
+            .resolve(o)
+            .ok()
+            .and_then(|d| d.as_dict().and_then(|d| d.get(b"Name")).and_then(|n| n.as_string()).map(|n| n.to_vec()));
+        name.as_deref() != Some(CALIBRATED.as_bytes())
+    });
+    list.push(Object::Dict(vp));
+    let mut pd = pg.dict.clone();
+    pd.insert(b"VP".to_vec(), Object::Array(list));
+    let mut up = Update::new(doc);
+    up.set(pg.id, Object::Dict(pd));
     up.apply(doc)
 }

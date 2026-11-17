@@ -26,6 +26,7 @@ pub mod object;
 pub mod objstm;
 pub mod pages;
 pub mod parser;
+pub mod snap;
 pub mod render;
 pub mod writer;
 pub mod xref;

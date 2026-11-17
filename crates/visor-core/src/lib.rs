@@ -11,5 +11,5 @@ pub mod text;
 pub mod viewer;
 
 pub use motor;
-pub use viewer::Viewer;
+pub use viewer::{PageMeasure, Viewer};
 pub mod ui;

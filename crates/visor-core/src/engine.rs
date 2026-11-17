@@ -194,6 +194,12 @@ impl Shared {
         q.jobs.is_empty() && q.running.is_empty()
     }
 
+    /// Display list de una página con las capas actuales (la construye si
+    /// hace falta; `None` si otro hilo la está construyendo ahora mismo).
+    pub fn display_list(&self, page: usize) -> Option<Arc<DisplayList>> {
+        self.list(page, self.gen())
+    }
+
     fn list(&self, page: usize, gen: u32) -> Option<Arc<DisplayList>> {
         let now = self.frame.load(Ordering::Relaxed);
         let key = (page, gen);

@@ -392,7 +392,8 @@ fn annotate_cmd(path: &str, out: &str, n: &str, kind: &str, rest: &[String]) -> 
     Ok(())
 }
 
-/// Escala de cada página (la que declara el PDF).
+/// Escalas de cada página: la que declara el PDF y las que se detectan en
+/// el dibujo (barras de escala gráfica y rótulos "ESCALA 1:100").
 fn scale_cmd(path: &str) -> Result<(), String> {
     use motor::render::geom::Pt;
     let (doc, _) = open(path)?;
@@ -400,17 +401,31 @@ fn scale_cmd(path: &str) -> Result<(), String> {
         let pg = doc.page(p).map_err(|e| e.to_string())?;
         let (w, h) = pg.size();
         let c = Pt::new((w / 2.0) as f32, (h / 2.0) as f32);
-        match motor::measure::scale_at(&doc, p, c) {
-            Some(s) => println!(
-                "pág. {:>3}  {}  1 pt = {} {}  (100 pt = {})",
-                p + 1,
-                if s.ratio.is_empty() { "escala del PDF" } else { &s.ratio },
-                motor::measure::fmt_num(s.per_pt, 6),
-                s.unit,
-                s.fmt_distance(100.0)
-            ),
-            None => println!("pág. {:>3}  sin escala", p + 1),
+        let t0 = Instant::now();
+        let list = render::build_display_list(&doc, &pg).map_err(|e| e.to_string())?;
+        let geom = motor::snap::Geometry::from_display_list(&list);
+        let text = render::extract_text(&doc, &pg).map_err(|e| e.to_string())?;
+        let found = motor::measure::detect_scales(&text, &geom, w.max(h));
+        let el = t0.elapsed();
+        let vp = motor::measure::scale_at(&doc, p, c);
+        let mut line = format!("pág. {:>3}  ", p + 1);
+        if let Some(s) = &vp {
+            line.push_str(&format!("PDF: {} {} · ", if s.ratio.is_empty() { "escala" } else { &s.ratio }, s.fmt_distance(100.0)));
         }
+        if found.is_empty() {
+            line.push_str("nada detectado");
+        }
+        for d in &found {
+            let kind = match d.scale.source {
+                motor::measure::ScaleSource::Bar => "barra",
+                _ => "rótulo",
+            };
+            line.push_str(&format!(
+                "[{kind} {} en ({:.0},{:.0}): 100 pt = {}] ",
+                d.scale.ratio, d.at.x, d.at.y, d.scale.fmt_distance(100.0)
+            ));
+        }
+        println!("{line} ({} líneas, {})", geom.len(), ms(el));
     }
     Ok(())
 }

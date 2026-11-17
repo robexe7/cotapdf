@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use motor::annot::{AnnotInfo, Markup, Shape};
-use motor::measure::{Calibration, Scale};
+use motor::measure::{Calibration, Scale, ScaleSource};
 use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, TileKey, TILE};
@@ -74,8 +74,20 @@ pub struct Viewer {
     fields: Vec<motor::forms::Field>,
     /// Anotaciones por página (caché).
     annots: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<AnnotInfo>>>>,
-    /// Escala calibrada por el usuario (para todo el documento).
-    calibration: Option<Scale>,
+    /// Hojas analizadas para medir (escalas detectadas y geometría del imán)
+    /// y las que se están analizando.
+    measures: Arc<std::sync::Mutex<std::collections::HashMap<usize, Arc<PageMeasure>>>>,
+    measuring: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    /// Identidad de las páginas (para saber si el análisis sigue valiendo).
+    page_ids: Vec<motor::ObjRef>,
+}
+
+/// Lo que se sabe de una hoja para medir en ella.
+pub struct PageMeasure {
+    /// Todos los trazos, para engancharse a esquinas, cruces y líneas.
+    pub geom: motor::snap::Geometry,
+    /// Escalas encontradas en el dibujo (barras y rótulos), por zonas.
+    pub scales: Vec<motor::measure::Detected>,
 }
 
 /// Tinte de los campos rellenables (como hace Acrobat).
@@ -162,7 +174,9 @@ impl Viewer {
             thumbs_wanted: None,
             fields: Vec::new(),
             annots: Default::default(),
-            calibration: None,
+            measures: Default::default(),
+            measuring: Default::default(),
+            page_ids: Vec::new(),
         }
         .with_fields())
     }
@@ -485,6 +499,8 @@ impl Viewer {
 
     fn with_fields(mut self) -> Viewer {
         self.fields = motor::forms::fields(&self.engine.shared.doc);
+        let d = &self.engine.shared.doc;
+        self.page_ids = (0..d.page_count()).filter_map(|i| d.page(i).ok().map(|p| p.id)).collect();
         self
     }
 
@@ -704,6 +720,15 @@ impl Viewer {
         self.texts = Arc::new(TextCache::new());
         self.fields = motor::forms::fields(&self.engine.shared.doc);
         self.annots.lock().unwrap().clear();
+        // El análisis para medir sigue valiendo si las hojas son las mismas
+        // (añadir una anotación apenas cambia el dibujo); si se han
+        // reordenado, borrado o girado, se rehace.
+        let ids: Vec<motor::ObjRef> =
+            (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
+        if ids != self.page_ids || relayout {
+            self.measures.lock().unwrap().clear();
+        }
+        self.page_ids = ids;
         self.page_layers.clear();
         self.selection = None;
         self.old_gen = None;
@@ -872,24 +897,89 @@ impl Viewer {
     // Medir
     // ------------------------------------------------------------------
 
-    /// Escala para medir en el punto `p` de la página: la calibrada por el
-    /// usuario, la que declara el PDF o, si no, milímetros de papel.
+    /// Escala para medir en el punto `p` de la página. Por orden: la
+    /// calibrada por el usuario en esa hoja; la que declara el PDF con su
+    /// unidad; la detectada en el dibujo para esa zona (barra de escala
+    /// gráfica o rótulo); la del PDF con unidad supuesta; mm de papel.
     pub fn measure_scale(&self, page: usize, p: Pt) -> Scale {
-        self.calibration
-            .clone()
-            .or_else(|| motor::measure::scale_at(&self.engine.shared.doc, page, p))
-            .unwrap_or_else(Scale::paper)
+        let vp = motor::measure::scale_at(&self.engine.shared.doc, page, p);
+        if let Some(s) = vp.as_ref().filter(|s| s.source == ScaleSource::Calibrated || !s.guessed) {
+            return s.clone();
+        }
+        match self.page_measure(page) {
+            Some(m) => {
+                if let Some(d) = motor::measure::pick(&m.scales, p) {
+                    return d.scale.clone();
+                }
+            }
+            None => self.want_measure(page),
+        }
+        vp.unwrap_or_else(Scale::paper)
     }
 
-    /// Calibra la escala de todo el documento: `pts` puntos de la página
-    /// miden lo escrito (una longitud o una escala 1:n).
-    pub fn calibrate(&mut self, pts: f64, c: Calibration) -> Scale {
+    /// La hoja ya está analizada (escalas detectadas y geometría para el imán).
+    pub fn page_measure(&self, page: usize) -> Option<Arc<PageMeasure>> {
+        self.measures.lock().unwrap().get(&page).cloned()
+    }
+
+    /// Pide analizar la hoja en segundo plano (si no lo está ya).
+    pub fn want_measure(&self, page: usize) {
+        if self.measures.lock().unwrap().contains_key(&page) || !self.measuring.lock().unwrap().insert(page) {
+            return;
+        }
+        let shared = self.engine.shared.clone();
+        let texts = self.texts.clone();
+        let measures = self.measures.clone();
+        let measuring = self.measuring.clone();
+        let notify = self.notify.clone();
+        std::thread::spawn(move || {
+            // Si otro hilo está construyendo la display list, se espera.
+            let t0 = Instant::now();
+            let list = loop {
+                if let Some(l) = shared.display_list(page) {
+                    break Some(l);
+                }
+                if t0.elapsed() > Duration::from_secs(30) {
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            if let (Some(list), Some(text)) = (list, texts.load(&shared.doc, page)) {
+                let geom = motor::snap::Geometry::from_display_list(&list);
+                let long = shared.doc.page(page).map(|p| {
+                    let (w, h) = p.size();
+                    w.max(h)
+                });
+                let scales = motor::measure::detect_scales(&text, &geom, long.unwrap_or(842.0));
+                measures.lock().unwrap().insert(page, Arc::new(PageMeasure { geom, scales }));
+            }
+            measuring.lock().unwrap().remove(&page);
+            notify();
+        });
+    }
+
+    /// Punto del dibujo al que engancharse cerca de `p` (radio en puntos).
+    pub fn snap(&self, page: usize, p: Pt, radius: f32) -> Option<motor::snap::Snap> {
+        match self.page_measure(page) {
+            Some(m) => m.geom.snap(p, radius),
+            None => {
+                self.want_measure(page);
+                None
+            }
+        }
+    }
+
+    /// Calibra la escala de la hoja: `pts` puntos de la página miden lo
+    /// escrito (una longitud o una escala 1:n). Se guarda en el propio PDF
+    /// (con deshacer) para que al reabrirlo ya mida bien.
+    pub fn calibrate(&mut self, page: usize, pts: f64, c: Calibration) -> motor::Result<Scale> {
         let s = match c {
             Calibration::Length(m) => Scale::calibrated(pts, m),
             Calibration::Ratio(n) => Scale::ratio(n),
         };
-        self.calibration = Some(s.clone());
-        s
+        let bytes = motor::measure::set_page_scale(&self.engine.shared.doc, page, &s)?;
+        self.apply_bytes(bytes)?;
+        Ok(s)
     }
 
     /// Punto de la pantalla de un punto de la página.

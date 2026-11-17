@@ -106,3 +106,99 @@ fn cota_y_area_como_anotaciones() {
     // 200×200 pt a 1:100 = 7,06 × 7,06 m = 49,78 m².
     assert_eq!(l[1].contents, "49,78 m²");
 }
+
+/// Hoja con una barra de escala gráfica 1:1000 (0-10-50-100 m) con su rótulo
+/// debajo, pendientes "1:20" sueltas que no son escalas y un detalle a otra
+/// escala con su rótulo "ESCALA 1:200".
+fn plano_con_barra() -> Vec<u8> {
+    let k = 72.0 / 25.4; // pt por metro a 1:1000 (1 m = 1 mm de papel)
+    let (x0, y0) = (100.0, 100.0);
+    let mut c = String::from("0 0 0 RG 0.5 w\n");
+    // Bordes de la barra y tramos negros alternos.
+    c += &format!("{x0} {y0} m {} {y0} l S {x0} {} m {} {} l S\n", x0 + 100.0 * k, y0 + 5.0, x0 + 100.0 * k, y0 + 5.0);
+    for (a, b) in [(0.0, 10.0), (20.0, 30.0), (50.0, 100.0)] {
+        c += &format!("0 0 0 rg {} {y0} {} 5 re f\n", x0 + a * k, (b - a) * k);
+    }
+    for v in [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 100.0] {
+        c += &format!("{} {y0} m {} {} l S\n", x0 + v * k, x0 + v * k, y0 + 5.0);
+    }
+    // Números encima (centrados en su marca) y el rótulo debajo.
+    let label = |t: &str, x: f64, y: f64| format!("BT /F1 8 Tf {} {y} Td ({t}) Tj ET\n", x - t.len() as f64 * 2.2);
+    for (t, v) in [("0", 0.0), ("10", 10.0), ("50", 50.0), ("100", 100.0)] {
+        c += &label(t, x0 + v * k, y0 + 8.0);
+    }
+    c += &label("m", x0 + 100.0 * k + 12.0, y0 + 8.0);
+    c += &label("1:1000", x0 + 10.0, y0 - 12.0);
+    // Pendientes de rampa (no son escalas).
+    c += &label("1:20", 400.0, 500.0);
+    c += &label("1:12", 420.0, 520.0);
+    // Detalle a otra escala.
+    c += "BT /F1 9 Tf 450 700 Td (ESCALA 1:200) Tj ET\n";
+    let c = c.into_bytes();
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        [format!("<< /Length {} >>\nstream\n", c.len()).as_bytes(), &c, b"\nendstream"].concat(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+fn detectar(bytes: Vec<u8>) -> (Document, Vec<measure::Detected>) {
+    let doc = Document::from_bytes(bytes).unwrap();
+    let pg = doc.page(0).unwrap();
+    let list = build_display_list(&doc, &pg).unwrap();
+    let geom = motor::snap::Geometry::from_display_list(&list);
+    let text = motor::render::extract_text(&doc, &pg).unwrap();
+    let found = measure::detect_scales(&text, &geom, 792.0);
+    (doc, found)
+}
+
+#[test]
+fn detecta_barra_y_rotulos_por_zonas() {
+    let (_, found) = detectar(plano_con_barra());
+    let bars: Vec<_> = found.iter().filter(|d| d.scale.source == ScaleSource::Bar).collect();
+    assert_eq!(bars.len(), 1, "{found:#?}");
+    let b = &bars[0].scale;
+    assert_eq!(b.ratio, "1:1000");
+    assert_eq!(b.fmt_distance(72.0 / 25.4 * 100.0), "100,0 m");
+    // El rótulo del detalle sí; las pendientes no.
+    let texts: Vec<&str> = found.iter().filter(|d| d.scale.source == ScaleSource::Text).map(|d| d.scale.ratio.as_str()).collect();
+    assert_eq!(texts, ["1:200"]);
+    // Cada zona usa la suya.
+    assert_eq!(measure::pick(&found, Pt::new(200.0, 150.0)).unwrap().scale.ratio, "1:1000");
+    assert_eq!(measure::pick(&found, Pt::new(470.0, 650.0)).unwrap().scale.ratio, "1:200");
+}
+
+#[test]
+fn calibrar_una_hoja_se_guarda_en_el_pdf() {
+    let doc = Document::from_bytes(plano_con_barra()).unwrap();
+    assert!(measure::scale_at(&doc, 0, Pt::new(10.0, 10.0)).is_none());
+    let s = Scale::calibrated(283.4646, 5.0);
+    let b = measure::set_page_scale(&doc, 0, &s).unwrap();
+    let d = Document::from_bytes(b).unwrap();
+    let got = measure::scale_at(&d, 0, Pt::new(10.0, 10.0)).unwrap();
+    assert_eq!(got.source, ScaleSource::Calibrated);
+    assert_eq!(got.fmt_distance(283.4646), "5,00 m");
+    // Recalibrar sustituye la anterior (no se acumulan).
+    let b2 = measure::set_page_scale(&d, 0, &Scale::ratio(100.0)).unwrap();
+    let d2 = Document::from_bytes(b2).unwrap();
+    let vp = d2.page(0).unwrap().dict.get(b"VP").cloned().unwrap();
+    assert_eq!(d2.resolve(&vp).unwrap().as_array().unwrap().len(), 1);
+    assert_eq!(measure::scale_at(&d2, 0, Pt::new(1.0, 1.0)).unwrap().ratio, "1:100");
+}

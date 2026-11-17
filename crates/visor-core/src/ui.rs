@@ -1219,6 +1219,19 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
     }
 }
 
+/// Etiqueta fija con su esquina superior izquierda en (x, y) (la escala que
+/// se está usando al medir).
+pub fn draw_badge(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, scale: f32) {
+    let size = 13.0 * scale;
+    let pad = 8.0 * scale;
+    let w = text.width(label, size) + 2.0 * pad;
+    let h = size + 2.0 * pad;
+    let (x0, y0) = (x as f32, y as f32);
+    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x1B3A6B);
+    cv.fill(x0 as i32, y0 as i32, (x0 + 3.0 * scale) as i32, (y0 + h) as i32, 0x4C8BF5);
+    text.draw(cv, x0 + pad + 2.0 * scale, y0 + pad + size * 0.8, label, size, 0xFFFFFF);
+}
+
 /// Etiqueta oscura junto al cursor (la medida mientras se dibuja).
 pub fn draw_tag(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, scale: f32) {
     let size = 13.0 * scale;

@@ -78,7 +78,9 @@ nota se ve su texto ·
 medir: botón Medir (arrastrar entre dos puntos), Área (clic en cada esquina;
 Intro o clic en la primera cierra, Retroceso quita la última, Esc descarta) y
 Calibrar (trazar una medida conocida y escribir cuánto mide); la medida se
-ve en directo junto al cursor.
+ve en directo junto al cursor; arriba a la izquierda, la escala que se está
+usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
+△ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
 
 ## Principios de rendimiento
 
@@ -153,11 +155,17 @@ ve en directo junto al cursor.
       con su apariencia generada (se ve igual en cualquier visor); escribir
       texto en cualquier sitio; dibujar la firma, que se recuerda, y
       colocarla. Símbolos ZapfDingbats de las casillas dibujados por el motor.
-- [x] **Mediciones:** usa la escala que declara el PDF (zonas /VP con
-      /Measure; si AutoCAD deja la unidad en blanco y el factor es una escala
-      habitual en milímetros, se mide en metros y se avisa de la suposición);
-      calibrar trazando una medida conocida ("3,5 m", "350 cm" o "1:50");
-      cotas y áreas con su medida escrita, que Acrobat reconoce como medidas.
+- [x] **Mediciones:** cada hoja (y cada zona de una hoja) mide con su
+      escala sin hacer nada: la que declara el PDF (zonas /VP), la **escala
+      gráfica** dibujada en el plano (marcas de la barra + números 0-10-50 m,
+      ajustadas por mínimos cuadrados: exacta aunque el plano se haya
+      impreso a otro tamaño) o el rótulo "ESCALA 1:100" (las pendientes
+      "1:20" sueltas se ignoran). Si un rótulo contradice a su barra, manda
+      la barra y se avisa. Calibrar una hoja ("3,5 m", "350 cm", "1:50") la
+      guarda en el PDF. **Imán**: el cursor se engancha a extremos, cruces,
+      puntos medios y líneas del dibujo (rejilla espacial: microsegundos con
+      más de un millón de trazos); Mayús mide a 0/45/90°; Alt suelta el imán.
+      Cotas y áreas con su medida escrita, que Acrobat reconoce como medidas.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
       elegir colores y grosores.
