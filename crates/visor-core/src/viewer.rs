@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use motor::annot::{AnnotInfo, Markup, Shape};
+use motor::measure::{Calibration, Scale};
 use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, TileKey, TILE};
@@ -73,6 +74,8 @@ pub struct Viewer {
     fields: Vec<motor::forms::Field>,
     /// Anotaciones por página (caché).
     annots: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<AnnotInfo>>>>,
+    /// Escala calibrada por el usuario (para todo el documento).
+    calibration: Option<Scale>,
 }
 
 /// Tinte de los campos rellenables (como hace Acrobat).
@@ -159,6 +162,7 @@ impl Viewer {
             thumbs_wanted: None,
             fields: Vec::new(),
             annots: Default::default(),
+            calibration: None,
         }
         .with_fields())
     }
@@ -862,6 +866,58 @@ impl Viewer {
     pub fn set_annot_contents(&mut self, id: motor::ObjRef, text: &str) -> motor::Result<()> {
         let b = motor::annot::set_contents(&self.engine.shared.doc, id, text)?;
         self.apply_bytes(b)
+    }
+
+    // ------------------------------------------------------------------
+    // Medir
+    // ------------------------------------------------------------------
+
+    /// Escala para medir en el punto `p` de la página: la calibrada por el
+    /// usuario, la que declara el PDF o, si no, milímetros de papel.
+    pub fn measure_scale(&self, page: usize, p: Pt) -> Scale {
+        self.calibration
+            .clone()
+            .or_else(|| motor::measure::scale_at(&self.engine.shared.doc, page, p))
+            .unwrap_or_else(Scale::paper)
+    }
+
+    /// Calibra la escala de todo el documento: `pts` puntos de la página
+    /// miden lo escrito (una longitud o una escala 1:n).
+    pub fn calibrate(&mut self, pts: f64, c: Calibration) -> Scale {
+        let s = match c {
+            Calibration::Length(m) => Scale::calibrated(pts, m),
+            Calibration::Ratio(n) => Scale::ratio(n),
+        };
+        self.calibration = Some(s.clone());
+        s
+    }
+
+    /// Punto de la pantalla de un punto de la página.
+    pub fn page_to_screen(&self, page: usize, p: Pt) -> Option<(f64, f64)> {
+        let z = self.zoom;
+        let (px, py, _, _) = self.layout.rect(page);
+        let pg = self.engine.shared.doc.page(page).ok()?;
+        let (m, _, _) = motor::render::page_matrix(&pg, z);
+        let (x, y) = m.apply(p.x as f64, p.y as f64);
+        Some((x + (px - self.x) * z, y + (py - self.y) * z))
+    }
+
+    /// Cota entre dos puntos de la página. `px` = puntos por píxel de pantalla.
+    pub fn add_distance(&mut self, page: usize, a: Pt, b: Pt, px: f64) -> motor::Result<String> {
+        let s = self.measure_scale(page, a);
+        let label = s.fmt_distance(((b.x - a.x) as f64).hypot((b.y - a.y) as f64));
+        let bytes = motor::measure::add_distance(&self.engine.shared.doc, page, a, b, &s, px)?;
+        self.apply_bytes(bytes)?;
+        Ok(label)
+    }
+
+    /// Área de un polígono de la página.
+    pub fn add_area(&mut self, page: usize, pts: &[Pt], px: f64) -> motor::Result<String> {
+        let s = self.measure_scale(page, pts[0]);
+        let label = s.fmt_area(motor::measure::polygon_area(pts));
+        let bytes = motor::measure::add_area(&self.engine.shared.doc, page, pts, &s, px)?;
+        self.apply_bytes(bytes)?;
+        Ok(label)
     }
 
     /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.

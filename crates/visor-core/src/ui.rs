@@ -921,6 +921,9 @@ pub enum Tool {
     Rect,
     Ellipse,
     Arrow,
+    Measure,
+    Area,
+    Calibrate,
     Search,
     Layers,
 }
@@ -946,6 +949,9 @@ impl Tool {
             Tool::Rect => "Rectángulo: arrastra sobre la página",
             Tool::Ellipse => "Elipse: arrastra sobre la página",
             Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
+            Tool::Measure => "Medir distancia: arrastra entre dos puntos",
+            Tool::Area => "Medir área: clic en cada esquina e Intro para cerrar",
+            Tool::Calibrate => "Calibrar la escala: traza una medida conocida",
             Tool::Search => "Buscar (Ctrl+F)",
             Tool::Layers => "Capas (L)",
         }
@@ -1183,8 +1189,52 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             draw_stroke(cv, &[(ax, ay), (bx, by)], t * 1.2, c);
             draw_stroke(cv, &[(bx - s * 0.7, by), (bx, by), (bx, by + s * 0.7)], t * 1.2, c);
         }
+        Tool::Measure => {
+            // Cota: línea con topes.
+            cv.fill((cx - s) as i32, (cy - t / 2.0) as i32, (cx + s) as i32, (cy + t / 2.0).ceil() as i32, c);
+            for x in [cx - s, cx + s - t] {
+                cv.fill(x as i32, (cy - s * 0.55) as i32, (x + t).ceil() as i32, (cy + s * 0.55) as i32, c);
+            }
+            cv.poly(&[(cx - s + t, cy), (cx - s * 0.5, cy - s * 0.3), (cx - s * 0.5, cy + s * 0.3)], c);
+            cv.poly(&[(cx + s - t, cy), (cx + s * 0.5, cy - s * 0.3), (cx + s * 0.5, cy + s * 0.3)], c);
+        }
+        Tool::Area => {
+            let outer = [(cx - s * 0.9, cy + s * 0.8), (cx - s * 0.6, cy - s * 0.8), (cx + s * 0.9, cy - s * 0.5), (cx + s * 0.6, cy + s * 0.8)];
+            cv.poly(&outer, c);
+            let k = 0.55;
+            let inner: Vec<(f32, f32)> = outer.iter().map(|&(x, y)| (cx + (x - cx) * k, cy + (y - cy) * k)).collect();
+            cv.poly(&inner, BAR);
+            cv.fill((cx - t * 0.8) as i32, (cy - t * 0.8) as i32, (cx + t * 0.8) as i32, (cy + t * 0.8) as i32, c);
+        }
+        Tool::Calibrate => {
+            // Regla con marcas.
+            frame(cv, cx - s, cy - s * 0.4, cx + s, cy + s * 0.4, t, c);
+            for i in 1..5 {
+                let x = cx - s + i as f32 * s * 0.4;
+                let len = if i % 2 == 0 { 0.45 } else { 0.25 };
+                cv.fill(x as i32, (cy - s * 0.4) as i32, (x + t).ceil() as i32, (cy - s * 0.4 + s * len) as i32, c);
+            }
+        }
         Tool::PageField => {}
     }
+}
+
+/// Etiqueta oscura junto al cursor (la medida mientras se dibuja).
+pub fn draw_tag(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, scale: f32) {
+    let size = 13.0 * scale;
+    let pad = 7.0 * scale;
+    let w = text.width(label, size) + 2.0 * pad;
+    let h = size + 2.0 * pad;
+    let mut x0 = x as f32 + 16.0 * scale;
+    let mut y0 = y as f32 + 14.0 * scale;
+    if x0 + w > cv.w as f32 - 4.0 {
+        x0 = x as f32 - 16.0 * scale - w;
+    }
+    if y0 + h > cv.h as f32 - 4.0 {
+        y0 = y as f32 - 14.0 * scale - h;
+    }
+    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x101113);
+    text.draw(cv, x0 + pad, y0 + pad + size * 0.8, label, size, 0xFFFFFF);
 }
 
 /// Dibuja la barra de herramientas (ancho de `cv`, alto `Toolbar::height`).
@@ -1244,6 +1294,10 @@ pub fn draw_toolbar(
     push(&mut x, Tool::Rect, d, bw);
     push(&mut x, Tool::Ellipse, d, bw);
     push(&mut x, Tool::Arrow, d, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::Measure, d, bw);
+    push(&mut x, Tool::Area, d, bw);
+    push(&mut x, Tool::Calibrate, d, bw);
     // A la derecha: buscar y capas.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));

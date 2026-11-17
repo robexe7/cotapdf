@@ -10,12 +10,12 @@ use crate::object::{Dict, ObjRef, Object};
 use crate::render::geom::Pt;
 use crate::writer::{new_stream, write_real, Update};
 
-fn real(v: f64) -> Object {
+pub(crate) fn real(v: f64) -> Object {
     // Redondeo a centésimas: suficiente y el fichero queda limpio.
     Object::Real((v * 100.0).round() / 100.0)
 }
 
-fn writable(doc: &Document) -> Result<()> {
+pub(crate) fn writable(doc: &Document) -> Result<()> {
     if doc.is_encrypted() {
         return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
     }
@@ -23,7 +23,7 @@ fn writable(doc: &Document) -> Result<()> {
 }
 
 /// Escribe "x y" seguido de `op` (m, l...).
-fn pt_op(c: &mut Vec<u8>, x: f64, y: f64, op: &[u8]) {
+pub(crate) fn pt_op(c: &mut Vec<u8>, x: f64, y: f64, op: &[u8]) {
     write_real(x, c);
     c.push(b' ');
     write_real(y, c);
@@ -32,7 +32,7 @@ fn pt_op(c: &mut Vec<u8>, x: f64, y: f64, op: &[u8]) {
     c.push(b'\n');
 }
 
-fn rgb_op(c: &mut Vec<u8>, rgb: [f32; 3], op: &[u8]) {
+pub(crate) fn rgb_op(c: &mut Vec<u8>, rgb: [f32; 3], op: &[u8]) {
     for v in rgb {
         write_real(v as f64, c);
         c.push(b' ');
@@ -170,7 +170,7 @@ pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, 
     up.apply(doc)
 }
 
-fn set_ap(a: &mut Dict, ap: ObjRef) {
+pub(crate) fn set_ap(a: &mut Dict, ap: ObjRef) {
     let mut apd = Dict::new();
     apd.insert(b"N".to_vec(), Object::Ref(ap));
     a.insert(b"AP".to_vec(), Object::Dict(apd));
@@ -202,12 +202,12 @@ fn edit_annots(doc: &Document, up: &mut Update, page: usize, f: impl FnOnce(&mut
 }
 
 /// Añade la anotación a la lista /Annots de la página (dentro de `up`).
-fn attach(doc: &Document, up: &mut Update, page: usize, annot: ObjRef) -> Result<()> {
+pub(crate) fn attach(doc: &Document, up: &mut Update, page: usize, annot: ObjRef) -> Result<()> {
     edit_annots(doc, up, page, |l| l.push(Object::Ref(annot)))
 }
 
 /// XObject de apariencia con caja `bbox` (coordenadas de la página).
-fn appearance(bbox: [f64; 4], content: &[u8], resources: Dict) -> Object {
+pub(crate) fn appearance(bbox: [f64; 4], content: &[u8], resources: Dict) -> Object {
     let mut fd = Dict::new();
     fd.insert(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
     fd.insert(b"Subtype".to_vec(), Object::Name(b"Form".to_vec()));
@@ -216,7 +216,7 @@ fn appearance(bbox: [f64; 4], content: &[u8], resources: Dict) -> Object {
     new_stream(Some(&fd), content)
 }
 
-fn base_annot(subtype: &[u8], rect: [f64; 4], rgb: [f32; 3], page_id: crate::object::ObjRef) -> Dict {
+pub(crate) fn base_annot(subtype: &[u8], rect: [f64; 4], rgb: [f32; 3], page_id: crate::object::ObjRef) -> Dict {
     let mut a = Dict::new();
     a.insert(b"Type".to_vec(), Object::Name(b"Annot".to_vec()));
     a.insert(b"Subtype".to_vec(), Object::Name(subtype.to_vec()));

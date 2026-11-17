@@ -21,10 +21,11 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_inline_editor_hint, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, draw_stroke, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
+use visor_core::motor::measure::{Scale, ScaleSource};
 use visor_core::motor::render::geom::Pt;
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -116,11 +117,25 @@ struct App {
     hover_annot: Option<(usize, AnnotInfo)>,
     /// Cursor en cruz (dibujando).
     cursor_cross: bool,
+    /// Midiendo un área: página y esquinas (en puntos de la página).
+    area_pts: Option<(usize, Vec<Pt>)>,
+}
+
+/// Cómo se describe una escala al usuario.
+fn describe_scale(s: &Scale) -> String {
+    match s.source {
+        ScaleSource::Pdf if s.ratio.is_empty() => "escala del PDF".into(),
+        ScaleSource::Pdf => format!("escala {} (del PDF)", s.ratio),
+        ScaleSource::Calibrated => format!("escala {} (calibrada)", s.ratio),
+        ScaleSource::Paper => "sin escala: mide mm de papel (usa Calibrar)".into(),
+    }
 }
 
 /// Destino del texto que se está escribiendo sobre la página.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum TextTarget {
+    /// Medida real de la línea trazada al calibrar (largo en puntos).
+    Calibrate(f64),
     /// Texto libre en la página.
     Free,
     /// Nota adhesiva nueva.
@@ -148,6 +163,9 @@ enum Place {
     Note,
     Pen,
     Shape(Shape),
+    Measure,
+    Area,
+    Calibrate,
 }
 
 /// Ancho con que se coloca la firma, en puntos.
@@ -355,6 +373,7 @@ impl App {
     /// Activa una herramienta de colocar o dibujar (o la desactiva si ya lo estaba).
     fn toggle_place(&mut self, p: Place, msg: &str) {
         self.annot_sel = None;
+        self.area_pts = None;
         if self.place == Some(p) {
             self.place = None;
             *self.status.lock().unwrap() = None;
@@ -362,6 +381,32 @@ impl App {
             self.place = Some(p);
             *self.status.lock().unwrap() = Some(msg.into());
         }
+    }
+
+    /// Escala con la que se medirá en el centro de la vista.
+    fn scale_hint(&self) -> String {
+        let Some(v) = self.viewer.as_ref() else { return String::new() };
+        let z = self.zones();
+        let (page, p) = v
+            .page_point(z.vw as f64 / 2.0, z.vh as f64 / 2.0)
+            .unwrap_or((v.current_page(), Pt::new(0.0, 0.0)));
+        describe_scale(&v.measure_scale(page, p))
+    }
+
+    /// Cierra el área que se está midiendo y la añade.
+    fn finish_area(&mut self) {
+        let Some((page, pts)) = self.area_pts.take() else { return };
+        if pts.len() < 3 {
+            *self.status.lock().unwrap() = Some("Un área necesita al menos tres esquinas".into());
+            return;
+        }
+        let px = self.scale() as f64;
+        let Some(v) = self.viewer.as_mut() else { return };
+        let msg = match v.add_area(page, &pts, px / v.zoom()) {
+            Ok(l) => format!("Área: {l} · Ctrl+Z deshace · Esc para terminar"),
+            Err(e) => format!("No se pudo medir: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
     }
 
     /// Guarda el texto que se está escribiendo (texto libre, nota o comentario).
@@ -372,10 +417,23 @@ impl App {
             return;
         }
         if let Some(v) = self.viewer.as_mut() {
+            if let TextTarget::Calibrate(len) = target {
+                let msg = match visor_core::motor::measure::parse_calibration(&text) {
+                    Some(c) => {
+                        let s = v.calibrate(len, c);
+                        self.place = Some(Place::Measure);
+                        format!("Escala calibrada: {}. Ya puedes medir (arrastra) · Esc para terminar", s.ratio)
+                    }
+                    None => format!("No entiendo «{}»: escribe por ejemplo 3,5 m, 350 cm o 1:50", text.trim()),
+                };
+                *self.status.lock().unwrap() = Some(msg);
+                return;
+            }
             let r = match target {
                 TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| "Texto añadido"),
                 TextTarget::Note => v.add_note(page, at, &text).map(|_| "Nota añadida"),
                 TextTarget::Comment(id) => v.set_annot_contents(id, &text).map(|_| "Comentario guardado"),
+                TextTarget::Calibrate(_) => return,
             };
             let msg = match r {
                 Ok(m) => format!("{m}. Ctrl+Z deshace, Ctrl+S guarda"),
@@ -388,7 +446,30 @@ impl App {
     /// Termina un trazo o una forma dibujados con el ratón.
     fn finish_drawing(&mut self, page: usize, pts: Vec<(f64, f64)>) {
         let Some(place) = self.place else { return };
+        let px = self.scale() as f64;
         let Some(v) = self.viewer.as_mut() else { return };
+        if matches!(place, Place::Measure | Place::Calibrate) {
+            let (Some(&a), Some(&b)) = (pts.first(), pts.last()) else { return };
+            if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
+                *self.status.lock().unwrap() = Some("Arrastra entre los dos puntos (Esc para terminar)".into());
+                return;
+            }
+            let (Some(pa), Some(pb)) = (v.page_point_on(page, a.0, a.1), v.page_point_on(page, b.0, b.1)) else {
+                return;
+            };
+            if place == Place::Calibrate {
+                let len = ((pb.x - pa.x) as f64).hypot((pb.y - pa.y) as f64);
+                self.text_input = Some((page, pb, (b.0, b.1 + 10.0 * px), String::new()));
+                self.text_target = TextTarget::Calibrate(len);
+                return;
+            }
+            let msg = match v.add_distance(page, pa, pb, px / v.zoom()) {
+                Ok(l) => format!("Medida: {l} · Ctrl+Z deshace · Esc para terminar"),
+                Err(e) => format!("No se pudo medir: {e}"),
+            };
+            *self.status.lock().unwrap() = Some(msg);
+            return;
+        }
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
         let r = match place {
             Place::Pen if pp.len() >= 2 => v.add_drawing(page, &pp),
@@ -680,6 +761,18 @@ impl App {
             Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), "Arrastra para dibujar un rectángulo · Esc para terminar"),
             Tool::Ellipse => self.toggle_place(Place::Shape(Shape::Ellipse), "Arrastra para dibujar una elipse · Esc para terminar"),
             Tool::Arrow => self.toggle_place(Place::Shape(Shape::Arrow), "Arrastra desde el origen hasta la punta · Esc para terminar"),
+            Tool::Measure => {
+                let msg = format!("Arrastra entre dos puntos para medir · {} · Esc para terminar", self.scale_hint());
+                self.toggle_place(Place::Measure, &msg)
+            }
+            Tool::Area => {
+                let msg = format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {}", self.scale_hint());
+                self.toggle_place(Place::Area, &msg)
+            }
+            Tool::Calibrate => self.toggle_place(
+                Place::Calibrate,
+                "Traza una línea sobre una medida conocida (una cota, una puerta...) y escribe cuánto mide",
+            ),
             Tool::Sign => {
                 if self.signature.is_some() {
                     self.place = Some(Place::Sign);
@@ -788,6 +881,33 @@ impl App {
             }
             self.redraw();
             return;
+        }
+        // Midiendo un área: Intro cierra, Retroceso quita la última esquina,
+        // Esc la descarta (un segundo Esc suelta la herramienta).
+        if self.area_pts.is_some() {
+            match key.as_ref() {
+                Key::Named(NamedKey::Enter) => {
+                    self.finish_area();
+                    self.redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    if let Some((_, pts)) = self.area_pts.as_mut() {
+                        pts.pop();
+                        if pts.is_empty() {
+                            self.area_pts = None;
+                        }
+                    }
+                    self.redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.area_pts = None;
+                    self.redraw();
+                    return;
+                }
+                _ => {}
+            }
         }
         // Colocando: Esc cancela; N dibuja otra firma.
         if self.place.is_some() {
@@ -1278,7 +1398,10 @@ impl ApplicationHandler<Wake> for App {
                     let fresh = v.annotations(*page).iter().find(|x| x.id == a.id).cloned();
                     self.hover_annot = fresh.filter(|f| !f.contents.trim().is_empty()).map(|f| (*page, f));
                 }
-                let cross = matches!(self.place, Some(Place::Pen | Place::Shape(_)));
+                let cross = matches!(
+                    self.place,
+                    Some(Place::Pen | Place::Shape(_) | Place::Measure | Place::Area | Place::Calibrate)
+                );
                 if cross != self.cursor_cross {
                     self.cursor_cross = cross;
                     win.set_cursor(if cross { CursorIcon::Crosshair } else { CursorIcon::Default });
@@ -1337,6 +1460,7 @@ impl ApplicationHandler<Wake> for App {
                             TextTarget::Free => "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar",
                             TextTarget::Note => "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
                             TextTarget::Comment(_) => "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
+                            TextTarget::Calibrate(_) => "¿Cuánto mide en realidad? (3,5 m · 350 cm · 1:50) · Intro",
                         };
                         draw_inline_editor_hint(
                             &mut cv,
@@ -1346,6 +1470,61 @@ impl ApplicationHandler<Wake> for App {
                             hint,
                             scale,
                         );
+                    }
+                    // Medida o calibración que se está trazando, y área en curso.
+                    if let (Some(v), Some(t), Some(place)) = (self.viewer.as_ref(), self.ui_text.as_mut(), self.place) {
+                        let w = (2.0 * scale).max(1.5);
+                        if let (Some((page, pts)), Place::Measure | Place::Calibrate) = (&self.drawing, place) {
+                            if let (Some(&a), Some(&b)) = (pts.first(), pts.last()) {
+                                let (a, b) = ((a.0 as f32, a.1 as f32), (b.0 as f32, b.1 as f32));
+                                draw_stroke(&mut cv, &[a, b], w, 0x1F6FE0);
+                                let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+                                let l = dx.hypot(dy).max(1e-3);
+                                let (nx, ny) = (-dy / l * 7.0 * scale, dx / l * 7.0 * scale);
+                                for p in [a, b] {
+                                    draw_stroke(&mut cv, &[(p.0 - nx, p.1 - ny), (p.0 + nx, p.1 + ny)], w, 0x1F6FE0);
+                                }
+                                let pa = v.page_point_on(*page, a.0 as f64, a.1 as f64);
+                                let pb = v.page_point_on(*page, b.0 as f64, b.1 as f64);
+                                if let (Some(pa), Some(pb)) = (pa, pb) {
+                                    let len = ((pb.x - pa.x) as f64).hypot((pb.y - pa.y) as f64);
+                                    let label = if place == Place::Calibrate {
+                                        "Suelta y escribe la medida real".to_string()
+                                    } else {
+                                        v.measure_scale(*page, pa).fmt_distance(len)
+                                    };
+                                    draw_tag(&mut cv, t, b.0 as f64, b.1 as f64, &label, scale);
+                                }
+                            }
+                        }
+                        if let (Some((page, pts)), Place::Area) = (&self.area_pts, place) {
+                            let mut sp: Vec<(f32, f32)> = pts
+                                .iter()
+                                .filter_map(|p| v.page_to_screen(*page, *p))
+                                .map(|(x, y)| (x as f32, y as f32))
+                                .collect();
+                            let mut all = pts.clone();
+                            if let Some((mx, my)) = local {
+                                sp.push((mx as f32, my as f32));
+                                if let Some(p) = v.page_point_on(*page, mx, my) {
+                                    all.push(p);
+                                }
+                            }
+                            if sp.len() >= 2 {
+                                let mut closed = sp.clone();
+                                closed.push(sp[0]);
+                                draw_stroke(&mut cv, &closed, w, 0x1F6FE0);
+                            }
+                            for &(x, y) in &sp[..pts.len().min(sp.len())] {
+                                let r = 3.5 * scale;
+                                cv.fill((x - r) as i32, (y - r) as i32, (x + r) as i32, (y + r) as i32, 0x1F6FE0);
+                            }
+                            if let (Some((mx, my)), true) = (local, all.len() >= 3) {
+                                let s = v.measure_scale(*page, all[0]);
+                                let label = s.fmt_area(visor_core::motor::measure::polygon_area(&all));
+                                draw_tag(&mut cv, t, mx, my, &label, scale);
+                            }
+                        }
                     }
                     // Trazo o forma que se está dibujando.
                     if let (Some((_, pts)), Some(v), Some(place)) = (&self.drawing, self.viewer.as_ref(), self.place) {
@@ -1564,6 +1743,9 @@ impl ApplicationHandler<Wake> for App {
                                 Place::Shape(Shape::Rect) => Tool::Rect,
                                 Place::Shape(Shape::Ellipse) => Tool::Ellipse,
                                 Place::Shape(_) => Tool::Arrow,
+                                Place::Measure => Tool::Measure,
+                                Place::Area => Tool::Area,
+                                Place::Calibrate => Tool::Calibrate,
                             }),
                         },
                         None => ToolbarState {
@@ -1723,6 +1905,9 @@ impl ApplicationHandler<Wake> for App {
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.area_pts.is_some() {
+                    self.redraw();
+                }
                 let old = self.local();
                 let old_mouse = self.mouse;
                 self.mouse = position;
@@ -1870,7 +2055,34 @@ impl ApplicationHandler<Wake> for App {
                             self.redraw();
                             return;
                         }
-                        Some(Place::Pen | Place::Shape(_)) => {
+                        Some(Place::Area) => {
+                            let near = 10.0 * self.scale() as f64;
+                            let mut finish = false;
+                            if let Some(v) = self.viewer.as_ref() {
+                                if let Some((page, p)) = v.page_point(lx, ly) {
+                                    match self.area_pts.as_mut() {
+                                        Some((pg, pts)) if *pg == page => {
+                                            let first = v.page_to_screen(page, pts[0]);
+                                            if pts.len() >= 3 && first.is_some_and(|f| (f.0 - lx).hypot(f.1 - ly) < near) {
+                                                finish = true;
+                                            } else {
+                                                pts.push(p);
+                                            }
+                                        }
+                                        _ => self.area_pts = Some((page, vec![p])),
+                                    }
+                                }
+                            }
+                            if finish {
+                                self.finish_area();
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Pen | Place::Shape(_) | Place::Measure | Place::Calibrate) => {
+                            if self.text_input.is_some() {
+                                self.commit_text_input();
+                            }
                             if let Some((page, _)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
                                 self.drawing = Some((page, vec![(lx, ly)]));
                                 self.dragging = true;
@@ -2153,6 +2365,7 @@ fn main() {
         markup_click: None,
         hover_annot: None,
         cursor_cross: false,
+        area_pts: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

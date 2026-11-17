@@ -392,6 +392,67 @@ fn annotate_cmd(path: &str, out: &str, n: &str, kind: &str, rest: &[String]) -> 
     Ok(())
 }
 
+/// Escala de cada página (la que declara el PDF).
+fn scale_cmd(path: &str) -> Result<(), String> {
+    use motor::render::geom::Pt;
+    let (doc, _) = open(path)?;
+    for p in 0..doc.page_count() {
+        let pg = doc.page(p).map_err(|e| e.to_string())?;
+        let (w, h) = pg.size();
+        let c = Pt::new((w / 2.0) as f32, (h / 2.0) as f32);
+        match motor::measure::scale_at(&doc, p, c) {
+            Some(s) => println!(
+                "pág. {:>3}  {}  1 pt = {} {}  (100 pt = {})",
+                p + 1,
+                if s.ratio.is_empty() { "escala del PDF" } else { &s.ratio },
+                motor::measure::fmt_num(s.per_pt, 6),
+                s.unit,
+                s.fmt_distance(100.0)
+            ),
+            None => println!("pág. {:>3}  sin escala", p + 1),
+        }
+    }
+    Ok(())
+}
+
+/// Cota o área con la escala del PDF (o "1:n" al final para forzarla).
+fn measure_cmd(path: &str, out: &str, n: &str, area: bool, rest: &[String]) -> Result<(), String> {
+    use motor::render::geom::Pt;
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let (doc, _) = open(path)?;
+    let pi = n.saturating_sub(1);
+    let mut forced = None;
+    let mut pts = Vec::new();
+    for r in rest {
+        if let Some(motor::measure::Calibration::Ratio(k)) = r.starts_with("1:").then(|| motor::measure::parse_calibration(r)).flatten() {
+            forced = Some(motor::measure::Scale::ratio(k));
+        } else {
+            let (x, y) = r.split_once(',').ok_or_else(|| format!("punto inválido: {r} (usa x,y)"))?;
+            pts.push(Pt::new(x.parse().map_err(|_| "x inválida")?, y.parse().map_err(|_| "y inválida")?));
+        }
+    }
+    if pts.len() < 2 {
+        return Err("hacen falta al menos dos puntos x,y".into());
+    }
+    let scale = forced
+        .or_else(|| motor::measure::scale_at(&doc, pi, pts[0]))
+        .unwrap_or_else(motor::measure::Scale::paper);
+    let bytes = if area {
+        motor::measure::add_area(&doc, pi, &pts, &scale, 1.0)
+    } else {
+        motor::measure::add_distance(&doc, pi, pts[0], pts[1], &scale, 1.0)
+    }
+    .map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    let label = if area {
+        scale.fmt_area(motor::measure::polygon_area(&pts))
+    } else {
+        scale.fmt_distance(((pts[1].x - pts[0].x) as f64).hypot((pts[1].y - pts[0].y) as f64))
+    };
+    println!("{label} (escala {}) → {out}", if scale.ratio.is_empty() { "del PDF" } else { &scale.ratio });
+    Ok(())
+}
+
 /// Lista de páginas "3,1,2g90,5" (desde 1; gN = girar N grados).
 fn parse_pages(spec: &str) -> Result<Vec<(usize, i32)>, String> {
     spec.split(',')
@@ -688,8 +749,12 @@ fn main() -> ExitCode {
         (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
         (Some("campos"), Some(f), _, _) => return run(fields_cmd(f)),
         (Some("anotaciones"), Some(f), _, _) => return run(annots_cmd(f)),
+        (Some("escala"), Some(f), _, _) => return run(scale_cmd(f)),
         (Some("rellenar"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
         _ => {}
+    }
+    if let (Some(cmd @ ("medir" | "area")), Some(f), Some(out), Some(n)) = (a(1), a(2), a(3), a(4)) {
+        return run(measure_cmd(f, out, n, cmd == "area", &args[5..]));
     }
     if let (Some("anotar"), Some(f), Some(out), Some(n), Some(k)) = (a(1), a(2), a(3), a(4), a(5)) {
         return run(annotate_cmd(f, out, n, k, &args[6..]));

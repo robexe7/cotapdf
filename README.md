@@ -42,6 +42,9 @@ target/release/motor anotaciones fichero.pdf
 target/release/motor anotar fichero.pdf salida.pdf 5 subrayar "texto"   # o tachar, ondulado
 target/release/motor anotar fichero.pdf salida.pdf 5 nota 420 700 "Revisar"
 target/release/motor anotar fichero.pdf salida.pdf 5 flecha 100 300 350 350  # o rect, elipse, linea
+target/release/motor escala plano.pdf
+target/release/motor medir plano.pdf salida.pdf 1 300,400 900,400 [1:50]
+target/release/motor area plano.pdf salida.pdf 1 100,100 400,100 400,300
 target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
 MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
@@ -71,7 +74,11 @@ anotaciones: Subrayar y Tachar en la barra de la selección; botones Nota,
 Lápiz, Rectángulo, Elipse y Flecha (arrastrar sobre la página; Esc termina);
 clic en una anotación para seleccionarla, arrastrar para moverla, Supr para
 borrarla, «Comentario» para escribirle una nota; al pasar el ratón por una
-nota se ve su texto.
+nota se ve su texto ·
+medir: botón Medir (arrastrar entre dos puntos), Área (clic en cada esquina;
+Intro o clic en la primera cierra, Retroceso quita la última, Esc descarta) y
+Calibrar (trazar una medida conocida y escribir cuánto mide); la medida se
+ve en directo junto al cursor.
 
 ## Principios de rendimiento
 
@@ -146,6 +153,11 @@ nota se ve su texto.
       con su apariencia generada (se ve igual en cualquier visor); escribir
       texto en cualquier sitio; dibujar la firma, que se recuerda, y
       colocarla. Símbolos ZapfDingbats de las casillas dibujados por el motor.
+- [x] **Mediciones:** usa la escala que declara el PDF (zonas /VP con
+      /Measure; si AutoCAD deja la unidad en blanco y el factor es una escala
+      habitual en milímetros, se mide en metros y se avisa de la suposición);
+      calibrar trazando una medida conocida ("3,5 m", "350 cm" o "1:50");
+      cotas y áreas con su medida escrita, que Acrobat reconoce como medidas.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
       elegir colores y grosores.

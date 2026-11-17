@@ -21,6 +21,7 @@ pub mod error;
 pub mod filter;
 pub mod forms;
 pub mod lexer;
+pub mod measure;
 pub mod object;
 pub mod objstm;
 pub mod pages;
