@@ -12,6 +12,8 @@ crates/visor-core Núcleo del visor, sin plataforma: maquetación, mosaicos,
                   cachés, trabajadores con prioridades (sirve para iPad/Android/e-ink)
 crates/visor      Visor de escritorio (Windows/Mac): ventana winit + softbuffer
 tools/gen_pdf.py  Generador de PDFs de prueba gigantes
+tools/gen_*_fixtures.py  Ficheros de prueba de escaneos y degradados
+                  (validados con codificadores o renders independientes)
 samples/          PDFs de prueba (no se suben a Git)
 ```
 
@@ -70,9 +72,13 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
       contraseña de usuario y de propietario), fuentes CFF / OpenType-CFF /
       CID-CFF / Type1 escritas desde cero, capas (contenido opcional: OCG,
       OCMD, contenido marcado, XObjects con /OC).
-- [ ] **Compatibilidad 2:** escaneos en blanco y negro (CCITT, JBIG2),
-      degradados y patrones, máscaras suaves, modos de fusión, Type3,
-      JPEG2000, CMaps predefinidos (CJK sin incrustar).
+- [x] **Compatibilidad 2:** escaneos en blanco y negro con decodificadores
+      propios (fax CCITT G3/G4, JBIG2 completo), imágenes reducidas suaves
+      (mipmaps), degradados de los 7 tipos (función, axial, radial, mallas de
+      triángulos, parches de Coons y tensoriales), patrones de degradado y de
+      mosaico, funciones PDF muestreadas de N entradas y PostScript.
+- [ ] **Compatibilidad 3:** máscaras suaves, modos de fusión, grupos de
+      transparencia, Type3, JPEG2000, CMaps predefinidos (CJK sin incrustar).
 - [x] **Fase 1c. Visor (base):** núcleo portable, mosaicos con caché LRU por
       zoom, trabajadores con prioridad y cancelación, capas de respaldo (vista
       previa y zoom anterior) para que el zoom nunca se pare, recortes

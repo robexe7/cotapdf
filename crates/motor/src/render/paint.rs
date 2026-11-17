@@ -8,6 +8,7 @@ use super::display::{DisplayList, Item};
 use super::geom::{axis_rect, flatten, BBox, Matrix, Polylines};
 use super::pixmap::{Mask, Pixmap};
 use super::raster::Rasterizer;
+use super::shading;
 use super::stroke::{self, StrokeParams, Stroker};
 use crate::document::Page;
 
@@ -194,6 +195,47 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     continue;
                 }
                 draw_image(pix, image, &matrix.then(m), *alpha, &clip);
+            }
+            Item::Shade {
+                shade,
+                matrix,
+                alpha,
+                bbox,
+            } => {
+                let dev = bbox.transform(m);
+                if !dev.intersects(&view) {
+                    continue;
+                }
+                let r = clip.intersect(&dev.expand(1.0));
+                let area = shading::Area {
+                    x0: r.x0,
+                    y0: r.y0,
+                    x1: r.x1,
+                    y1: r.y1,
+                    mask: clip.mask.as_deref(),
+                };
+                shading::draw(pix, shade, &matrix.then(m), *alpha, &area);
+            }
+            Item::Tiling {
+                tile,
+                matrix,
+                color,
+                alpha,
+                bbox,
+            } => {
+                let dev = bbox.transform(m);
+                if !dev.intersects(&view) {
+                    continue;
+                }
+                let r = clip.intersect(&dev.expand(1.0));
+                let area = shading::Area {
+                    x0: r.x0,
+                    y0: r.y0,
+                    x1: r.x1,
+                    y1: r.y1,
+                    mask: clip.mask.as_deref(),
+                };
+                shading::draw_tiling(pix, tile, &matrix.then(m), *color, *alpha, &area);
             }
             Item::PushClip {
                 path,

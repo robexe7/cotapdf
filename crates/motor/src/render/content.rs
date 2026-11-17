@@ -12,6 +12,7 @@ use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
+use super::shading::{Shading, Tiling};
 use super::stroke::{Cap, Join};
 use crate::document::{Document, Page};
 use crate::error::Result;
@@ -34,6 +35,31 @@ struct TextState {
     mode: i64,
 }
 
+/// Pintura con patrón (en vez de un color plano).
+#[derive(Clone)]
+enum Paint {
+    /// Degradado y matriz espacio del degradado → página.
+    Shade(Arc<Shading>, Matrix),
+    /// Mosaico, matriz espacio del patrón → página y color (si no trae color).
+    Tile(Arc<Tiling>, Matrix, [u8; 3]),
+}
+
+/// Patrón ya leído (se guarda por número de objeto): su matriz es relativa
+/// al espacio del contenido que lo usa.
+#[derive(Clone)]
+enum PatDef {
+    Shade(Arc<Shading>, Matrix),
+    Tile(Arc<Tiling>, Matrix),
+}
+
+/// Zona "infinita" para degradados sin límites.
+const HUGE: BBox = BBox {
+    x0: -1e7,
+    y0: -1e7,
+    x1: 1e7,
+    y1: 1e7,
+};
+
 #[derive(Clone)]
 struct GState {
     ctm: Matrix,
@@ -41,6 +67,8 @@ struct GState {
     stroke_cs: ColorSpace,
     fill: [u8; 3],
     stroke: [u8; 3],
+    fill_paint: Option<Paint>,
+    stroke_paint: Option<Paint>,
     fill_alpha: f32,
     stroke_alpha: f32,
     line_width: f64,
@@ -62,6 +90,8 @@ impl GState {
             stroke_cs: ColorSpace::Gray,
             fill: [0, 0, 0],
             stroke: [0, 0, 0],
+            fill_paint: None,
+            stroke_paint: None,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
             line_width: 1.0,
@@ -113,6 +143,11 @@ pub struct Interpreter<'d> {
     pending: Vec<PendingImage>,
     /// Pila de contenido marcado: true si ese nivel está en una capa apagada.
     marked: Vec<bool>,
+    /// Espacio por defecto del contenido actual (página o formulario): los
+    /// patrones se colocan respecto a él, no respecto a la CTM.
+    base_ctm: Matrix,
+    patterns: HashMap<usize, Option<PatDef>>,
+    shadings: HashMap<usize, Option<Arc<Shading>>>,
 }
 
 /// Interpreta una página completa.
@@ -228,6 +263,9 @@ impl<'d> Interpreter<'d> {
             last_style: None,
             pending: Vec::new(),
             marked: Vec::new(),
+            base_ctm: Matrix::IDENTITY,
+            patterns: HashMap::new(),
+            shadings: HashMap::new(),
         }
     }
 
@@ -441,27 +479,33 @@ impl<'d> Interpreter<'d> {
 
             // --- Color ---
             b"g" => {
+                self.gs.fill_paint = None;
                 self.gs.fill_cs = ColorSpace::Gray;
                 self.gs.fill = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
             }
             b"G" => {
+                self.gs.stroke_paint = None;
                 self.gs.stroke_cs = ColorSpace::Gray;
                 self.gs.stroke = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
             }
             b"rg" => {
+                self.gs.fill_paint = None;
                 self.gs.fill_cs = ColorSpace::Rgb;
                 self.gs.fill = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
             }
             b"RG" => {
+                self.gs.stroke_paint = None;
                 self.gs.stroke_cs = ColorSpace::Rgb;
                 self.gs.stroke = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
             }
             b"k" => {
+                self.gs.fill_paint = None;
                 self.gs.fill_cs = ColorSpace::Cmyk;
                 self.gs.fill =
                     ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
             }
             b"K" => {
+                self.gs.stroke_paint = None;
                 self.gs.stroke_cs = ColorSpace::Cmyk;
                 self.gs.stroke =
                     ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
@@ -473,39 +517,63 @@ impl<'d> Interpreter<'d> {
                     if op == b"cs" {
                         self.gs.fill_cs = cs;
                         self.gs.fill = rgb;
+                        self.gs.fill_paint = None;
                     } else {
                         self.gs.stroke_cs = cs;
                         self.gs.stroke = rgb;
+                        self.gs.stroke_paint = None;
                     }
                 }
             }
             b"sc" | b"scn" | b"SC" | b"SCN" => {
                 let fill = op[0] == b's';
                 let cs = if fill {
-                    &self.gs.fill_cs
+                    self.gs.fill_cs.clone()
                 } else {
-                    &self.gs.stroke_cs
+                    self.gs.stroke_cs.clone()
                 };
-                let rgb = if matches!(cs, ColorSpace::Pattern(_))
-                    || a.last().is_some_and(|o| o.as_name().is_some())
-                {
-                    self.warn("patrones y degradados (de momento en gris)");
-                    [160, 160, 160]
-                } else {
-                    let comps: Vec<f32> = a
-                        .iter()
-                        .filter_map(|o| o.as_f64())
-                        .map(|v| v as f32)
-                        .collect();
-                    cs.to_rgb8(&comps)
+                let comps: Vec<f32> = a
+                    .iter()
+                    .filter_map(|o| o.as_f64())
+                    .map(|v| v as f32)
+                    .collect();
+                let (rgb, paint) = match (&cs, a.last().and_then(|o| o.as_name())) {
+                    (ColorSpace::Pattern(base), Some(name)) => {
+                        let base_rgb = base
+                            .as_ref()
+                            .map(|b| b.to_rgb8(&comps))
+                            .unwrap_or([0, 0, 0]);
+                        match self.load_pattern(name, res) {
+                            Some(PatDef::Shade(sh, pm)) => {
+                                let avg = sh.average;
+                                (avg, Some(Paint::Shade(sh, pm.then(&self.base_ctm))))
+                            }
+                            Some(PatDef::Tile(t, pm)) => {
+                                let c = if t.colored { [128, 128, 128] } else { base_rgb };
+                                (c, Some(Paint::Tile(t, pm.then(&self.base_ctm), base_rgb)))
+                            }
+                            None => {
+                                self.warn("patrón no soportado");
+                                ([160, 160, 160], None)
+                            }
+                        }
+                    }
+                    (ColorSpace::Pattern(_), None) => ([160, 160, 160], None),
+                    _ => (cs.to_rgb8(&comps), None),
                 };
                 if fill {
                     self.gs.fill = rgb;
+                    self.gs.fill_paint = paint;
                 } else {
                     self.gs.stroke = rgb;
+                    self.gs.stroke_paint = paint;
                 }
             }
-            b"sh" => self.warn("degradados (sh)"),
+            b"sh" => {
+                if let Some(name) = a.first().and_then(|o| o.as_name()) {
+                    self.shade_op(name, res);
+                }
+            }
 
             // --- XObjects ---
             b"Do" => {
@@ -649,6 +717,32 @@ impl<'d> Interpreter<'d> {
 
     fn emit_fill(&mut self, path: PathRef, even_odd: bool, bbox: BBox) {
         if self.hidden() {
+            return;
+        }
+        if let Some(p) = self.gs.fill_paint.clone() {
+            // Relleno con patrón: el trazado recorta y dentro se pinta el patrón.
+            self.list.items.push(Item::PushClip {
+                path,
+                even_odd,
+                bbox,
+            });
+            let alpha = self.gs.fill_alpha;
+            self.list.items.push(match p {
+                Paint::Shade(shade, matrix) => Item::Shade {
+                    shade,
+                    matrix,
+                    alpha,
+                    bbox,
+                },
+                Paint::Tile(tile, matrix, color) => Item::Tiling {
+                    tile,
+                    matrix,
+                    color,
+                    alpha,
+                    bbox,
+                },
+            });
+            self.list.items.push(Item::PopClip);
             return;
         }
         self.list.items.push(Item::Fill {
@@ -840,6 +934,7 @@ impl<'d> Interpreter<'d> {
         let saved_path = std::mem::take(&mut self.path);
         let saved_cur = self.current.take();
         self.gs.ctm = m.then(&self.gs.ctm);
+        let saved_base = std::mem::replace(&mut self.base_ctm, self.gs.ctm);
 
         if let Some(bb) = d.get(b"BBox").and_then(|o| o.as_array()) {
             let v: Vec<f64> = bb.iter().map(num_of).collect();
@@ -883,9 +978,141 @@ impl<'d> Interpreter<'d> {
         }
         self.path = saved_path;
         self.current = saved_cur;
+        self.base_ctm = saved_base;
         if num.is_some() {
             self.forms.pop();
         }
+    }
+
+    /// `sh`: pinta un degradado en todo el recorte actual.
+    fn shade_op(&mut self, name: &[u8], res: &Dict) {
+        if self.hidden() {
+            return;
+        }
+        let Some((num, obj)) = self.lookup(res, b"Shading", name) else {
+            return;
+        };
+        let cached = num.and_then(|n| self.shadings.get(&n).cloned());
+        let sh = match cached {
+            Some(sh) => sh,
+            None => {
+                let sh = Shading::parse(self.doc, &obj, Some(res)).map(Arc::new);
+                if let Some(n) = num {
+                    self.shadings.insert(n, sh.clone());
+                }
+                sh
+            }
+        };
+        let Some(shade) = sh else {
+            self.warn("degradado no soportado");
+            return;
+        };
+        let bbox = shade
+            .bounds
+            .map(|b| b.transform(&self.gs.ctm))
+            .unwrap_or(HUGE);
+        self.list.items.push(Item::Shade {
+            shade,
+            matrix: self.gs.ctm,
+            alpha: self.gs.fill_alpha,
+            bbox,
+        });
+    }
+
+    fn load_pattern(&mut self, name: &[u8], res: &Dict) -> Option<PatDef> {
+        let (num, obj) = self.lookup(res, b"Pattern", name)?;
+        if let Some(n) = num {
+            if let Some(p) = self.patterns.get(&n) {
+                return p.clone();
+            }
+        }
+        let def = self.parse_pattern(&obj, num, res);
+        if let Some(n) = num {
+            self.patterns.insert(n, def.clone());
+        }
+        def
+    }
+
+    fn parse_pattern(&mut self, obj: &Object, num: Option<usize>, res: &Dict) -> Option<PatDef> {
+        let d = match obj {
+            Object::Dict(d) => d.clone(),
+            Object::Stream(s) => s.dict.clone(),
+            _ => return None,
+        };
+        let pm = d
+            .get(b"Matrix")
+            .map(|o| self.doc.resolve_deep(o, 0))
+            .and_then(|o| o.as_array().map(|a| a.iter().map(num_of).collect::<Vec<f64>>()))
+            .and_then(|v| Matrix::from_slice(&v))
+            .unwrap_or(Matrix::IDENTITY);
+        match d.get_int(b"PatternType") {
+            Some(2) => {
+                let sh = Shading::parse(self.doc, d.get(b"Shading")?, Some(res))?;
+                Some(PatDef::Shade(Arc::new(sh), pm))
+            }
+            Some(1) => {
+                let t = self.load_tiling(obj.as_stream()?, num)?;
+                Some(PatDef::Tile(t, pm))
+            }
+            _ => None,
+        }
+    }
+
+    /// Interpreta la celda de un patrón de mosaico en su propia display list.
+    fn load_tiling(&mut self, s: &Stream, num: Option<usize>) -> Option<Arc<Tiling>> {
+        if self.depth >= MAX_FORM_DEPTH {
+            return None;
+        }
+        if let Some(n) = num {
+            if self.forms.contains(&(n as u32)) {
+                return None;
+            }
+        }
+        let data = self.doc.decode_stream(s).ok()?;
+        let d = &s.dict;
+        let f = |k: &[u8]| d.get(k).map(|o| self.doc.resolve_deep(o, 0));
+        let bb: Vec<f64> = f(b"BBox")?.as_array()?.iter().map(num_of).collect();
+        if bb.len() < 4 {
+            return None;
+        }
+        let bbox = BBox {
+            x0: bb[0].min(bb[2]) as f32,
+            y0: bb[1].min(bb[3]) as f32,
+            x1: bb[0].max(bb[2]) as f32,
+            y1: bb[1].max(bb[3]) as f32,
+        };
+        let xstep = f(b"XStep").and_then(|o| o.as_f64()).unwrap_or(bbox.x1 as f64 - bbox.x0 as f64);
+        let ystep = f(b"YStep").and_then(|o| o.as_f64()).unwrap_or(bbox.y1 as f64 - bbox.y0 as f64);
+        let colored = d.get_int(b"PaintType").unwrap_or(1) != 2;
+        let res = f(b"Resources")
+            .and_then(|r| r.as_dict().cloned())
+            .unwrap_or_default();
+        let mut sub = Interpreter::new(self.doc);
+        sub.depth = self.depth + 1;
+        sub.forms = self.forms.clone();
+        if let Some(n) = num {
+            sub.forms.push(n as u32);
+        }
+        let rect = Path::rect(bbox.x0, bbox.y0, bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+        let path = sub.list.push_path(&rect.segs);
+        sub.list.items.push(Item::PushClip {
+            path,
+            even_odd: false,
+            bbox,
+        });
+        sub.gs.clips += 1;
+        sub.run(&data, &res);
+        sub.decode_images();
+        while !sub.stack.is_empty() {
+            sub.restore();
+        }
+        for _ in 0..sub.gs.clips {
+            sub.list.items.push(Item::PopClip);
+        }
+        for w in std::mem::take(&mut sub.list.warnings) {
+            self.warn(&w);
+        }
+        Some(Arc::new(Tiling::new(sub.list, bbox, xstep, ystep, colored)))
     }
 
     /// Apunta la imagen; se decodifica después, en paralelo con las demás.

@@ -16,6 +16,7 @@ pub mod image;
 pub mod paint;
 pub mod pixmap;
 pub mod raster;
+pub mod shading;
 pub mod stroke;
 pub mod truetype;
 pub mod type1;

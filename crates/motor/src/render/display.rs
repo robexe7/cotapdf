@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use super::geom::{BBox, Matrix, Pt, Seg};
 use super::image::Image;
+use super::shading::{Shading, Tiling};
 use super::stroke::{Cap, Join};
 
 /// Trazado guardado en la arena de la display list.
@@ -106,6 +107,24 @@ pub enum Item {
         alpha: f32,
         bbox: BBox,
     },
+    /// Degradado (`sh` o relleno con patrón de degradado, dentro de un recorte).
+    Shade {
+        shade: Arc<Shading>,
+        /// Espacio del degradado → página.
+        matrix: Matrix,
+        alpha: f32,
+        bbox: BBox,
+    },
+    /// Relleno con patrón de mosaico (dentro de un recorte).
+    Tiling {
+        tile: Arc<Tiling>,
+        /// Espacio del patrón → página.
+        matrix: Matrix,
+        /// Color para patrones sin color propio.
+        color: [u8; 3],
+        alpha: f32,
+        bbox: BBox,
+    },
     PushClip {
         path: PathRef,
         even_odd: bool,
@@ -182,7 +201,7 @@ impl DisplayList {
         let (mut f, mut s, mut i, mut c) = (0, 0, 0, 0);
         for it in &self.items {
             match it {
-                Item::Fill { .. } => f += 1,
+                Item::Fill { .. } | Item::Shade { .. } | Item::Tiling { .. } => f += 1,
                 Item::Stroke { .. } => s += 1,
                 Item::Image { .. } => i += 1,
                 Item::PushClip { .. } => c += 1,
