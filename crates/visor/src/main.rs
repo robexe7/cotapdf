@@ -21,9 +21,11 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_inline_editor_hint, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_stroke, Menu, PadButton, SelAction, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, draw_stroke, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
+use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
+use visor_core::motor::render::geom::Pt;
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -100,13 +102,52 @@ struct App {
     pad_drawing: bool,
     /// Firma guardada (normalizada: ancho 1, y hacia arriba).
     signature: Option<Vec<Vec<(f32, f32)>>>,
+    /// A qué va lo que se escribe en `text_input`.
+    text_target: TextTarget,
+    /// Dibujando con el ratón (lápiz o forma): página y puntos en pantalla.
+    drawing: Option<(usize, Vec<(f64, f64)>)>,
+    /// Anotación seleccionada (página y datos).
+    annot_sel: Option<(usize, AnnotInfo)>,
+    /// Arrastrando la anotación seleccionada: dónde empezó (pantalla).
+    annot_drag: Option<(f64, f64)>,
+    /// Marca de texto bajo el clic: se selecciona si el clic no arrastra.
+    markup_click: Option<(usize, AnnotInfo)>,
+    /// Anotación con comentario bajo el ratón.
+    hover_annot: Option<(usize, AnnotInfo)>,
+    /// Cursor en cruz (dibujando).
+    cursor_cross: bool,
 }
+
+/// Destino del texto que se está escribiendo sobre la página.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextTarget {
+    /// Texto libre en la página.
+    Free,
+    /// Nota adhesiva nueva.
+    Note,
+    /// Comentario de una anotación existente.
+    Comment(visor_core::motor::ObjRef),
+}
+
+/// Marcas sobre texto: un clic sin arrastrar las selecciona; si se arrastra,
+/// se selecciona el texto de debajo.
+fn is_text_markup(subtype: &str) -> bool {
+    matches!(subtype, "Highlight" | "Underline" | "StrikeOut" | "Squiggly")
+}
+
+/// Color de los dibujos en pantalla mientras se dibujan.
+const DRAW_PREVIEW: u32 = 0xDC1F1F;
+/// Grosor de los dibujos y formas, en puntos.
+const DRAW_WIDTH: f64 = 1.5;
 
 /// Qué se coloca con el próximo clic sobre la página.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Text,
     Sign,
+    Note,
+    Pen,
+    Shape(Shape),
 }
 
 /// Ancho con que se coloca la firma, en puntos.
@@ -311,19 +352,94 @@ impl App {
         self.place = None;
     }
 
-    /// Guarda el texto libre que se está escribiendo.
+    /// Activa una herramienta de colocar o dibujar (o la desactiva si ya lo estaba).
+    fn toggle_place(&mut self, p: Place, msg: &str) {
+        self.annot_sel = None;
+        if self.place == Some(p) {
+            self.place = None;
+            *self.status.lock().unwrap() = None;
+        } else {
+            self.place = Some(p);
+            *self.status.lock().unwrap() = Some(msg.into());
+        }
+    }
+
+    /// Guarda el texto que se está escribiendo (texto libre, nota o comentario).
     fn commit_text_input(&mut self) {
         let Some((page, at, _, text)) = self.text_input.take() else { return };
-        if text.trim().is_empty() {
+        let target = std::mem::replace(&mut self.text_target, TextTarget::Free);
+        if text.trim().is_empty() && !matches!(target, TextTarget::Comment(_)) {
             return;
         }
         if let Some(v) = self.viewer.as_mut() {
-            let msg = match v.add_text(page, at, &text, 12.0) {
-                Ok(()) => "Texto añadido. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
-                Err(e) => format!("No se pudo añadir el texto: {e}"),
+            let r = match target {
+                TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| "Texto añadido"),
+                TextTarget::Note => v.add_note(page, at, &text).map(|_| "Nota añadida"),
+                TextTarget::Comment(id) => v.set_annot_contents(id, &text).map(|_| "Comentario guardado"),
+            };
+            let msg = match r {
+                Ok(m) => format!("{m}. Ctrl+Z deshace, Ctrl+S guarda"),
+                Err(e) => format!("No se pudo guardar: {e}"),
             };
             *self.status.lock().unwrap() = Some(msg);
         }
+    }
+
+    /// Termina un trazo o una forma dibujados con el ratón.
+    fn finish_drawing(&mut self, page: usize, pts: Vec<(f64, f64)>) {
+        let Some(place) = self.place else { return };
+        let Some(v) = self.viewer.as_mut() else { return };
+        let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
+        let r = match place {
+            Place::Pen if pp.len() >= 2 => v.add_drawing(page, &pp),
+            Place::Shape(kind) if pts.len() >= 2 => {
+                let (a, b) = (pts[0], pts[pts.len() - 1]);
+                if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
+                    *self.status.lock().unwrap() = Some("Arrastra para dibujar la forma (Esc para terminar)".into());
+                    return;
+                }
+                v.add_shape(page, kind, pp[0], pp[pp.len() - 1])
+            }
+            _ => return,
+        };
+        let msg = match r {
+            Ok(()) => "Ctrl+Z deshace · Esc para terminar de dibujar".to_string(),
+            Err(e) => format!("No se pudo dibujar: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
+    }
+
+    /// Suelta la anotación arrastrada en su nuevo sitio.
+    fn finish_annot_drag(&mut self, start: (f64, f64), end: (f64, f64)) {
+        if (end.0 - start.0).hypot(end.1 - start.1) < 3.0 {
+            return;
+        }
+        let (Some((page, a)), Some(v)) = (self.annot_sel.clone(), self.viewer.as_mut()) else { return };
+        let (Some(p0), Some(p1)) = (v.page_point_on(page, start.0, start.1), v.page_point_on(page, end.0, end.1)) else {
+            return;
+        };
+        if let Err(e) = v.move_annot(a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
+            *self.status.lock().unwrap() = Some(format!("No se pudo mover: {e}"));
+        }
+    }
+
+    /// Borra la anotación seleccionada.
+    fn delete_selected_annot(&mut self) {
+        let (Some((page, a)), Some(v)) = (self.annot_sel.take(), self.viewer.as_mut()) else { return };
+        let msg = match v.delete_annot(page, a.id) {
+            Ok(()) => "Anotación borrada. Ctrl+Z deshace".to_string(),
+            Err(e) => format!("No se pudo borrar: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
+    }
+
+    /// Escribir el comentario de la anotación seleccionada.
+    fn comment_selected_annot(&mut self) {
+        let (Some((page, a)), Some(v)) = (self.annot_sel.clone(), self.viewer.as_ref()) else { return };
+        let Some(b) = v.page_rect_box(page, a.rect) else { return };
+        let at = Pt::new(a.rect[0] as f32, a.rect[1] as f32);
+        self.text_input = Some((page, at, (b.0, b.3 + 12.0 * self.scale() as f64), a.contents.clone()));
+        self.text_target = TextTarget::Comment(a.id);
     }
 
     /// Coloca la firma guardada centrada en el punto de la pantalla (lx, ly).
@@ -555,9 +671,15 @@ impl App {
             }
             Tool::Layers => self.toggle_panel(),
             Tool::AddText => {
+                self.annot_sel = None;
                 self.place = Some(Place::Text);
                 *self.status.lock().unwrap() = Some("Haz clic donde quieras escribir (Esc cancela)".into());
             }
+            Tool::Note => self.toggle_place(Place::Note, "Haz clic donde quieras dejar la nota (Esc cancela)"),
+            Tool::Pen => self.toggle_place(Place::Pen, "Dibuja arrastrando sobre la página · Esc para terminar"),
+            Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), "Arrastra para dibujar un rectángulo · Esc para terminar"),
+            Tool::Ellipse => self.toggle_place(Place::Shape(Shape::Ellipse), "Arrastra para dibujar una elipse · Esc para terminar"),
+            Tool::Arrow => self.toggle_place(Place::Shape(Shape::Arrow), "Arrastra desde el origen hasta la punta · Esc para terminar"),
             Tool::Sign => {
                 if self.signature.is_some() {
                     self.place = Some(Place::Sign);
@@ -678,6 +800,22 @@ impl App {
                 }
                 Key::Character("n" | "N") if self.place == Some(Place::Sign) && !ctrl => {
                     self.open_pad();
+                    self.redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
+        // Anotación seleccionada: Supr la borra, Esc la suelta.
+        if self.annot_sel.is_some() && !ctrl {
+            match key.as_ref() {
+                Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
+                    self.delete_selected_annot();
+                    self.redraw();
+                    return;
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.annot_sel = None;
                     self.redraw();
                     return;
                 }
@@ -927,8 +1065,34 @@ impl App {
 impl App {
     /// Ejecuta una acción de la barra flotante.
     fn sel_action(&mut self, a: SelAction) {
+        match a {
+            SelAction::Comment => {
+                self.comment_selected_annot();
+                self.redraw();
+                return;
+            }
+            SelAction::Delete => {
+                self.delete_selected_annot();
+                self.redraw();
+                return;
+            }
+            _ => {}
+        }
         let Some(v) = self.viewer.as_mut() else { return };
         match a {
+            SelAction::Comment | SelAction::Delete => {}
+            SelAction::Underline | SelAction::StrikeOut => {
+                let (kind, done) = if a == SelAction::Underline {
+                    (Markup::Underline, "Subrayado")
+                } else {
+                    (Markup::StrikeOut, "Tachado")
+                };
+                let msg = match v.markup_selection(kind) {
+                    Ok(()) => format!("{done}. Ctrl+Z deshace, Ctrl+S guarda"),
+                    Err(e) => format!("No se pudo marcar: {e}"),
+                };
+                *self.status.lock().unwrap() = Some(msg);
+            }
             SelAction::Copy => self.copy(),
             SelAction::Edit => match v.editable_selection() {
                 Some(t) => self.editing = Some(t),
@@ -1106,6 +1270,21 @@ impl ApplicationHandler<Wake> for App {
                     }
                 };
                 let sel_box = self.viewer.as_ref().and_then(|v| v.selection_box());
+                if let (Some((page, a)), Some(v)) = (self.annot_sel.as_ref(), self.viewer.as_ref()) {
+                    let fresh = v.annotations(*page).iter().find(|x| x.id == a.id).cloned();
+                    self.annot_sel = fresh.map(|f| (*page, f));
+                }
+                if let (Some((page, a)), Some(v)) = (self.hover_annot.as_ref(), self.viewer.as_ref()) {
+                    let fresh = v.annotations(*page).iter().find(|x| x.id == a.id).cloned();
+                    self.hover_annot = fresh.filter(|f| !f.contents.trim().is_empty()).map(|f| (*page, f));
+                }
+                let cross = matches!(self.place, Some(Place::Pen | Place::Shape(_)));
+                if cross != self.cursor_cross {
+                    self.cursor_cross = cross;
+                    win.set_cursor(if cross { CursorIcon::Crosshair } else { CursorIcon::Default });
+                    self.cursor_text = false;
+                    self.cursor_field = false;
+                }
                 self.action_bar = None;
                 self.top_bar = None;
                 {
@@ -1154,14 +1333,66 @@ impl ApplicationHandler<Wake> for App {
                         (&self.text_input, self.viewer.as_ref(), self.ui_text.as_mut())
                     {
                         let hgt = (12.0 * v.zoom()).max(14.0);
+                        let hint = match self.text_target {
+                            TextTarget::Free => "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar",
+                            TextTarget::Note => "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
+                            TextTarget::Comment(_) => "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
+                        };
                         draw_inline_editor_hint(
                             &mut cv,
                             t,
-                            (sp.0, sp.1, sp.0 + 160.0 * scale as f64, sp.1 + hgt),
+                            (sp.0, sp.1, sp.0 + 220.0 * scale as f64, sp.1 + hgt),
                             text,
-                            "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar",
+                            hint,
                             scale,
                         );
+                    }
+                    // Trazo o forma que se está dibujando.
+                    if let (Some((_, pts)), Some(v), Some(place)) = (&self.drawing, self.viewer.as_ref(), self.place) {
+                        let w = (DRAW_WIDTH * v.zoom()) as f32;
+                        let f: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
+                        match place {
+                            Place::Pen => draw_stroke(&mut cv, &f, w, DRAW_PREVIEW),
+                            Place::Shape(kind) if f.len() >= 2 => {
+                                let (a, b) = (f[0], f[f.len() - 1]);
+                                match kind {
+                                    Shape::Rect => draw_stroke(
+                                        &mut cv,
+                                        &[(a.0, a.1), (b.0, a.1), (b.0, b.1), (a.0, b.1), (a.0, a.1)],
+                                        w,
+                                        DRAW_PREVIEW,
+                                    ),
+                                    Shape::Ellipse => {
+                                        let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                                        let (rx, ry) = ((b.0 - a.0).abs() / 2.0, (b.1 - a.1).abs() / 2.0);
+                                        let e: Vec<(f32, f32)> = (0..=72)
+                                            .map(|i| {
+                                                let t = i as f32 / 72.0 * std::f32::consts::TAU;
+                                                (cx + rx * t.cos(), cy + ry * t.sin())
+                                            })
+                                            .collect();
+                                        draw_stroke(&mut cv, &e, w, DRAW_PREVIEW);
+                                    }
+                                    Shape::Line | Shape::Arrow => {
+                                        draw_stroke(&mut cv, &[a, b], w, DRAW_PREVIEW);
+                                        if kind == Shape::Arrow {
+                                            let [h1, h2] = visor_core::motor::annot::arrow_head(
+                                                (a.0 as f64, a.1 as f64),
+                                                (b.0 as f64, b.1 as f64),
+                                                DRAW_WIDTH * v.zoom(),
+                                            );
+                                            draw_stroke(
+                                                &mut cv,
+                                                &[(h1.0 as f32, h1.1 as f32), b, (h2.0 as f32, h2.1 as f32)],
+                                                w,
+                                                DRAW_PREVIEW,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     // Firma siguiendo al ratón antes de colocarla.
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
@@ -1221,6 +1452,33 @@ impl ApplicationHandler<Wake> for App {
                             let bar = ActionBar::layout(t, sb, (vw as i32, vh as i32), scale);
                             bar.draw(&mut cv, t, local, scale);
                             self.action_bar = Some(bar);
+                        }
+                    }
+                    // Anotación seleccionada: marco (desplazado si se arrastra) y su barra.
+                    if let (Some((page, a)), Some(v)) = (&self.annot_sel, self.viewer.as_ref()) {
+                        if let Some(mut b) = v.page_rect_box(*page, a.rect) {
+                            if let (Some(st), Some((mx, my))) = (self.annot_drag, local) {
+                                let (dx, dy) = (mx - st.0, my - st.1);
+                                b = (b.0 + dx, b.1 + dy, b.2 + dx, b.3 + dy);
+                            }
+                            draw_annot_frame(&mut cv, b, scale);
+                            if self.annot_drag.is_none() && self.text_input.is_none() && sel_box.is_none() {
+                                if let Some(t) = self.ui_text.as_mut() {
+                                    let bar = ActionBar::layout_items(t, &ANNOT_ACTIONS, b, (vw as i32, vh as i32), scale);
+                                    bar.draw(&mut cv, t, local, scale);
+                                    self.action_bar = Some(bar);
+                                }
+                            }
+                        }
+                    }
+                    // Comentario de la anotación bajo el ratón.
+                    if let (Some((page, a)), Some(v), Some(t)) =
+                        (&self.hover_annot, self.viewer.as_ref(), self.ui_text.as_mut())
+                    {
+                        if self.annot_drag.is_none() && self.drawing.is_none() && self.text_input.is_none() {
+                            if let Some(b) = v.page_rect_box(*page, a.rect) {
+                                draw_note_popup(&mut cv, t, b, &a.author, &a.contents, scale);
+                            }
                         }
                     }
                 }
@@ -1298,6 +1556,15 @@ impl ApplicationHandler<Wake> for App {
                             layers_on: self.panel.open,
                             search_on: self.search_open,
                             goto: (self.goto_focus || !self.goto.is_empty()).then(|| self.goto.clone()),
+                            placing: self.place.map(|p| match p {
+                                Place::Text => Tool::AddText,
+                                Place::Sign => Tool::Sign,
+                                Place::Note => Tool::Note,
+                                Place::Pen => Tool::Pen,
+                                Place::Shape(Shape::Rect) => Tool::Rect,
+                                Place::Shape(Shape::Ellipse) => Tool::Ellipse,
+                                Place::Shape(_) => Tool::Arrow,
+                            }),
                         },
                         None => ToolbarState {
                             has_doc: false,
@@ -1311,6 +1578,7 @@ impl ApplicationHandler<Wake> for App {
                             layers_on: false,
                             search_on: false,
                             goto: None,
+                            placing: None,
                         },
                     };
                     let mut cv = Canvas {
@@ -1388,6 +1656,27 @@ impl ApplicationHandler<Wake> for App {
                 self.mouse = position;
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } if self.drawing.is_some() => {
+                self.mouse = position;
+                let p = self.local();
+                let pen = self.place == Some(Place::Pen);
+                if let Some((_, pts)) = self.drawing.as_mut() {
+                    if pen {
+                        let last = *pts.last().unwrap_or(&p);
+                        if (p.0 - last.0).hypot(p.1 - last.1) >= 1.5 {
+                            pts.push(p);
+                        }
+                    } else {
+                        pts.truncate(1);
+                        pts.push(p);
+                    }
+                }
+                self.redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } if self.annot_drag.is_some() => {
+                self.mouse = position;
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.thumb_press.is_some() => {
                 let start = self.thumb_press.unwrap_or(position.y);
                 self.mouse = position;
@@ -1455,12 +1744,21 @@ impl ApplicationHandler<Wake> for App {
                 }
                 // Cursor de texto sobre las letras.
                 let inside = new.0 >= 0.0 && new.1 >= 0.0 && new.0 < z.vw as f64 && new.1 < z.vh as f64;
-                if !self.dragging {
+                let annot = inside
+                    .then(|| self.viewer.as_ref().and_then(|v| v.annot_at(new.0, new.1)))
+                    .flatten();
+                let hover = annot.clone().filter(|(_, a)| !a.contents.trim().is_empty());
+                if hover.as_ref().map(|h| h.1.id) != self.hover_annot.as_ref().map(|h| h.1.id) {
+                    self.hover_annot = hover;
+                    self.redraw();
+                }
+                if !self.dragging && !self.cursor_cross {
                     let field = inside
-                        && self
-                            .viewer
-                            .as_ref()
-                            .is_some_and(|v| v.field_at(new.0, new.1).is_some());
+                        && (annot.as_ref().is_some_and(|(_, a)| !is_text_markup(&a.subtype))
+                            || self
+                                .viewer
+                                .as_ref()
+                                .is_some_and(|v| v.field_at(new.0, new.1).is_some()));
                     if field != self.cursor_field {
                         self.cursor_field = field;
                         if let Some(w) = &self.window {
@@ -1535,14 +1833,48 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                     return;
                 }
+                // Soltar: termina un dibujo o el arrastre de una anotación.
+                if !pressed && button == MouseButton::Left {
+                    if let Some((page, pts)) = self.drawing.take() {
+                        self.dragging = false;
+                        self.finish_drawing(page, pts);
+                        self.redraw();
+                        return;
+                    }
+                    if let Some(start) = self.annot_drag.take() {
+                        self.dragging = false;
+                        self.finish_annot_drag(start, (lx, ly));
+                        self.redraw();
+                        return;
+                    }
+                    if let Some(m) = self.markup_click.take() {
+                        if !self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
+                            self.annot_sel = Some(m);
+                        }
+                    }
+                }
                 // Colocar texto o firma con un clic en la página.
                 if left_down && self.in_view() && self.mouse.y >= self.zones().top as f64 {
                     match self.place {
-                        Some(Place::Text) => {
+                        Some(Place::Text | Place::Note) => {
+                            let note = self.place == Some(Place::Note);
                             self.place = None;
                             *self.status.lock().unwrap() = None;
+                            if self.text_input.is_some() {
+                                self.commit_text_input();
+                            }
                             if let Some((page, at)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
                                 self.text_input = Some((page, at, (lx, ly), String::new()));
+                                self.text_target = if note { TextTarget::Note } else { TextTarget::Free };
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Pen | Place::Shape(_)) => {
+                            if let Some((page, _)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
+                                self.drawing = Some((page, vec![(lx, ly)]));
+                                self.dragging = true;
+                                self.drag_view = false;
                             }
                             self.redraw();
                             return;
@@ -1721,11 +2053,31 @@ impl ApplicationHandler<Wake> for App {
                     self.panel_click();
                     self.drag_view = false;
                 } else if pressed && self.in_view() {
-                    // Botón izquierdo sobre texto: seleccionar; si no, mover.
-                    let select = button == MouseButton::Left
-                        && self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly));
-                    self.drag_select = select;
-                    self.drag_view = !select;
+                    let hit = (button == MouseButton::Left)
+                        .then(|| self.viewer.as_ref().and_then(|v| v.annot_at(lx, ly)))
+                        .flatten();
+                    match hit {
+                        // Sobre una nota, forma o dibujo: seleccionarla (y arrastrar la mueve).
+                        Some(h) if !is_text_markup(&h.1.subtype) => {
+                            if let Some(v) = self.viewer.as_mut() {
+                                v.clear_selection();
+                            }
+                            self.annot_sel = Some(h);
+                            self.annot_drag = Some((lx, ly));
+                            self.markup_click = None;
+                            self.drag_select = false;
+                            self.drag_view = false;
+                        }
+                        other => {
+                            self.annot_sel = None;
+                            self.markup_click = other;
+                            // Botón izquierdo sobre texto: seleccionar; si no, mover.
+                            let select = button == MouseButton::Left
+                                && self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly));
+                            self.drag_select = select;
+                            self.drag_view = !select;
+                        }
+                    }
                     self.redraw();
                 }
                 self.dragging = pressed;
@@ -1794,6 +2146,13 @@ fn main() {
         pad: None,
         pad_drawing: false,
         signature: load_signature(),
+        text_target: TextTarget::Free,
+        drawing: None,
+        annot_sel: None,
+        annot_drag: None,
+        markup_click: None,
+        hover_annot: None,
+        cursor_cross: false,
     };
     let _ = event_loop.run_app(&mut app);
 }

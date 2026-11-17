@@ -1,11 +1,12 @@
-//! Crear anotaciones (de momento, resaltados de texto).
+//! Crear, listar, mover y borrar anotaciones: marcas de texto (resaltar,
+//! subrayar, tachar, ondulado), notas, texto libre, tinta y formas.
 //!
 //! Cada anotación lleva su propia apariencia (/AP): así se ve igual en
-//! cualquier visor, aunque no sepa dibujar resaltados por su cuenta.
+//! cualquier visor, aunque no sepa dibujarla por su cuenta.
 
-use crate::document::Document;
+use crate::document::{text_string, Document};
 use crate::error::{Error, Result};
-use crate::object::{Dict, Object};
+use crate::object::{Dict, ObjRef, Object};
 use crate::render::geom::Pt;
 use crate::writer::{new_stream, write_real, Update};
 
@@ -14,16 +15,65 @@ fn real(v: f64) -> Object {
     Object::Real((v * 100.0).round() / 100.0)
 }
 
+fn writable(doc: &Document) -> Result<()> {
+    if doc.is_encrypted() {
+        return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
+    }
+    Ok(())
+}
+
+/// Escribe "x y" seguido de `op` (m, l...).
+fn pt_op(c: &mut Vec<u8>, x: f64, y: f64, op: &[u8]) {
+    write_real(x, c);
+    c.push(b' ');
+    write_real(y, c);
+    c.push(b' ');
+    c.extend_from_slice(op);
+    c.push(b'\n');
+}
+
+fn rgb_op(c: &mut Vec<u8>, rgb: [f32; 3], op: &[u8]) {
+    for v in rgb {
+        write_real(v as f64, c);
+        c.push(b' ');
+    }
+    c.extend_from_slice(op);
+    c.push(b'\n');
+}
+
+/// Tipos de marca sobre texto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Markup {
+    Highlight,
+    Underline,
+    StrikeOut,
+    Squiggly,
+}
+
+impl Markup {
+    fn subtype(self) -> &'static [u8] {
+        match self {
+            Markup::Highlight => b"Highlight",
+            Markup::Underline => b"Underline",
+            Markup::StrikeOut => b"StrikeOut",
+            Markup::Squiggly => b"Squiggly",
+        }
+    }
+}
+
 /// Añade un resaltado sobre los cuadriláteros `quads` (coordenadas de la
 /// página, en el orden de `TextPage`: abajo-izq., abajo-der., arriba-der.,
 /// arriba-izq.) con el color `rgb` (0..1). Devuelve el PDF completo nuevo.
 pub fn add_highlight(doc: &Document, page: usize, quads: &[[Pt; 4]], rgb: [f32; 3]) -> Result<Vec<u8>> {
+    add_markup(doc, page, quads, Markup::Highlight, rgb)
+}
+
+/// Marca de texto (resaltar, subrayar, tachar u ondulado) sobre `quads`.
+pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, rgb: [f32; 3]) -> Result<Vec<u8>> {
     if quads.is_empty() {
-        return Err(Error::invalid("no hay nada que resaltar"));
+        return Err(Error::invalid("no hay nada que marcar"));
     }
-    if doc.is_encrypted() {
-        return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
-    }
+    writable(doc)?;
     let pg = doc.page(page)?;
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for q in quads {
@@ -34,50 +84,77 @@ pub fn add_highlight(doc: &Document, page: usize, quads: &[[Pt; 4]], rgb: [f32; 
             y1 = y1.max(p.y as f64);
         }
     }
-    // Apariencia: rectángulos del color en modo Multiplicar (el texto se sigue
-    // leyendo), en coordenadas de la página.
     let mut c = Vec::new();
-    c.extend_from_slice(b"/GS0 gs ");
-    for v in rgb {
-        write_real(v as f64, &mut c);
-        c.push(b' ');
-    }
-    c.extend_from_slice(b"rg\n");
-    for q in quads {
-        for (i, p) in q.iter().enumerate() {
-            write_real(p.x as f64, &mut c);
-            c.push(b' ');
-            write_real(p.y as f64, &mut c);
-            c.extend_from_slice(if i == 0 { b" m\n" } else { b" l\n" });
-        }
-        c.extend_from_slice(b"h\n");
-    }
-    c.extend_from_slice(b"f\n");
-    let mut gs = Dict::new();
-    gs.insert(b"BM".to_vec(), Object::Name(b"Multiply".to_vec()));
-    let mut gss = Dict::new();
-    gss.insert(b"GS0".to_vec(), Object::Dict(gs));
     let mut res = Dict::new();
-    res.insert(b"ExtGState".to_vec(), Object::Dict(gss));
-    let mut fd = Dict::new();
-    fd.insert(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
-    fd.insert(b"Subtype".to_vec(), Object::Name(b"Form".to_vec()));
-    fd.insert(
-        b"BBox".to_vec(),
-        Object::Array(vec![real(x0), real(y0), real(x1), real(y1)]),
-    );
-    fd.insert(b"Resources".to_vec(), Object::Dict(res));
-
+    match kind {
+        Markup::Highlight => {
+            // Rectángulos del color en modo Multiplicar (el texto se sigue leyendo).
+            c.extend_from_slice(b"/GS0 gs ");
+            rgb_op(&mut c, rgb, b"rg");
+            for q in quads {
+                for (i, p) in q.iter().enumerate() {
+                    pt_op(&mut c, p.x as f64, p.y as f64, if i == 0 { b"m" } else { b"l" });
+                }
+                c.extend_from_slice(b"h\n");
+            }
+            c.extend_from_slice(b"f\n");
+            let mut gs = Dict::new();
+            gs.insert(b"BM".to_vec(), Object::Name(b"Multiply".to_vec()));
+            let mut gss = Dict::new();
+            gss.insert(b"GS0".to_vec(), Object::Dict(gs));
+            res.insert(b"ExtGState".to_vec(), Object::Dict(gss));
+        }
+        _ => {
+            // Líneas a lo largo de cada cuadrilátero (sirve también para texto
+            // girado): `t` es la altura relativa dentro del cuadrilátero.
+            rgb_op(&mut c, rgb, b"rg");
+            rgb_op(&mut c, rgb, b"RG");
+            for q in quads {
+                let (b0, b1, t0) = (q[0], q[1], q[3]);
+                let ux = (t0.x - b0.x) as f64;
+                let uy = (t0.y - b0.y) as f64;
+                let h = (ux * ux + uy * uy).sqrt().max(0.1);
+                let at = |p: Pt, t: f64| (p.x as f64 + ux * t, p.y as f64 + uy * t);
+                // Grosor: proporcional a la letra, con un mínimo visible.
+                let th = (h * 0.065).max(0.6) / h;
+                match kind {
+                    Markup::Underline | Markup::StrikeOut => {
+                        // La línea base queda a ~20 % de la altura; la mitad de
+                        // la x a ~45 %.
+                        let mid = if kind == Markup::Underline { 0.12 } else { 0.45 };
+                        let (lo, hi) = (mid - th / 2.0, mid + th / 2.0);
+                        let p = [at(b0, lo), at(b1, lo), at(b1, hi), at(b0, hi)];
+                        for (i, (x, y)) in p.iter().enumerate() {
+                            pt_op(&mut c, *x, *y, if i == 0 { b"m" } else { b"l" });
+                        }
+                        c.extend_from_slice(b"h f\n");
+                    }
+                    _ => {
+                        // Ondulado: zigzag bajo la línea base.
+                        let dx = (b1.x - b0.x) as f64;
+                        let dy = (b1.y - b0.y) as f64;
+                        let len = (dx * dx + dy * dy).sqrt();
+                        let step = (h * 0.14).max(1.0);
+                        let n = ((len / step).ceil() as usize).max(2);
+                        write_real(th * h, &mut c);
+                        c.extend_from_slice(b" w 1 j\n");
+                        for i in 0..=n {
+                            let f = i as f64 / n as f64;
+                            let t = if i % 2 == 0 { 0.04 } else { 0.13 };
+                            let x = b0.x as f64 + dx * f + ux * t;
+                            let y = b0.y as f64 + dy * f + uy * t;
+                            pt_op(&mut c, x, y, if i == 0 { b"m" } else { b"l" });
+                        }
+                        c.extend_from_slice(b"S\n");
+                    }
+                }
+            }
+        }
+    }
+    let rect = [x0, y0, x1, y1];
     let mut up = Update::new(doc);
-    let ap = up.add(new_stream(Some(&fd), &c));
-
-    let mut a = Dict::new();
-    a.insert(b"Type".to_vec(), Object::Name(b"Annot".to_vec()));
-    a.insert(b"Subtype".to_vec(), Object::Name(b"Highlight".to_vec()));
-    a.insert(
-        b"Rect".to_vec(),
-        Object::Array(vec![real(x0), real(y0), real(x1), real(y1)]),
-    );
+    let ap = up.add(appearance(rect, &c, res));
+    let mut a = base_annot(kind.subtype(), rect, rgb, pg.id);
     // QuadPoints: arriba-izq., arriba-der., abajo-izq., abajo-der. (como Acrobat).
     let mut qp = Vec::with_capacity(quads.len() * 8);
     for q in quads {
@@ -87,59 +164,46 @@ pub fn add_highlight(doc: &Document, page: usize, quads: &[[Pt; 4]], rgb: [f32; 
         }
     }
     a.insert(b"QuadPoints".to_vec(), Object::Array(qp));
-    a.insert(
-        b"C".to_vec(),
-        Object::Array(rgb.iter().map(|&v| real(v as f64)).collect()),
-    );
-    a.insert(b"F".to_vec(), Object::Int(4)); // se imprime
-    a.insert(b"P".to_vec(), Object::Ref(pg.id));
-    let mut apd = Dict::new();
-    apd.insert(b"N".to_vec(), Object::Ref(ap));
-    a.insert(b"AP".to_vec(), Object::Dict(apd));
+    set_ap(&mut a, ap);
     let annot = up.add(Object::Dict(a));
-
-    // La lista /Annots de la página (puede ser un objeto aparte).
-    let mut pd = pg.dict.clone();
-    match pd.get(b"Annots").cloned() {
-        Some(Object::Ref(r)) => {
-            let mut list = doc.get(r)?.as_array().map(|a| a.to_vec()).unwrap_or_default();
-            list.push(Object::Ref(annot));
-            up.set(r, Object::Array(list));
-        }
-        Some(Object::Array(mut list)) => {
-            list.push(Object::Ref(annot));
-            pd.insert(b"Annots".to_vec(), Object::Array(list));
-            up.set(pg.id, Object::Dict(pd));
-        }
-        _ => {
-            pd.insert(b"Annots".to_vec(), Object::Array(vec![Object::Ref(annot)]));
-            up.set(pg.id, Object::Dict(pd));
-        }
-    }
+    attach(doc, &mut up, page, annot)?;
     up.apply(doc)
 }
 
-/// Añade la anotación a la lista /Annots de la página (dentro de `up`).
-fn attach(doc: &Document, up: &mut Update, page: usize, annot: crate::object::ObjRef) -> Result<()> {
+fn set_ap(a: &mut Dict, ap: ObjRef) {
+    let mut apd = Dict::new();
+    apd.insert(b"N".to_vec(), Object::Ref(ap));
+    a.insert(b"AP".to_vec(), Object::Dict(apd));
+}
+
+/// Cambia la lista /Annots de la página (puede ser un objeto aparte).
+fn edit_annots(doc: &Document, up: &mut Update, page: usize, f: impl FnOnce(&mut Vec<Object>)) -> Result<()> {
     let pg = doc.page(page)?;
     let mut pd = pg.dict.clone();
     match pd.get(b"Annots").cloned() {
         Some(Object::Ref(r)) => {
             let mut list = doc.get(r)?.as_array().map(|a| a.to_vec()).unwrap_or_default();
-            list.push(Object::Ref(annot));
+            f(&mut list);
             up.set(r, Object::Array(list));
         }
         Some(Object::Array(mut list)) => {
-            list.push(Object::Ref(annot));
+            f(&mut list);
             pd.insert(b"Annots".to_vec(), Object::Array(list));
             up.set(pg.id, Object::Dict(pd));
         }
         _ => {
-            pd.insert(b"Annots".to_vec(), Object::Array(vec![Object::Ref(annot)]));
+            let mut list = Vec::new();
+            f(&mut list);
+            pd.insert(b"Annots".to_vec(), Object::Array(list));
             up.set(pg.id, Object::Dict(pd));
         }
     }
     Ok(())
+}
+
+/// Añade la anotación a la lista /Annots de la página (dentro de `up`).
+fn attach(doc: &Document, up: &mut Update, page: usize, annot: ObjRef) -> Result<()> {
+    edit_annots(doc, up, page, |l| l.push(Object::Ref(annot)))
 }
 
 /// XObject de apariencia con caja `bbox` (coordenadas de la página).
@@ -286,5 +350,337 @@ pub fn add_ink(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb
     a.insert(b"AP".to_vec(), Object::Dict(apd));
     let annot = up.add(Object::Dict(a));
     attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
+/// Nota adhesiva: un icono de bocadillo en `at` (esquina superior izquierda)
+/// con el comentario `text`.
+pub fn add_note(doc: &Document, page: usize, at: Pt, text: &str, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let pg = doc.page(page)?;
+    let (x, y) = (at.x as f64, at.y as f64);
+    let s = NOTE_SIZE;
+    let rect = [x, y - s, x + s, y];
+    let k = s / 20.0;
+    let mut c = Vec::new();
+    rgb_op(&mut c, rgb, b"rg");
+    c.extend_from_slice(b"0.25 0.25 0.25 RG ");
+    write_real(0.8 * k, &mut c);
+    c.extend_from_slice(b" w 1 j\n");
+    // Bocadillo con colita.
+    for (i, (px, py)) in [(1.0, 1.0), (19.0, 1.0), (19.0, 14.5), (9.5, 14.5), (5.0, 19.0), (5.5, 14.5), (1.0, 14.5)]
+        .iter()
+        .enumerate()
+    {
+        pt_op(&mut c, x + px * k, y - py * k, if i == 0 { b"m" } else { b"l" });
+    }
+    c.extend_from_slice(b"h B\n");
+    // Tres líneas de "texto".
+    c.extend_from_slice(b"0.2 0.2 0.2 RG ");
+    write_real(1.1 * k, &mut c);
+    c.extend_from_slice(b" w 1 J\n");
+    for (ly, lx1) in [(4.6, 16.0), (7.8, 16.0), (11.0, 12.0)] {
+        pt_op(&mut c, x + 4.0 * k, y - ly * k, b"m");
+        pt_op(&mut c, x + lx1 * k, y - ly * k, b"l");
+    }
+    c.extend_from_slice(b"S\n");
+
+    let mut up = Update::new(doc);
+    let ap = up.add(appearance(rect, &c, Dict::new()));
+    let mut a = base_annot(b"Text", rect, rgb, pg.id);
+    a.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
+    a.insert(b"Name".to_vec(), Object::Name(b"Comment".to_vec()));
+    a.insert(b"Open".to_vec(), Object::Bool(false));
+    set_ap(&mut a, ap);
+    let annot = up.add(Object::Dict(a));
+    attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
+/// Lado del icono de las notas, en puntos.
+pub const NOTE_SIZE: f64 = 20.0;
+
+/// Formas que se pueden dibujar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Rect,
+    Ellipse,
+    Line,
+    Arrow,
+}
+
+/// Puntas de flecha: los dos extremos de las "alas" que llegan a `b` desde `a`.
+pub fn arrow_head(a: (f64, f64), b: (f64, f64), width: f64) -> [(f64, f64); 2] {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+    let (ux, uy) = (dx / l, dy / l);
+    let len = (width * 4.0).max(7.0).min(l * 0.6);
+    let (s, c) = (0.45f64.sin(), 0.45f64.cos());
+    let w1 = (ux * c - uy * s, ux * s + uy * c);
+    let w2 = (ux * c + uy * s, -ux * s + uy * c);
+    [(b.0 - w1.0 * len, b.1 - w1.1 * len), (b.0 - w2.0 * len, b.1 - w2.1 * len)]
+}
+
+/// Dibuja una forma entre `a` y `b` (esquinas opuestas, o extremos de la
+/// línea) con trazo de grosor `width` y relleno opcional.
+pub fn add_shape(
+    doc: &Document,
+    page: usize,
+    kind: Shape,
+    a: Pt,
+    b: Pt,
+    width: f64,
+    rgb: [f32; 3],
+    fill: Option<[f32; 3]>,
+) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let pg = doc.page(page)?;
+    let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
+    let w = width.max(0.1);
+    let mut c = Vec::new();
+    rgb_op(&mut c, rgb, b"RG");
+    write_real(w, &mut c);
+    c.extend_from_slice(b" w 1 J 1 j\n");
+    let mut up = Update::new(doc);
+    let mut bs = Dict::new();
+    bs.insert(b"W".to_vec(), real(w));
+    let annot = match kind {
+        Shape::Rect | Shape::Ellipse => {
+            let (x0, x1) = (ax.min(bx), ax.max(bx));
+            let (y0, y1) = (ay.min(by), ay.max(by));
+            if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+                return Err(Error::invalid("la forma es demasiado pequeña"));
+            }
+            if let Some(f) = fill {
+                rgb_op(&mut c, f, b"rg");
+            }
+            if kind == Shape::Rect {
+                write_real(x0, &mut c);
+                c.push(b' ');
+                write_real(y0, &mut c);
+                c.push(b' ');
+                write_real(x1 - x0, &mut c);
+                c.push(b' ');
+                write_real(y1 - y0, &mut c);
+                c.extend_from_slice(b" re\n");
+            } else {
+                // Elipse con cuatro curvas de Bézier.
+                let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+                let k = 0.552_284_75;
+                pt_op(&mut c, cx + rx, cy, b"m");
+                for (p1, p2, p3) in [
+                    ((cx + rx, cy + ry * k), (cx + rx * k, cy + ry), (cx, cy + ry)),
+                    ((cx - rx * k, cy + ry), (cx - rx, cy + ry * k), (cx - rx, cy)),
+                    ((cx - rx, cy - ry * k), (cx - rx * k, cy - ry), (cx, cy - ry)),
+                    ((cx + rx * k, cy - ry), (cx + rx, cy - ry * k), (cx + rx, cy)),
+                ] {
+                    for (x, y) in [p1, p2, p3] {
+                        write_real(x, &mut c);
+                        c.push(b' ');
+                        write_real(y, &mut c);
+                        c.push(b' ');
+                    }
+                    c.extend_from_slice(b"c\n");
+                }
+                c.extend_from_slice(b"h\n");
+            }
+            c.extend_from_slice(if fill.is_some() { b"B\n" } else { b"S\n" });
+            let m = w / 2.0;
+            let rect = [x0 - m, y0 - m, x1 + m, y1 + m];
+            let ap = up.add(appearance(rect, &c, Dict::new()));
+            let sub: &[u8] = if kind == Shape::Rect { b"Square" } else { b"Circle" };
+            let mut d = base_annot(sub, rect, rgb, pg.id);
+            if let Some(f) = fill {
+                d.insert(b"IC".to_vec(), Object::Array(f.iter().map(|&v| real(v as f64)).collect()));
+            }
+            d.insert(b"BS".to_vec(), Object::Dict(bs));
+            set_ap(&mut d, ap);
+            up.add(Object::Dict(d))
+        }
+        Shape::Line | Shape::Arrow => {
+            if (bx - ax).hypot(by - ay) < 1.0 {
+                return Err(Error::invalid("la línea es demasiado corta"));
+            }
+            pt_op(&mut c, ax, ay, b"m");
+            pt_op(&mut c, bx, by, b"l");
+            let mut pts = vec![(ax, ay), (bx, by)];
+            if kind == Shape::Arrow {
+                let [w1, w2] = arrow_head((ax, ay), (bx, by), w);
+                pt_op(&mut c, w1.0, w1.1, b"m");
+                pt_op(&mut c, bx, by, b"l");
+                pt_op(&mut c, w2.0, w2.1, b"l");
+                pts.extend([w1, w2]);
+            }
+            c.extend_from_slice(b"S\n");
+            let m = w;
+            let rect = [
+                pts.iter().map(|p| p.0).fold(f64::MAX, f64::min) - m,
+                pts.iter().map(|p| p.1).fold(f64::MAX, f64::min) - m,
+                pts.iter().map(|p| p.0).fold(f64::MIN, f64::max) + m,
+                pts.iter().map(|p| p.1).fold(f64::MIN, f64::max) + m,
+            ];
+            let ap = up.add(appearance(rect, &c, Dict::new()));
+            let mut d = base_annot(b"Line", rect, rgb, pg.id);
+            d.insert(b"L".to_vec(), Object::Array(vec![real(ax), real(ay), real(bx), real(by)]));
+            let end: &[u8] = if kind == Shape::Arrow { b"OpenArrow" } else { b"None" };
+            d.insert(
+                b"LE".to_vec(),
+                Object::Array(vec![Object::Name(b"None".to_vec()), Object::Name(end.to_vec())]),
+            );
+            d.insert(b"BS".to_vec(), Object::Dict(bs));
+            set_ap(&mut d, ap);
+            up.add(Object::Dict(d))
+        }
+    };
+    attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
+/// Una anotación de la página, tal como la ve el usuario.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AnnotInfo {
+    pub id: ObjRef,
+    /// "Highlight", "Text", "Ink", "Square"...
+    pub subtype: String,
+    /// Caja en coordenadas de la página (x0, y0, x1, y1), normalizada.
+    pub rect: [f64; 4],
+    /// Comentario (/Contents).
+    pub contents: String,
+    /// Autor (/T).
+    pub author: String,
+    pub color: Option<[f32; 3]>,
+    pub hidden: bool,
+}
+
+impl AnnotInfo {
+    /// Las que el usuario puede seleccionar, mover y borrar (no enlaces,
+    /// campos de formulario ni ventanas emergentes).
+    pub fn is_markup(&self) -> bool {
+        !matches!(self.subtype.as_str(), "Link" | "Widget" | "Popup")
+    }
+}
+
+/// Anotaciones de la página (sin las ventanas emergentes).
+pub fn list(doc: &Document, page: usize) -> Result<Vec<AnnotInfo>> {
+    let pg = doc.page(page)?;
+    let Some(annots) = pg.dict.get(b"Annots") else { return Ok(Vec::new()) };
+    let annots = doc.resolve(annots)?;
+    let Some(arr) = annots.as_array() else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for o in arr {
+        let Some(id) = o.as_objref() else { continue };
+        let Ok(obj) = doc.get(id) else { continue };
+        let Some(d) = obj.as_dict() else { continue };
+        let subtype = String::from_utf8_lossy(d.get_name(b"Subtype").unwrap_or(b"")).into_owned();
+        if subtype == "Popup" {
+            continue;
+        }
+        let nums = |key: &[u8]| -> Vec<f64> {
+            d.get(key)
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(|r| r.as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()))
+                .unwrap_or_default()
+        };
+        let r = nums(b"Rect");
+        if r.len() < 4 {
+            continue;
+        }
+        let rect = [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])];
+        let s = |key: &[u8]| d.get(key).and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
+        let col = nums(b"C");
+        let color = match col.len() {
+            3 => Some([col[0] as f32, col[1] as f32, col[2] as f32]),
+            1 => Some([col[0] as f32; 3]),
+            4 => {
+                let k = 1.0 - col[3];
+                Some([((1.0 - col[0]) * k) as f32, ((1.0 - col[1]) * k) as f32, ((1.0 - col[2]) * k) as f32])
+            }
+            _ => None,
+        };
+        out.push(AnnotInfo {
+            id,
+            subtype,
+            rect,
+            contents: s(b"Contents"),
+            author: s(b"T"),
+            color,
+            hidden: d.get_int(b"F").unwrap_or(0) & 2 != 0,
+        });
+    }
+    Ok(out)
+}
+
+/// Quita una anotación de la página (y su ventana emergente).
+pub fn delete(doc: &Document, page: usize, id: ObjRef) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let popup = doc.get(id)?.as_dict().and_then(|d| d.get(b"Popup")).and_then(|o| o.as_objref());
+    let mut found = false;
+    let mut up = Update::new(doc);
+    edit_annots(doc, &mut up, page, |l| {
+        let n = l.len();
+        l.retain(|o| {
+            let r = o.as_objref();
+            r != Some(id) && (popup.is_none() || r != popup)
+        });
+        found = l.len() != n;
+    })?;
+    if !found {
+        return Err(Error::invalid("esa anotación no está en la página"));
+    }
+    up.apply(doc)
+}
+
+/// Suma (dx, dy) a las coordenadas de un array de números (x, y, x, y...).
+fn shift_array(o: &Object, dx: f64, dy: f64) -> Option<Object> {
+    let a = o.as_array()?;
+    let mut out = Vec::with_capacity(a.len());
+    for (i, v) in a.iter().enumerate() {
+        match v {
+            Object::Array(_) => out.push(shift_array(v, dx, dy)?),
+            _ => {
+                let n = v.as_f64()?;
+                out.push(real(n + if i % 2 == 0 { dx } else { dy }));
+            }
+        }
+    }
+    Some(Object::Array(out))
+}
+
+/// Mueve una anotación (dx, dy) puntos. La apariencia se coloca sola sobre
+/// la nueva caja; las coordenadas propias (QuadPoints, InkList, L...) se
+/// mueven también para que otros programas la vean igual.
+pub fn translate(doc: &Document, id: ObjRef, dx: f64, dy: f64) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let obj = doc.get(id)?;
+    let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
+    for key in [&b"Rect"[..], b"QuadPoints", b"InkList", b"L", b"Vertices", b"CL"] {
+        if let Some(o) = d.get(key).cloned() {
+            let o = doc.resolve(&o).map(|r| (*r).clone()).unwrap_or(o);
+            if let Some(n) = shift_array(&o, dx, dy) {
+                d.insert(key.to_vec(), n);
+            }
+        }
+    }
+    let mut up = Update::new(doc);
+    if let Some(p) = d.get(b"Popup").and_then(|o| o.as_objref()) {
+        if let Some(mut pd) = doc.get(p).ok().and_then(|o| o.as_dict().cloned()) {
+            if let Some(n) = pd.get(b"Rect").and_then(|o| shift_array(o, dx, dy)) {
+                pd.insert(b"Rect".to_vec(), n);
+                up.set(p, Object::Dict(pd));
+            }
+        }
+    }
+    up.set(id, Object::Dict(d));
+    up.apply(doc)
+}
+
+/// Cambia el comentario (/Contents) de una anotación.
+pub fn set_contents(doc: &Document, id: ObjRef, text: &str) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let obj = doc.get(id)?;
+    let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
+    d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
+    let mut up = Update::new(doc);
+    up.set(id, Object::Dict(d));
     up.apply(doc)
 }

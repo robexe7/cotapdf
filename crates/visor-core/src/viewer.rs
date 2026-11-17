@@ -14,6 +14,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use motor::annot::{AnnotInfo, Markup, Shape};
 use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, TileKey, TILE};
@@ -70,6 +71,8 @@ pub struct Viewer {
     thumbs_wanted: Option<(usize, usize)>,
     /// Campos del formulario (si el documento tiene).
     fields: Vec<motor::forms::Field>,
+    /// Anotaciones por página (caché).
+    annots: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<AnnotInfo>>>>,
 }
 
 /// Tinte de los campos rellenables (como hace Acrobat).
@@ -82,6 +85,10 @@ const UNDO_LEVELS: usize = 30;
 const HIT: (u32, u32) = (0xFFD400, 110);
 const HIT_CURRENT: (u32, u32) = (0xFF8A00, 150);
 const SELECT: (u32, u32) = (0x2F7BFF, 90);
+
+/// Color de las notas y de los dibujos y formas.
+const NOTE_COLOR: [f32; 3] = [1.0, 0.85, 0.2];
+const DRAW_COLOR: [f32; 3] = [0.86, 0.12, 0.12];
 
 impl Viewer {
     /// Abre un PDF. `notify` se llama (desde otros hilos) cuando hay algo nuevo
@@ -151,6 +158,7 @@ impl Viewer {
             dirty: false,
             thumbs_wanted: None,
             fields: Vec::new(),
+            annots: Default::default(),
         }
         .with_fields())
     }
@@ -591,42 +599,7 @@ impl Viewer {
 
     /// Resalta en amarillo el texto seleccionado (anotación de resaltado).
     pub fn highlight_selection(&mut self) -> motor::Result<()> {
-        let sel = self
-            .selection
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
-        let (s, e) = sel.ordered();
-        let original = self.engine.shared.doc.data().to_vec();
-        let mut bytes: Option<Vec<u8>> = None;
-        for p in s.0..=e.0 {
-            let Some(t) = self.texts.load(&self.engine.shared.doc, p) else {
-                continue;
-            };
-            let Some((a, b)) = sel.page_range(p) else { continue };
-            let quads = t.range_quads(a, b);
-            if quads.is_empty() {
-                continue;
-            }
-            // Cada página se añade sobre el resultado de la anterior.
-            let next = match &bytes {
-                Some(prev) => {
-                    let d = Document::from_bytes(prev.clone())?;
-                    motor::annot::add_highlight(&d, p, &quads, [1.0, 0.83, 0.0])?
-                }
-                None => motor::annot::add_highlight(&self.engine.shared.doc, p, &quads, [1.0, 0.83, 0.0])?,
-            };
-            bytes = Some(next);
-        }
-        let Some(b) = bytes else {
-            return Err(motor::Error::invalid("no hay texto que resaltar"));
-        };
-        self.history.push(Arc::new(original));
-        if self.history.len() > UNDO_LEVELS {
-            self.history.remove(0);
-        }
-        self.replace_document(b)?;
-        self.dirty = true;
-        Ok(())
+        self.markup_selection(Markup::Highlight)
     }
 
     /// Texto seleccionado si está en una sola página (lo que se puede editar).
@@ -726,6 +699,7 @@ impl Viewer {
         }
         self.texts = Arc::new(TextCache::new());
         self.fields = motor::forms::fields(&self.engine.shared.doc);
+        self.annots.lock().unwrap().clear();
         self.page_layers.clear();
         self.selection = None;
         self.old_gen = None;
@@ -760,6 +734,133 @@ impl Viewer {
     /// Añade trazos (una firma) en coordenadas de la página.
     pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Pt>], width: f64) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, strokes, width, [0.06, 0.12, 0.35])?;
+        self.apply_bytes(b)
+    }
+
+    // ------------------------------------------------------------------
+    // Anotaciones
+    // ------------------------------------------------------------------
+
+    /// Anotaciones de una página (se guardan hasta el siguiente cambio).
+    pub fn annotations(&self, page: usize) -> Arc<Vec<AnnotInfo>> {
+        let mut c = self.annots.lock().unwrap();
+        c.entry(page)
+            .or_insert_with(|| Arc::new(motor::annot::list(&self.engine.shared.doc, page).unwrap_or_default()))
+            .clone()
+    }
+
+    /// Anotación bajo un punto de la pantalla (la más pequeña si se solapan:
+    /// así se puede coger una nota dentro de un rectángulo grande).
+    pub fn annot_at(&self, sx: f64, sy: f64) -> Option<(usize, AnnotInfo)> {
+        let (page, p) = self.page_point(sx, sy)?;
+        let tol = 4.0 / self.zoom;
+        let (x, y) = (p.x as f64, p.y as f64);
+        let list = self.annotations(page);
+        list.iter()
+            .filter(|a| a.is_markup() && !a.hidden)
+            .filter(|a| {
+                let r = a.rect;
+                x >= r[0] - tol && x <= r[2] + tol && y >= r[1] - tol && y <= r[3] + tol
+            })
+            .min_by(|a, b| {
+                let area = |r: [f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+                area(a.rect).total_cmp(&area(b.rect))
+            })
+            .map(|a| (page, a.clone()))
+    }
+
+    /// Caja en pantalla de una caja de la página.
+    pub fn page_rect_box(&self, page: usize, r: [f64; 4]) -> Option<(f64, f64, f64, f64)> {
+        let q = [
+            Pt::new(r[0] as f32, r[1] as f32),
+            Pt::new(r[2] as f32, r[1] as f32),
+            Pt::new(r[2] as f32, r[3] as f32),
+            Pt::new(r[0] as f32, r[3] as f32),
+        ];
+        self.screen_box(page, &q)
+    }
+
+    /// Punto de la página bajo la pantalla, aunque caiga fuera de ella.
+    pub fn page_point_on(&self, page: usize, sx: f64, sy: f64) -> Option<Pt> {
+        let z = self.zoom;
+        let (px, py, _, _) = self.layout.rect(page);
+        let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
+        let pg = self.engine.shared.doc.page(page).ok()?;
+        let (m, _, _) = motor::render::page_matrix(&pg, z);
+        let (x, y) = m.invert()?.apply(lx, ly);
+        Some(Pt::new(x as f32, y as f32))
+    }
+
+    /// Marca el texto seleccionado (resaltar, subrayar, tachar...).
+    pub fn markup_selection(&mut self, kind: Markup) -> motor::Result<()> {
+        let sel = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
+        let rgb = match kind {
+            Markup::Highlight => [1.0, 0.83, 0.0],
+            Markup::Underline => [0.1, 0.35, 0.9],
+            Markup::StrikeOut => [0.85, 0.1, 0.1],
+            Markup::Squiggly => [0.85, 0.1, 0.1],
+        };
+        let (s, e) = sel.ordered();
+        let mut bytes: Option<Vec<u8>> = None;
+        for p in s.0..=e.0 {
+            let Some(t) = self.texts.load(&self.engine.shared.doc, p) else {
+                continue;
+            };
+            let Some((a, b)) = sel.page_range(p) else { continue };
+            let quads = t.range_quads(a, b);
+            if quads.is_empty() {
+                continue;
+            }
+            // Cada página se añade sobre el resultado de la anterior.
+            let next = match &bytes {
+                Some(prev) => {
+                    let d = Document::from_bytes(prev.clone())?;
+                    motor::annot::add_markup(&d, p, &quads, kind, rgb)?
+                }
+                None => motor::annot::add_markup(&self.engine.shared.doc, p, &quads, kind, rgb)?,
+            };
+            bytes = Some(next);
+        }
+        let Some(b) = bytes else {
+            return Err(motor::Error::invalid("no hay texto que marcar"));
+        };
+        self.apply_bytes(b)
+    }
+
+    /// Nota adhesiva con su esquina superior izquierda en `at`.
+    pub fn add_note(&mut self, page: usize, at: Pt, text: &str) -> motor::Result<()> {
+        let b = motor::annot::add_note(&self.engine.shared.doc, page, at, text, NOTE_COLOR)?;
+        self.apply_bytes(b)
+    }
+
+    /// Forma entre dos puntos de la página.
+    pub fn add_shape(&mut self, page: usize, kind: Shape, a: Pt, b: Pt) -> motor::Result<()> {
+        let b = motor::annot::add_shape(&self.engine.shared.doc, page, kind, a, b, 1.5, DRAW_COLOR, None)?;
+        self.apply_bytes(b)
+    }
+
+    /// Dibujo a mano alzada (un trazo).
+    pub fn add_drawing(&mut self, page: usize, stroke: &[Pt]) -> motor::Result<()> {
+        let b = motor::annot::add_ink(&self.engine.shared.doc, page, &[stroke.to_vec()], 1.5, DRAW_COLOR)?;
+        self.apply_bytes(b)
+    }
+
+    pub fn delete_annot(&mut self, page: usize, id: motor::ObjRef) -> motor::Result<()> {
+        let b = motor::annot::delete(&self.engine.shared.doc, page, id)?;
+        self.apply_bytes(b)
+    }
+
+    /// Mueve una anotación (dx, dy) puntos de la página.
+    pub fn move_annot(&mut self, id: motor::ObjRef, dx: f64, dy: f64) -> motor::Result<()> {
+        let b = motor::annot::translate(&self.engine.shared.doc, id, dx, dy)?;
+        self.apply_bytes(b)
+    }
+
+    pub fn set_annot_contents(&mut self, id: motor::ObjRef, text: &str) -> motor::Result<()> {
+        let b = motor::annot::set_contents(&self.engine.shared.doc, id, text)?;
         self.apply_bytes(b)
     }
 

@@ -613,7 +613,26 @@ pub enum SelAction {
     Edit,
     Search,
     Highlight,
+    Underline,
+    StrikeOut,
+    /// Sobre una anotación seleccionada: escribir su comentario.
+    Comment,
+    /// Sobre una anotación seleccionada: borrarla.
+    Delete,
 }
+
+/// Botones de la barra al seleccionar texto.
+pub const TEXT_ACTIONS: [(SelAction, &str); 6] = [
+    (SelAction::Copy, "Copiar"),
+    (SelAction::Edit, "Editar"),
+    (SelAction::Search, "Buscar"),
+    (SelAction::Highlight, "Resaltar"),
+    (SelAction::Underline, "Subrayar"),
+    (SelAction::StrikeOut, "Tachar"),
+];
+
+/// Botones de la barra al seleccionar una anotación.
+pub const ANNOT_ACTIONS: [(SelAction, &str); 2] = [(SelAction::Comment, "Comentario"), (SelAction::Delete, "Borrar")];
 
 type IRect = (i32, i32, i32, i32);
 
@@ -627,19 +646,24 @@ impl ActionBar {
     /// Coloca la barra encima de la selección (o debajo si no cabe).
     /// `sel` = caja de la selección en pantalla; `area` = ancho y alto útiles.
     pub fn layout(text: &Text, sel: (f64, f64, f64, f64), area: (i32, i32), scale: f32) -> ActionBar {
-        let items: [(SelAction, &'static str); 4] = [
-            (SelAction::Copy, "Copiar"),
-            (SelAction::Edit, "Editar"),
-            (SelAction::Search, "Buscar"),
-            (SelAction::Highlight, "Resaltar"),
-        ];
+        Self::layout_items(text, &TEXT_ACTIONS, sel, area, scale)
+    }
+
+    /// Igual, con los botones que se quieran.
+    pub fn layout_items(
+        text: &Text,
+        items: &[(SelAction, &'static str)],
+        sel: (f64, f64, f64, f64),
+        area: (i32, i32),
+        scale: f32,
+    ) -> ActionBar {
         let size = 13.0 * scale;
         let pad = (12.0 * scale) as i32;
         let h = (34.0 * scale) as i32;
         let widths: Vec<i32> = items
             .iter()
             .map(|(a, l)| {
-                let extra = if *a == SelAction::Highlight {
+                let extra = if swatch(*a).is_some() {
                     (16.0 * scale) as i32
                 } else {
                     0
@@ -693,16 +717,106 @@ impl ActionBar {
                 cv.fill(r.0, r.1, r.2, r.3, 0x45484F);
             }
             let mut tx = r.0 as f32 + 12.0 * scale;
-            if *a == SelAction::Highlight {
-                // Muestra del color del resaltado.
+            if let Some(col) = swatch(*a) {
+                // Muestra: cuadro del resaltado o línea del subrayado/tachado.
                 let s = (10.0 * scale) as i32;
                 let yy = (r.1 + r.3) / 2 - s / 2;
-                cv.fill(tx as i32, yy, tx as i32 + s, yy + s, 0xFFD400);
+                let lt = (2.0 * scale).max(1.0) as i32;
+                match a {
+                    SelAction::Highlight => cv.fill(tx as i32, yy, tx as i32 + s, yy + s, col),
+                    SelAction::Underline => cv.fill(tx as i32, yy + s - lt, tx as i32 + s, yy + s, col),
+                    _ => cv.fill(tx as i32, yy + s / 2 - lt / 2, tx as i32 + s, yy + s / 2 - lt / 2 + lt, col),
+                }
                 tx += 16.0 * scale;
             }
             let base = (r.1 + r.3) as f32 / 2.0 + size * 0.36;
             text.draw(cv, tx, base, label, size, TEXT);
         }
+    }
+}
+
+/// Color de muestra de los botones que marcan texto.
+fn swatch(a: SelAction) -> Option<u32> {
+    match a {
+        SelAction::Highlight => Some(0xFFD400),
+        SelAction::Underline => Some(0x3D7BFF),
+        SelAction::StrikeOut => Some(0xFF4A4A),
+        _ => None,
+    }
+}
+
+/// Marco de una anotación seleccionada, con tiradores en las esquinas.
+pub fn draw_annot_frame(cv: &mut Canvas, b: (f64, f64, f64, f64), scale: f32) {
+    let m = 3.0 * scale;
+    let (x0, y0, x1, y1) = (b.0 as f32 - m, b.1 as f32 - m, b.2 as f32 + m, b.3 as f32 + m);
+    let t = (1.5 * scale).max(1.0);
+    frame(cv, x0, y0, x1, y1, t, ACCENT);
+    let hs = 3.5 * scale;
+    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+        cv.fill((x - hs) as i32, (y - hs) as i32, (x + hs) as i32, (y + hs) as i32, ACCENT);
+        cv.fill((x - hs + t) as i32, (y - hs + t) as i32, (x + hs - t) as i32, (y + hs - t) as i32, 0xFFFFFF);
+    }
+}
+
+/// Parte `s` en líneas de como mucho `max_w` de ancho.
+fn wrap(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for para in s.split('\n') {
+        let mut line = String::new();
+        for word in para.split(' ') {
+            let cand = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            if !line.is_empty() && text.width(&cand, size) > max_w {
+                out.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                line = cand;
+            }
+        }
+        out.push(line);
+    }
+    out
+}
+
+/// Comentario de una anotación (al pasar el ratón por encima), como un
+/// papelito amarillo junto a la caja `b`.
+pub fn draw_note_popup(cv: &mut Canvas, text: &mut Text, b: (f64, f64, f64, f64), author: &str, body: &str, scale: f32) {
+    let size = 13.0 * scale;
+    let pad = 10.0 * scale;
+    let lead = size * 1.35;
+    let max_w = 280.0 * scale;
+    let mut lines = wrap(text, body, size, max_w);
+    lines.truncate(14);
+    let head = (!author.is_empty()).then(|| author.to_string());
+    let tw = lines
+        .iter()
+        .chain(head.iter())
+        .map(|l| text.width(l, size))
+        .fold(80.0 * scale, f32::max);
+    let w = tw + 2.0 * pad;
+    let h = lead * (lines.len() + head.is_some() as usize) as f32 + 2.0 * pad - (lead - size);
+    // A la derecha de la caja; si no cabe, a la izquierda; y dentro de la vista.
+    let mut x0 = b.2 as f32 + 8.0 * scale;
+    if x0 + w > cv.w as f32 - 4.0 {
+        x0 = (b.0 as f32 - 8.0 * scale - w).max(4.0);
+    }
+    let y0 = (b.1 as f32).clamp(4.0, (cv.h as f32 - h - 4.0).max(4.0));
+    let (ix0, iy0, ix1, iy1) = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
+    let sh = (3.0 * scale) as i32;
+    for yy in iy0 + sh..iy1 + sh {
+        for xx in ix0 + sh..ix1 + sh {
+            cv.blend(xx, yy, 60, 0x000000);
+        }
+    }
+    cv.fill(ix0 - 1, iy0 - 1, ix1 + 1, iy1 + 1, 0xC9A800);
+    cv.fill(ix0, iy0, ix1, iy1, 0xFFF6C4);
+    let mut y = y0 + pad + size * 0.8;
+    if let Some(a) = &head {
+        text.draw(cv, x0 + pad, y, a, size, 0x7A6400);
+        y += lead;
+    }
+    for l in &lines {
+        text.draw(cv, x0 + pad, y, l, size, 0x1E1E1E);
+        y += lead;
     }
 }
 
@@ -802,6 +916,11 @@ pub enum Tool {
     FitWidth,
     AddText,
     Sign,
+    Note,
+    Pen,
+    Rect,
+    Ellipse,
+    Arrow,
     Search,
     Layers,
 }
@@ -822,6 +941,11 @@ impl Tool {
             Tool::FitWidth => "Ancho de página (Ctrl+2)",
             Tool::AddText => "Escribir texto en la página",
             Tool::Sign => "Firmar",
+            Tool::Note => "Nota adhesiva: clic en la página y escribe",
+            Tool::Pen => "Dibujar a mano alzada (Esc para terminar)",
+            Tool::Rect => "Rectángulo: arrastra sobre la página",
+            Tool::Ellipse => "Elipse: arrastra sobre la página",
+            Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
             Tool::Search => "Buscar (Ctrl+F)",
             Tool::Layers => "Capas (L)",
         }
@@ -842,6 +966,8 @@ pub struct ToolbarState {
     pub search_on: bool,
     /// Número de página que se está escribiendo (si se está escribiendo).
     pub goto: Option<String>,
+    /// Herramienta de dibujo o colocación activa.
+    pub placing: Option<Tool>,
 }
 
 /// Barra ya dibujada: dónde quedó cada botón.
@@ -1021,6 +1147,42 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             );
             cv.fill((cx - s) as i32, (cy + s * 0.95) as i32, (cx + s) as i32, (cy + s * 0.95 + t) as i32, c);
         }
+        Tool::Note => {
+            // Bocadillo con colita.
+            cv.poly(
+                &[
+                    (cx - s * 0.9, cy - s * 0.75),
+                    (cx + s * 0.9, cy - s * 0.75),
+                    (cx + s * 0.9, cy + s * 0.45),
+                    (cx - s * 0.1, cy + s * 0.45),
+                    (cx - s * 0.55, cy + s * 0.95),
+                    (cx - s * 0.5, cy + s * 0.45),
+                    (cx - s * 0.9, cy + s * 0.45),
+                ],
+                c,
+            );
+            for k in [-0.35f32, 0.0] {
+                let y = cy + k * s;
+                cv.fill((cx - s * 0.55) as i32, y as i32, (cx + s * 0.55) as i32, (y + t * 0.9) as i32, BAR);
+            }
+        }
+        Tool::Pen => {
+            // Trazo ondulado.
+            let pts: Vec<(f32, f32)> = (0..=24)
+                .map(|i| {
+                    let f = i as f32 / 24.0;
+                    (cx - s * 0.9 + f * s * 1.8, cy + s * 0.15 - (f * 7.0).sin() * s * 0.45 + f * s * 0.3)
+                })
+                .collect();
+            draw_stroke(cv, &pts, t * 1.3, c);
+        }
+        Tool::Rect => frame(cv, cx - s * 0.85, cy - s * 0.65, cx + s * 0.85, cy + s * 0.65, t * 1.1, c),
+        Tool::Ellipse => cv.poly(&arc_band(cx, cy, s * 0.72, t * 1.2, 0.0, std::f32::consts::TAU), c),
+        Tool::Arrow => {
+            let (ax, ay, bx, by) = (cx - s * 0.75, cy + s * 0.75, cx + s * 0.75, cy - s * 0.75);
+            draw_stroke(cv, &[(ax, ay), (bx, by)], t * 1.2, c);
+            draw_stroke(cv, &[(bx - s * 0.7, by), (bx, by), (bx, by + s * 0.7)], t * 1.2, c);
+        }
         Tool::PageField => {}
     }
 }
@@ -1076,6 +1238,12 @@ pub fn draw_toolbar(
     sep(&mut x, cv);
     push(&mut x, Tool::AddText, d, bw);
     push(&mut x, Tool::Sign, d, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::Note, d, bw);
+    push(&mut x, Tool::Pen, d, bw);
+    push(&mut x, Tool::Rect, d, bw);
+    push(&mut x, Tool::Ellipse, d, bw);
+    push(&mut x, Tool::Arrow, d, bw);
     // A la derecha: buscar y capas.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
@@ -1094,7 +1262,7 @@ pub fn draw_toolbar(
             Tool::Thumbs => st.thumbs_on,
             Tool::Layers => st.layers_on,
             Tool::Search => st.search_on,
-            _ => false,
+            _ => st.placing == Some(*t),
         };
         let over = hover == Some((*t, true)) && *on;
         if *t == Tool::PageField {

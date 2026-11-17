@@ -316,6 +316,82 @@ fn highlight_cmd(path: &str, n: &str, what: &str, out: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Lista las anotaciones de todas las páginas.
+fn annots_cmd(path: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let mut n = 0;
+    for p in 0..doc.page_count() {
+        for a in motor::annot::list(&doc, p).map_err(|e| e.to_string())? {
+            n += 1;
+            let r = a.rect;
+            println!(
+                "pág. {:>3}  {:<10} obj {:>5}  [{:.0} {:.0} {:.0} {:.0}]{}{}",
+                p + 1,
+                a.subtype,
+                a.id.num,
+                r[0],
+                r[1],
+                r[2],
+                r[3],
+                if a.contents.is_empty() { String::new() } else { format!("  «{}»", a.contents.replace('\n', " / ")) },
+                if a.hidden { "  (oculta)" } else { "" }
+            );
+        }
+    }
+    println!("{n} anotaciones");
+    Ok(())
+}
+
+/// Añade una anotación: subrayar|tachar|ondulado <texto>, nota <x> <y> <texto>,
+/// rect|elipse|linea|flecha <x0> <y0> <x1> <y1>.
+fn annotate_cmd(path: &str, out: &str, n: &str, kind: &str, rest: &[String]) -> Result<(), String> {
+    use motor::annot::{Markup, Shape};
+    use motor::render::geom::Pt;
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let (doc, _) = open(path)?;
+    let pi = n.saturating_sub(1);
+    let red = [0.85, 0.1, 0.1];
+    let num = |i: usize| -> Result<f32, String> {
+        rest.get(i).and_then(|s| s.parse().ok()).ok_or_else(|| format!("falta el número {}", i + 1))
+    };
+    let t0 = Instant::now();
+    let bytes = match kind {
+        "subrayar" | "tachar" | "ondulado" => {
+            let what = rest.first().ok_or("falta el texto")?;
+            let page = doc.page(pi).map_err(|e| e.to_string())?;
+            let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+            let quads: Vec<_> = text.search(what).into_iter().flat_map(|m| m.quads).collect();
+            if quads.is_empty() {
+                return Err(format!("no se encontró \"{what}\" en la página {n}"));
+            }
+            let m = match kind {
+                "subrayar" => Markup::Underline,
+                "tachar" => Markup::StrikeOut,
+                _ => Markup::Squiggly,
+            };
+            motor::annot::add_markup(&doc, pi, &quads, m, red)
+        }
+        "nota" => {
+            let text = rest.get(2).ok_or("falta el texto de la nota")?;
+            motor::annot::add_note(&doc, pi, Pt::new(num(0)?, num(1)?), text, [1.0, 0.85, 0.2])
+        }
+        "rect" | "elipse" | "linea" | "flecha" => {
+            let s = match kind {
+                "rect" => Shape::Rect,
+                "elipse" => Shape::Ellipse,
+                "linea" => Shape::Line,
+                _ => Shape::Arrow,
+            };
+            motor::annot::add_shape(&doc, pi, s, Pt::new(num(0)?, num(1)?), Pt::new(num(2)?, num(3)?), 2.0, red, None)
+        }
+        _ => return Err(format!("tipo desconocido: {kind}")),
+    }
+    .map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!("{kind} en la página {n} → {out} ({})", ms(t0.elapsed()));
+    Ok(())
+}
+
 /// Lista de páginas "3,1,2g90,5" (desde 1; gN = girar N grados).
 fn parse_pages(spec: &str) -> Result<Vec<(usize, i32)>, String> {
     spec.split(',')
@@ -611,8 +687,12 @@ fn main() -> ExitCode {
         (Some("extraer"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
         (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
         (Some("campos"), Some(f), _, _) => return run(fields_cmd(f)),
+        (Some("anotaciones"), Some(f), _, _) => return run(annots_cmd(f)),
         (Some("rellenar"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
         _ => {}
+    }
+    if let (Some("anotar"), Some(f), Some(out), Some(n), Some(k)) = (a(1), a(2), a(3), a(4), a(5)) {
+        return run(annotate_cmd(f, out, n, k, &args[6..]));
     }
     if let (Some("resaltar"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {
         return match highlight_cmd(f, n, w, out) {

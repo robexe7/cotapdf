@@ -38,6 +38,10 @@ target/release/motor extraer fichero.pdf 2,5 salida.pdf
 target/release/motor unir a.pdf b.pdf salida.pdf
 target/release/motor campos formulario.pdf
 target/release/motor rellenar formulario.pdf salida.pdf "nombre=Ana" acepto=si
+target/release/motor anotaciones fichero.pdf
+target/release/motor anotar fichero.pdf salida.pdf 5 subrayar "texto"   # o tachar, ondulado
+target/release/motor anotar fichero.pdf salida.pdf 5 nota 420 700 "Revisar"
+target/release/motor anotar fichero.pdf salida.pdf 5 flecha 100 300 350 350  # o rect, elipse, linea
 target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
 MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
@@ -62,7 +66,12 @@ resultado actual) · Ctrl+Z deshacer · Ctrl+S guardar (avisa al cerrar si hay
 cambios sin guardar) ·
 formularios: clic en un campo para escribir, Intro aplicar, Tab siguiente campo,
 Mayús+Intro nueva línea (en campos de una sola línea salta al siguiente),
-Esc cancelar.
+Esc cancelar ·
+anotaciones: Subrayar y Tachar en la barra de la selección; botones Nota,
+Lápiz, Rectángulo, Elipse y Flecha (arrastrar sobre la página; Esc termina);
+clic en una anotación para seleccionarla, arrastrar para moverla, Supr para
+borrarla, «Comentario» para escribirle una nota; al pasar el ratón por una
+nota se ve su texto.
 
 ## Principios de rendimiento
 
@@ -124,8 +133,11 @@ Esc cancelar.
       con la fuente original si tiene las letras; si no, con la fuente
       estándar del mismo estilo en el mismo sitio y color. Deshacer.
 - [x] **Anotaciones:** se dibujan las de otros programas (apariencia /AP:
-      resaltados, notas, sellos, campos rellenados) y se crean resaltados que
-      Acrobat y MuPDF reconocen como tales.
+      resaltados, notas, sellos, campos rellenados) y se crean resaltados,
+      subrayados, tachados, ondulados, notas adhesivas, dibujo a mano
+      alzada, rectángulos, elipses, líneas y flechas, que Acrobat y MuPDF
+      reconocen como tales. Se seleccionan con un clic, se mueven
+      arrastrando, se borran (Supr) y se les escribe un comentario.
 - [x] **Organizar páginas:** desde las miniaturas (selección con Ctrl y
       Mayús): girar, borrar (Supr), mover arrastrando, insertar otro PDF y
       extraer a un PDF nuevo y limpio. Todo con deshacer.
@@ -135,5 +147,6 @@ Esc cancelar.
       texto en cualquier sitio; dibujar la firma, que se recuerda, y
       colocarla. Símbolos ZapfDingbats de las casillas dibujados por el motor.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
-      fuentes del sistema, guardar PDFs cifrados, anotaciones.
+      fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
+      elegir colores y grosores.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.
