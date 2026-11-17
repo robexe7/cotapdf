@@ -75,6 +75,19 @@ pub struct Font {
     fallback: Option<Arc<TrueType>>,
     cache: Mutex<HashMap<u32, Option<Arc<Path>>>>,
     warnings: Vec<String>,
+    /// Altura sobre y bajo la línea base, en fracciones de em (para la caja
+    /// de cada letra al seleccionar texto).
+    pub ascent: f32,
+    pub descent: f32,
+}
+
+/// Ascendente y descendente de /FontDescriptor (con valores razonables si faltan
+/// o son absurdos).
+fn vertical_metrics(fd: Option<&Dict>) -> (f32, f32) {
+    let get = |k: &[u8]| fd.and_then(|d| d.get(k)).and_then(|v| v.as_f64()).map(|v| v as f32 / 1000.0);
+    let a = get(b"Ascent").filter(|a| *a > 0.3 && *a < 1.5).unwrap_or(0.8);
+    let d = get(b"Descent").filter(|d| *d < 0.0 && *d > -0.8).unwrap_or(-0.2);
+    (a, d)
 }
 
 fn name_to_unicode(name: &[u8]) -> Option<u32> {
@@ -183,7 +196,10 @@ impl Font {
             } else {
                 None
             };
+            let (ascent, descent) = vertical_metrics(fd.as_ref());
             return Font {
+                ascent,
+                descent,
                 encoding,
                 is_cid: true,
                 widths: Widths::Cid { default, map },
@@ -333,7 +349,10 @@ impl Font {
             None
         };
 
+        let (ascent, descent) = vertical_metrics(fd.as_ref());
         Font {
+            ascent,
+            descent,
             encoding: Encoding::Simple,
             is_cid: false,
             widths: Widths::Simple { first, w, missing },

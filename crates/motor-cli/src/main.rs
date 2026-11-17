@@ -5,6 +5,8 @@
 //!   motor obj   <fichero.pdf> <num>
 //!   motor bench <fichero.pdf>
 //!   motor capas <fichero.pdf>
+//!   motor texto <fichero.pdf> <n>
+//!   motor buscar <fichero.pdf> <texto>
 //!   motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16]
 //!                [--threads N] [--tile 256] [--crop x,y,w,h]
 //!                [--todas-capas] [--mostrar NOMBRE] [--ocultar NOMBRE]
@@ -167,6 +169,73 @@ fn layers(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn text_cmd(path: &str, n: &str) -> Result<(), String> {
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    if n == 0 {
+        return Err("las páginas empiezan en 1".into());
+    }
+    let (doc, _) = open(path)?;
+    let page = doc.page(n - 1).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+    let el = t.elapsed();
+    println!("{}", text.text());
+    eprintln!("({} caracteres en {})", text.chars.len(), ms(el));
+    Ok(())
+}
+
+/// Busca en todo el documento, repartiendo las páginas entre hilos.
+fn search_cmd(path: &str, query: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let n = doc.page_count();
+    let t = Instant::now();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let Ok(page) = doc.page(i) else { continue };
+                let Ok(text) = render::extract_text(&doc, &page) else {
+                    continue;
+                };
+                let m = text.search(query);
+                if !m.is_empty() {
+                    let ctx: Vec<String> = m
+                        .iter()
+                        .take(3)
+                        .map(|m| {
+                            let a = m.start.saturating_sub(30);
+                            text.range_text(a, (m.end + 30).min(text.chars.len()))
+                                .replace('\n', " ")
+                        })
+                        .collect();
+                    found.lock().unwrap().push((i, m.len(), ctx));
+                }
+            });
+        }
+    });
+    let mut found = found.into_inner().unwrap();
+    found.sort();
+    let total: usize = found.iter().map(|f| f.1).sum();
+    for (i, k, ctx) in &found {
+        println!("Página {}: {k} veces", i + 1);
+        for c in ctx {
+            println!("    …{c}…");
+        }
+    }
+    println!(
+        "{total} resultados en {} de {n} páginas ({})",
+        found.len(),
+        ms(t.elapsed())
+    );
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -315,6 +384,8 @@ fn main() -> ExitCode {
         (Some("obj"), Some(f), Some(n)) => obj(f, n),
         (Some("bench"), Some(f), _) => bench(f),
         (Some("capas"), Some(f), _) => layers(f),
+        (Some("texto"), Some(f), Some(n)) => text_cmd(f, n),
+        (Some("buscar"), Some(f), Some(q)) => search_cmd(f, q),
         _ => return usage(),
     };
     match r {

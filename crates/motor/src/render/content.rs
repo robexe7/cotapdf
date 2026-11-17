@@ -12,6 +12,7 @@ use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
+use super::text::{RawGlyph, TextPage};
 use super::shading::{Shading, Tiling};
 use super::transparency::{Blend, SoftMask};
 use super::color::Function;
@@ -156,6 +157,10 @@ pub struct Interpreter<'d> {
     shadings: HashMap<usize, Option<Arc<Shading>>>,
     /// Máscaras suaves ya interpretadas: por objeto, con la CTM con que se fijaron.
     smasks: HashMap<usize, (Matrix, Arc<SoftMask>)>,
+    /// Letras con su posición (solo al extraer texto).
+    text: Option<Vec<RawGlyph>>,
+    /// Extraer texto sin pintar nada (ni trazados, ni imágenes, ni degradados).
+    text_only: bool,
 }
 
 /// Interpreta una página completa.
@@ -190,6 +195,32 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
         it.list.items.push(Item::PopClip);
     }
     Ok(it.list)
+}
+
+/// Extrae el texto de una página con la posición de cada letra.
+pub fn extract_text(doc: &Document, page: &Page) -> Result<TextPage> {
+    let mut it = Interpreter::new(doc);
+    it.text = Some(Vec::new());
+    it.text_only = true;
+    let resources = match &page.resources {
+        Some(r) => doc.resolve(r).ok().and_then(|r| r.as_dict().cloned()),
+        None => None,
+    }
+    .unwrap_or_default();
+    let data = page_contents(doc, page);
+    it.run(&data, &resources);
+    // Fuera de la página no se ve (notas del orador, restos de plantillas...).
+    let cb = page.crop_box;
+    let mut glyphs = it.text.take().unwrap_or_default();
+    glyphs.retain(|g| {
+        let cx = (g.quad[0].x + g.quad[2].x) as f64 / 2.0;
+        let cy = (g.quad[0].y + g.quad[2].y) as f64 / 2.0;
+        cx >= cb.x0.min(cb.x1) - 1.0
+            && cx <= cb.x0.max(cb.x1) + 1.0
+            && cy >= cb.y0.min(cb.y1) - 1.0
+            && cy <= cb.y0.max(cb.y1) + 1.0
+    });
+    Ok(TextPage::build(&glyphs))
 }
 
 /// Concatena el contenido de la página (puede ser un stream o un array de streams).
@@ -275,6 +306,8 @@ impl<'d> Interpreter<'d> {
             patterns: HashMap::new(),
             shadings: HashMap::new(),
             smasks: HashMap::new(),
+            text: None,
+            text_only: false,
         }
     }
 
@@ -690,6 +723,11 @@ impl<'d> Interpreter<'d> {
 
     fn paint(&mut self, fill: bool, stroke: bool, even_odd: bool) {
         self.current = None;
+        if self.text_only {
+            self.pending_clip = None;
+            self.path.segs.clear();
+            return;
+        }
         let clip = self.pending_clip.take();
         if self.path.is_empty() {
             return;
@@ -1080,7 +1118,7 @@ impl<'d> Interpreter<'d> {
 
     /// `sh`: pinta un degradado en todo el recorte actual.
     fn shade_op(&mut self, name: &[u8], res: &Dict) {
-        if self.hidden() {
+        if self.hidden() || self.text_only {
             return;
         }
         let Some((num, obj)) = self.lookup(res, b"Shading", name) else {
@@ -1117,6 +1155,9 @@ impl<'d> Interpreter<'d> {
 
     /// Lee una máscara suave: interpreta su grupo (/G) con la CTM actual.
     fn load_smask(&mut self, d: &Dict) -> Option<Arc<SoftMask>> {
+        if self.text_only {
+            return None;
+        }
         let luminosity = d.get_name(b"S") != Some(b"Alpha");
         let (num, g) = match d.get(b"G")? {
             Object::Ref(r) => (Some(r.num as usize), self.doc.get(*r).ok()?),
@@ -1194,6 +1235,9 @@ impl<'d> Interpreter<'d> {
     }
 
     fn load_pattern(&mut self, name: &[u8], res: &Dict) -> Option<PatDef> {
+        if self.text_only {
+            return None;
+        }
         let (num, obj) = self.lookup(res, b"Pattern", name)?;
         if let Some(n) = num {
             if let Some(p) = self.patterns.get(&n) {
@@ -1291,7 +1335,7 @@ impl<'d> Interpreter<'d> {
 
     /// Apunta la imagen; se decodifica después, en paralelo con las demás.
     fn image(&mut self, num: Option<usize>, s: &Stream, res: &Dict) {
-        if self.hidden() {
+        if self.hidden() || self.text_only {
             return;
         }
         let m = self.gs.ctm;
@@ -1485,6 +1529,40 @@ impl<'d> Interpreter<'d> {
         Some(f)
     }
 
+    /// Apunta una letra para la extracción de texto.
+    fn record_glyph(&mut self, font: &Font, code: u32, w0: f64, trm: &Matrix) {
+        if self.hidden() {
+            return;
+        }
+        let Some(u) = font.unicode(code) else { return };
+        let text: String = u.chars().filter(|c| !c.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        let w = if w0 > 0.0 { w0 } else { 0.5 };
+        let (a, d) = (font.ascent as f64, font.descent as f64);
+        let p = |x: f64, y: f64| {
+            let (x, y) = trm.apply(x, y);
+            Pt::new(x as f32, y as f32)
+        };
+        let origin = p(0.0, 0.0);
+        let ex = p(1.0, 0.0);
+        let ey = p(0.0, 1.0);
+        let (dx, dy) = (ex.x - origin.x, ex.y - origin.y);
+        let len = (dx * dx + dy * dy).sqrt();
+        let dir = if len > 1e-6 { (dx / len, dy / len) } else { (1.0, 0.0) };
+        let size = ((ey.x - origin.x).powi(2) + (ey.y - origin.y).powi(2)).sqrt();
+        if let Some(t) = self.text.as_mut() {
+            t.push(RawGlyph {
+                text,
+                quad: [p(0.0, d), p(w, d), p(w, a), p(0.0, a)],
+                origin,
+                dir,
+                size,
+            });
+        }
+    }
+
     fn show(&mut self, s: &[u8]) {
         let Some(font) = self.gs.text.font.clone() else {
             return;
@@ -1495,12 +1573,16 @@ impl<'d> Interpreter<'d> {
             let (code, len) = font.next_code(s, pos);
             pos += len;
             let w0 = font.width(code) as f64 / 1000.0;
-            let visible = ts.mode != 3 && ts.mode != 7;
+            let trm = Matrix::new(ts.size * ts.hscale, 0.0, 0.0, ts.size, 0.0, ts.rise)
+                .then(&self.tm)
+                .then(&self.gs.ctm);
+            if self.text.is_some() {
+                // También el texto invisible (modo 3): es la capa de OCR de los escaneos.
+                self.record_glyph(&font, code, w0, &trm);
+            }
+            let visible = ts.mode != 3 && ts.mode != 7 && !self.text_only;
             if visible {
                 if let Some(glyph) = font.glyph(code) {
-                    let trm = Matrix::new(ts.size * ts.hscale, 0.0, 0.0, ts.size, 0.0, ts.rise)
-                        .then(&self.tm)
-                        .then(&self.gs.ctm);
                     if !glyph.is_empty() {
                         let path = self.list.push_path_transformed(&glyph.segs, &trm);
                         let bbox = self.list.path(path).bbox();
