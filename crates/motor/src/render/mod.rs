@@ -4,6 +4,8 @@
 //! [`paint`] la pinta por mosaicos a cualquier zoom, en paralelo.
 //! Todo es Rust puro y portable (Windows, Mac, iPad, Android, e-ink).
 
+pub mod cff;
+mod cff_tables;
 pub mod color;
 pub mod content;
 pub mod display;
@@ -16,6 +18,7 @@ pub mod pixmap;
 pub mod raster;
 pub mod stroke;
 pub mod truetype;
+pub mod type1;
 
 pub use content::build_display_list;
 pub use display::DisplayList;

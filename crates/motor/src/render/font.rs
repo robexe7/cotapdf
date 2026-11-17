@@ -9,9 +9,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::cff::Cff;
 use super::encodings::{GLYPH_NAMES, MAC_ROMAN, STANDARD, WIN_ANSI};
 use super::geom::{Matrix, Path};
 use super::truetype::TrueType;
+use super::type1::Type1;
 use crate::document::Document;
 use crate::lexer::{Lexer, Token};
 use crate::object::{Dict, Object};
@@ -64,9 +66,9 @@ pub struct Font {
     encoding: Encoding,
     is_cid: bool,
     widths: Widths,
-    program: Option<Arc<TrueType>>,
-    /// Fuente simple TrueType incrustada: código → glifo.
-    simple_gids: Option<Vec<u16>>,
+    program: Option<Arc<Program>>,
+    /// Fuente simple incrustada: código → glifo.
+    simple_gids: Option<Vec<u32>>,
     cid_to_gid: Option<Vec<u16>>,
     /// Unicode de cada código (de /ToUnicode o de la codificación).
     unicode: HashMap<u32, String>,
@@ -274,7 +276,35 @@ impl Font {
         if program.is_none() && kind != "ninguno" {
             warnings.push(format!("fuente {kind} (sustituida)"));
         }
-        let simple_gids = program.as_ref().map(|tt| {
+        let explicit_encoding = base_name.is_some() || !diffs.is_empty();
+        let simple_gids = program.as_ref().map(|prog| {
+            if prog.by_name() {
+                // CFF / Type1: código → nombre de glifo → glifo.
+                return (0..256u32)
+                    .map(|code| {
+                        let named = names[code as usize]
+                            .as_deref()
+                            .and_then(|n| std::str::from_utf8(n).ok())
+                            .and_then(|n| prog.gid_for_name(n));
+                        let by_unicode = || {
+                            let cp = uni.get(&code)?.chars().next()? as u32;
+                            prog.gid_for_name(unicode_to_name(cp)?)
+                                .or_else(|| prog.gid_for_name(&format!("uni{cp:04X}")))
+                        };
+                        let g = if names[code as usize].is_some() {
+                            named.or_else(|| prog.builtin_gid(code))
+                        } else if explicit_encoding && !symbolic {
+                            by_unicode().or_else(|| prog.builtin_gid(code))
+                        } else {
+                            prog.builtin_gid(code).or_else(by_unicode)
+                        };
+                        g.unwrap_or(0)
+                    })
+                    .collect();
+            }
+            let Program::Sfnt(tt) = &**prog else {
+                return vec![0; 256];
+            };
             (0..256u32)
                 .map(|code| {
                     let by_unicode = || {
@@ -292,7 +322,8 @@ impl Font {
                     } else {
                         by_symbol().or_else(by_mac).or_else(by_unicode)
                     };
-                    g.unwrap_or(if tt.has_cmap() { 0 } else { code as u16 })
+                    g.map(|g| g as u32)
+                        .unwrap_or(if tt.has_cmap() { 0 } else { code })
                 })
                 .collect()
         });
@@ -363,7 +394,16 @@ impl Font {
                     }
                 }
                 if w.is_empty() {
-                    // Fuente estándar sin /Widths (p. ej. Helvetica): métricas de la sustituta.
+                    // Sin /Widths (típico de Symbol/ZapfDingbats): anchos de la propia fuente…
+                    if let (Some(p), Some(&g)) = (
+                        &self.program,
+                        self.simple_gids.as_ref().and_then(|v| v.get(code as usize)),
+                    ) {
+                        if g != 0 {
+                            return (p.advance(g) * 1000.0) as f32;
+                        }
+                    }
+                    // …o de la sustituta (p. ej. Helvetica no incrustada).
                     if let Some(fb) = &self.fallback {
                         if let Some(g) = self.fallback_gid(fb, code) {
                             return fb.advance(g) as f32 * 1000.0 / fb.units_per_em as f32;
@@ -396,12 +436,16 @@ impl Font {
     }
 
     fn make_glyph(&self, code: u32) -> Option<Path> {
-        if let Some(tt) = &self.program {
+        if let Some(prog) = &self.program {
             let gid = if self.is_cid {
                 let cid = self.cid(code);
-                match &self.cid_to_gid {
-                    Some(map) => *map.get(cid as usize)?,
-                    None => cid as u16,
+                match prog.cff() {
+                    // CFF con CID: el charset de la fuente traduce CID → glifo.
+                    Some(c) => c.gid_for_cid(cid)? as u32,
+                    None => match &self.cid_to_gid {
+                        Some(map) => *map.get(cid as usize)? as u32,
+                        None => cid,
+                    },
                 }
             } else {
                 *self.simple_gids.as_ref()?.get(code as usize)?
@@ -409,7 +453,7 @@ impl Font {
             if gid == 0 {
                 return None;
             }
-            return Some(tt.outline(gid));
+            return Some(prog.outline(gid));
         }
         let fb = self.fallback.as_ref()?;
         let gid = self.fallback_gid(fb, code)?;
@@ -427,35 +471,130 @@ impl Font {
     }
 }
 
-/// Carga el programa de fuente incrustado (solo TrueType por ahora).
-fn load_program(doc: &Document, fd: Option<&Dict>) -> (Option<Arc<TrueType>>, &'static str) {
+/// Programa de fuente incrustado.
+pub enum Program {
+    /// TrueType u OpenType (con contornos glyf o CFF).
+    Sfnt(TrueType),
+    /// CFF desnudo (Type1C o CIDFontType0C).
+    Cff(Cff),
+    Type1(Type1),
+}
+
+impl Program {
+    fn cff(&self) -> Option<&Cff> {
+        match self {
+            Program::Sfnt(tt) => tt.cff(),
+            Program::Cff(c) => Some(c),
+            Program::Type1(_) => None,
+        }
+    }
+
+    fn outline(&self, gid: u32) -> Path {
+        match self {
+            Program::Sfnt(tt) => tt.outline(gid as u16),
+            Program::Cff(c) => c.outline(gid as u16),
+            Program::Type1(t) => t.outline(gid as usize),
+        }
+    }
+
+    fn gid_for_name(&self, name: &str) -> Option<u32> {
+        match self {
+            Program::Type1(t) => t.glyph_index(name).map(|g| g as u32),
+            p => p.cff()?.gid_for_name(name).map(|g| g as u32),
+        }
+    }
+
+    /// Glifo según la codificación propia de la fuente.
+    fn builtin_gid(&self, code: u32) -> Option<u32> {
+        match self {
+            Program::Type1(t) => {
+                let name = t.encoding.get(code as usize)?.as_deref()?;
+                t.glyph_index(name).map(|g| g as u32)
+            }
+            p => {
+                let g = *p.cff()?.encoding.get(code as usize)?;
+                (g != 0).then_some(g as u32)
+            }
+        }
+    }
+
+    /// Avance horizontal del glifo en em (el que trae la propia fuente).
+    fn advance(&self, gid: u32) -> f64 {
+        match self {
+            Program::Sfnt(tt) => match tt.cff() {
+                Some(c) => c.advance(gid as u16),
+                None => tt.advance(gid as u16) as f64 / tt.units_per_em as f64,
+            },
+            Program::Cff(c) => c.advance(gid as u16),
+            Program::Type1(t) => t.advance(gid as usize),
+        }
+    }
+
+    /// ¿Se buscan sus glifos por nombre? (CFF y Type1; TrueType va por cmap).
+    fn by_name(&self) -> bool {
+        match self {
+            Program::Sfnt(tt) => tt.cff().is_some() && !tt.has_cmap(),
+            _ => true,
+        }
+    }
+}
+
+/// Unicode → nombre de glifo (para buscar en fuentes CFF/Type1).
+fn unicode_to_name(cp: u32) -> Option<&'static str> {
+    static REV: OnceLock<HashMap<u32, &'static str>> = OnceLock::new();
+    let rev = REV.get_or_init(|| {
+        let mut m = HashMap::new();
+        for &(n, c) in GLYPH_NAMES {
+            m.entry(c as u32).or_insert(n);
+        }
+        m
+    });
+    rev.get(&cp).copied()
+}
+
+/// Carga el programa de fuente incrustado.
+fn load_program(doc: &Document, fd: Option<&Dict>) -> (Option<Arc<Program>>, &'static str) {
     let Some(fd) = fd else {
         return (None, "ninguno");
     };
-    if let Some(ff2) = fd.get(b"FontFile2").and_then(|o| doc.resolve(o).ok()) {
-        if let Some(s) = ff2.as_stream() {
-            if let Ok(data) = doc.decode_stream(s) {
-                if let Some(tt) = TrueType::parse(data, 0) {
-                    return (Some(Arc::new(tt)), "TrueType");
-                }
-            }
-        }
-        return (None, "TrueType dañada");
+    let stream_data = |k: &[u8]| -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+        let o = doc.resolve(fd.get(k)?).ok()?;
+        let s = o.as_stream()?;
+        let sub = s.dict.get_name(b"Subtype").map(|n| n.to_vec());
+        Some((doc.decode_stream(s).ok()?, sub))
+    };
+    if fd.get(b"FontFile2").is_some() {
+        return match stream_data(b"FontFile2").and_then(|(d, _)| TrueType::parse(d, 0)) {
+            Some(tt) => (Some(Arc::new(Program::Sfnt(tt))), "TrueType"),
+            None => (None, "TrueType dañada"),
+        };
     }
-    if let Some(ff3) = fd.get(b"FontFile3").and_then(|o| doc.resolve(o).ok()) {
-        if let Some(s) = ff3.as_stream() {
-            if s.dict.get_name(b"Subtype") == Some(b"OpenType") {
-                if let Ok(data) = doc.decode_stream(s) {
-                    if let Some(tt) = TrueType::parse(data, 0) {
-                        return (Some(Arc::new(tt)), "OpenType");
-                    }
-                }
+    if fd.get(b"FontFile3").is_some() {
+        let Some((data, sub)) = stream_data(b"FontFile3") else {
+            return (None, "CFF dañada");
+        };
+        if sub.as_deref() == Some(b"OpenType") {
+            return match TrueType::parse(data, 0) {
+                Some(tt) => (Some(Arc::new(Program::Sfnt(tt))), "OpenType"),
+                None => (None, "OpenType dañada"),
+            };
+        }
+        // Algunos generadores ponen un OpenType completo con Subtype Type1C.
+        if data.starts_with(b"OTTO") {
+            if let Some(tt) = TrueType::parse(data.clone(), 0) {
+                return (Some(Arc::new(Program::Sfnt(tt))), "OpenType");
             }
         }
-        return (None, "CFF");
+        return match Cff::parse(data) {
+            Some(c) => (Some(Arc::new(Program::Cff(c))), "CFF"),
+            None => (None, "CFF dañada"),
+        };
     }
     if fd.get(b"FontFile").is_some() {
-        return (None, "Type1");
+        return match stream_data(b"FontFile").and_then(|(d, _)| Type1::parse(&d)) {
+            Some(t) => (Some(Arc::new(Program::Type1(t))), "Type1"),
+            None => (None, "Type1 dañada"),
+        };
     }
     (None, "ninguno")
 }

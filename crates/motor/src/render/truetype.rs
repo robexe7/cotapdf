@@ -1,6 +1,7 @@
 //! Lector de fuentes TrueType (tablas glyf/loca/cmap/hmtx), escrito desde cero.
 //! Sirve tanto para las fuentes incrustadas en el PDF como para las de respaldo.
 
+use super::cff::Cff;
 use super::geom::{Matrix, Path, Pt};
 
 pub struct TrueType {
@@ -15,6 +16,7 @@ pub struct TrueType {
     num_hmetrics: u16,
     /// Subtablas cmap: (plataforma, codificación, desplazamiento absoluto).
     subtables: Vec<(u16, u16, usize)>,
+    cff: Option<Cff>,
 }
 
 #[inline]
@@ -49,10 +51,7 @@ impl TrueType {
             }
             base = u32_at(&data, 12 + index * 4) as usize;
         }
-        let tag = data.get(base..base + 4)?;
-        if tag == b"OTTO" {
-            return None; // OpenType con CFF: lo cubrirá el lector CFF.
-        }
+        let is_otto = data.get(base..base + 4)? == b"OTTO";
         let num_tables = u16_at(&data, base + 4) as usize;
         let find = |name: &[u8]| -> Option<(usize, usize)> {
             for i in 0..num_tables {
@@ -70,8 +69,18 @@ impl TrueType {
             None
         };
         let head = find(b"head")?;
-        let glyf = find(b"glyf")?;
-        let loca = find(b"loca")?;
+        // OpenType ".otf": contornos en la tabla CFF en vez de glyf/loca.
+        let cff = if is_otto {
+            let (o, l) = find(b"CFF ")?;
+            Some(Cff::parse(data[o..o + l].to_vec())?)
+        } else {
+            None
+        };
+        let (glyf, loca) = match (find(b"glyf"), find(b"loca")) {
+            (Some(g), Some(l)) => (g, l),
+            _ if cff.is_some() => ((0, 0), (0, 0)),
+            _ => return None,
+        };
         let maxp = find(b"maxp");
         let hhea = find(b"hhea");
         let hmtx = find(b"hmtx").unwrap_or((0, 0));
@@ -111,7 +120,13 @@ impl TrueType {
             num_glyphs,
             num_hmetrics,
             subtables,
+            cff,
         })
+    }
+
+    /// Contornos CFF (fuentes OpenType ".otf").
+    pub fn cff(&self) -> Option<&Cff> {
+        self.cff.as_ref()
     }
 
     pub fn has_cmap(&self) -> bool {
@@ -257,6 +272,9 @@ impl TrueType {
 
     /// Contorno del glifo en espacio de glifo (1 = em, eje Y hacia arriba).
     pub fn outline(&self, gid: u16) -> Path {
+        if let Some(c) = &self.cff {
+            return c.outline(gid);
+        }
         let mut path = Path::new();
         let s = 1.0 / self.units_per_em as f64;
         self.outline_rec(gid, &Matrix::scale(s, s), 0, &mut path);
