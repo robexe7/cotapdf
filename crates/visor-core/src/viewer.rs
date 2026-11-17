@@ -639,6 +639,39 @@ impl Viewer {
     }
 
     // ------------------------------------------------------------------
+    // Barras de desplazamiento
+    // ------------------------------------------------------------------
+
+    /// Desplazamiento vertical: (posición, alto visible, alto total), en puntos.
+    pub fn scroll_v(&self) -> (f64, f64, f64) {
+        (self.y, self.h as f64 / self.zoom, self.layout.total_h)
+    }
+
+    /// Desplazamiento horizontal: (posición, ancho visible, ancho total).
+    pub fn scroll_h(&self) -> (f64, f64, f64) {
+        (self.x, self.w as f64 / self.zoom, self.layout.width())
+    }
+
+    /// Lleva la vista a la posición vertical `y` (en puntos).
+    pub fn set_scroll_y(&mut self, y: f64) {
+        self.touched = true;
+        self.y = y;
+        self.clamp();
+    }
+
+    pub fn set_scroll_x(&mut self, x: f64) {
+        self.touched = true;
+        self.x = x;
+        self.clamp();
+    }
+
+    /// Página que se vería con la vista en la posición vertical `y`.
+    pub fn page_at_scroll(&self, y: f64) -> usize {
+        let center = y + self.h as f64 / self.zoom / 2.0;
+        self.layout.page_at(center)
+    }
+
+    // ------------------------------------------------------------------
     // Miniaturas
     // ------------------------------------------------------------------
 

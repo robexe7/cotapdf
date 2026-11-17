@@ -1318,3 +1318,138 @@ fn downscale(b: &crate::engine::Bitmap, w: u32, h: u32) -> Vec<u32> {
     }
     out
 }
+
+// ----------------------------------------------------------------------
+// Barras de desplazamiento
+// ----------------------------------------------------------------------
+
+/// Una barra de desplazamiento colocada en pantalla.
+#[derive(Clone, Copy, Debug)]
+pub struct Scrollbar {
+    pub vertical: bool,
+    /// Guía completa.
+    pub track: IRect,
+    /// Tirador.
+    pub thumb: IRect,
+    /// Posición, parte visible y total (en las unidades del documento).
+    pub pos: f64,
+    pub view: f64,
+    pub total: f64,
+}
+
+impl Scrollbar {
+    pub fn thickness(scale: f32) -> i32 {
+        (12.0 * scale) as i32
+    }
+
+    /// Coloca la barra en el borde derecho (vertical) o inferior (horizontal)
+    /// de una zona de `w`×`h`. `None` si todo cabe y no hace falta.
+    pub fn layout(vertical: bool, w: i32, h: i32, pos: f64, view: f64, total: f64, both: bool, scale: f32) -> Option<Scrollbar> {
+        if total <= view + 0.5 || total <= 0.0 {
+            return None;
+        }
+        let t = Self::thickness(scale);
+        // Si hay dos barras, cada una deja libre la esquina.
+        let corner = if both { t } else { 0 };
+        let track = if vertical {
+            (w - t, 0, w, h - corner)
+        } else {
+            (0, h - t, w - corner, h)
+        };
+        let len = (if vertical { track.3 - track.1 } else { track.2 - track.0 }) as f64;
+        let min_thumb = 32.0 * scale as f64;
+        let tl = (len * view / total).max(min_thumb).min(len);
+        let free = len - tl;
+        let p = (pos / (total - view)).clamp(0.0, 1.0);
+        let start = (free * p) as i32;
+        let thumb = if vertical {
+            (track.0, track.1 + start, track.2, track.1 + start + tl as i32)
+        } else {
+            (track.0 + start, track.1, track.0 + start + tl as i32, track.3)
+        };
+        Some(Scrollbar { vertical, track, thumb, pos, view, total })
+    }
+
+    pub fn in_track(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.track.0 && x < self.track.2 && y >= self.track.1 && y < self.track.3
+    }
+
+    pub fn in_thumb(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.thumb.0 && x < self.thumb.2 && y >= self.thumb.1 && y < self.thumb.3
+    }
+
+    /// Posición del documento para el tirador arrastrado: `along` es la
+    /// coordenada del ratón a lo largo de la barra y `grab` dónde se cogió
+    /// el tirador (desde su inicio).
+    pub fn pos_for(&self, along: f64, grab: f64) -> f64 {
+        let (t0, t1, th0, th1) = if self.vertical {
+            (self.track.1, self.track.3, self.thumb.1, self.thumb.3)
+        } else {
+            (self.track.0, self.track.2, self.thumb.0, self.thumb.2)
+        };
+        let free = ((t1 - t0) - (th1 - th0)).max(1) as f64;
+        let p = ((along - grab - t0 as f64) / free).clamp(0.0, 1.0);
+        p * (self.total - self.view)
+    }
+
+    /// Inicio del tirador a lo largo de la barra.
+    pub fn thumb_start(&self) -> f64 {
+        (if self.vertical { self.thumb.1 } else { self.thumb.0 }) as f64
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, hover: bool, dragging: bool, scale: f32) {
+        let (x0, y0, x1, y1) = self.track;
+        cv.fill(x0, y0, x1, y1, 0x2B2D31);
+        let m = (3.0 * scale) as i32;
+        let (a, b, c, d) = self.thumb;
+        let (a, b, c, d) = if self.vertical {
+            (a + m, b + m / 2, c - m, d - m / 2)
+        } else {
+            (a + m / 2, b + m, c - m / 2, d - m)
+        };
+        let col = if dragging {
+            0xB8BCC4
+        } else if hover {
+            0x8E929A
+        } else {
+            0x6A6E76
+        };
+        cv.fill(a, b, c, d, col);
+    }
+}
+
+/// Globo junto al tirador con la página a la que se va al arrastrar.
+pub fn draw_scroll_bubble(cv: &mut Canvas, text: &mut Text, bar: &Scrollbar, label: &str, scale: f32) {
+    let size = 13.0 * scale;
+    let tw = text.width(label, size) as i32 + (20.0 * scale) as i32;
+    let th = (30.0 * scale) as i32;
+    let (_, b, _, d) = bar.thumb;
+    let x1 = bar.track.0 - (8.0 * scale) as i32;
+    let x0 = x1 - tw;
+    let cy = (b + d) / 2;
+    let y0 = (cy - th / 2).clamp(4, (cv.h as i32 - th - 4).max(4));
+    cv.fill(x0 + 2, y0 + 2, x1 + 2, y0 + th + 2, 0x1A1B1E);
+    cv.fill(x0, y0, x1, y0 + th, BG);
+    text.draw(cv, x0 as f32 + 10.0 * scale, y0 as f32 + th as f32 / 2.0 + size * 0.36, label, size, TEXT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tirador_ida_y_vuelta() {
+        // Documento de 10.000 pt, se ven 500, en la posición 3.000.
+        let b = Scrollbar::layout(true, 800, 600, 3000.0, 500.0, 10000.0, false, 1.0).unwrap();
+        // Coger el tirador por su inicio y soltarlo donde está: misma posición.
+        let p = b.pos_for(b.thumb_start(), 0.0);
+        assert!((p - 3000.0).abs() < 30.0, "{p}");
+        // Arriba del todo y abajo del todo.
+        assert_eq!(b.pos_for(-50.0, 0.0), 0.0);
+        assert_eq!(b.pos_for(10_000.0, 0.0), 9500.0);
+        // Si todo cabe, no hay barra.
+        assert!(Scrollbar::layout(true, 800, 600, 0.0, 500.0, 400.0, false, 1.0).is_none());
+    }
+}

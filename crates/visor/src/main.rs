@@ -20,8 +20,8 @@ use std::sync::Arc;
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
-    BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, SelAction, Text, Thumbs, Tool,
-    Toolbar, ToolbarState,
+    draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
+    SelAction, Text, Thumbs, Tool, Toolbar, ToolbarState,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -79,6 +79,10 @@ struct App {
     thumbs: Thumbs,
     /// Escribiendo un número de página en el campo de la barra.
     goto_focus: bool,
+    /// Barras de desplazamiento (vertical, horizontal) del último fotograma.
+    scrollbars: (Option<Scrollbar>, Option<Scrollbar>),
+    /// Arrastrando un tirador: (vertical, dónde se cogió).
+    drag_scroll: Option<(bool, f64)>,
 }
 
 /// Zonas de la ventana: barra arriba, miniaturas a la izquierda, capas a la
@@ -760,6 +764,26 @@ impl ApplicationHandler<Wake> for App {
                                 Some(draw_search_bar(&mut cv, t, vw as i32, &self.query, &status, local, scale));
                         }
                     }
+                    // Barras de desplazamiento.
+                    self.scrollbars = (None, None);
+                    if let Some(v) = self.viewer.as_ref() {
+                        let (py, vy, ty) = v.scroll_v();
+                        let (px, vx, tx) = v.scroll_h();
+                        let both = ty > vy + 0.5 && tx > vx + 0.5;
+                        let sv = Scrollbar::layout(true, vw as i32, vh as i32, py, vy, ty, both, scale);
+                        let sh = Scrollbar::layout(false, vw as i32, vh as i32, px, vx, tx, both, scale);
+                        for sb in [sv, sh].into_iter().flatten() {
+                            let dragging = self.drag_scroll.is_some_and(|(vert, _)| vert == sb.vertical);
+                            let hover = local.is_some_and(|(x, y)| sb.in_track(x, y));
+                            sb.draw(&mut cv, hover, dragging, scale);
+                        }
+                        // Al arrastrar la vertical: en qué página se está.
+                        if let (Some(sb), Some((true, _)), Some(t)) = (sv, self.drag_scroll, self.ui_text.as_mut()) {
+                            let label = format!("Página {} de {}", v.current_page() + 1, v.page_count());
+                            draw_scroll_bubble(&mut cv, t, &sb, &label, scale);
+                        }
+                        self.scrollbars = (sv, sh);
+                    }
                     // Barra flotante sobre la selección (al soltar el ratón).
                     if self.editing.is_none() && !self.drag_select {
                         if let (Some(sb), Some(t)) = (sel_box, self.ui_text.as_mut()) {
@@ -908,6 +932,22 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if self.drag_scroll.is_some() => {
+                self.mouse = position;
+                let (lx, ly) = self.local();
+                if let Some((vertical, grab)) = self.drag_scroll {
+                    let bar = if vertical { self.scrollbars.0 } else { self.scrollbars.1 };
+                    if let (Some(b), Some(v)) = (bar, self.viewer.as_mut()) {
+                        let pos = b.pos_for(if vertical { ly } else { lx }, grab);
+                        if vertical {
+                            v.set_scroll_y(pos);
+                        } else {
+                            v.set_scroll_x(pos);
+                        }
+                    }
+                }
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.drag_select => {
                 self.mouse = position;
                 let (lx, ly) = self.local();
@@ -929,6 +969,10 @@ impl ApplicationHandler<Wake> for App {
                     || position.y < z.top as f64 + 40.0
                     || self.mouse.y < z.top as f64 + 40.0
                     || (self.thumbs.open && (position.x < z.left as f64 || self.mouse.x < z.left as f64))
+                    || [self.scrollbars.0, self.scrollbars.1]
+                        .iter()
+                        .flatten()
+                        .any(|b| b.in_track(new.0, new.1) || b.in_track(old.0, old.1))
                 {
                     self.redraw();
                 }
@@ -1001,6 +1045,35 @@ impl ApplicationHandler<Wake> for App {
                 }
                 if left_down && self.goto_focus {
                     self.goto_focus = false;
+                }
+                // Barras de desplazamiento.
+                if !pressed {
+                    if self.drag_scroll.take().is_some() {
+                        self.dragging = false;
+                        self.redraw();
+                        return;
+                    }
+                } else if left_down {
+                    for b in [self.scrollbars.0, self.scrollbars.1].into_iter().flatten() {
+                        if !b.in_track(lx, ly) {
+                            continue;
+                        }
+                        let along = if b.vertical { ly } else { lx };
+                        if b.in_thumb(lx, ly) {
+                            self.drag_scroll = Some((b.vertical, along - b.thumb_start()));
+                        } else if let Some(v) = self.viewer.as_mut() {
+                            // Clic en la guía: una pantalla hacia ese lado.
+                            let before = along < b.thumb_start();
+                            let step = b.view * 0.9 * if before { -1.0 } else { 1.0 };
+                            if b.vertical {
+                                v.set_scroll_y(b.pos + step);
+                            } else {
+                                v.set_scroll_x(b.pos + step);
+                            }
+                        }
+                        self.redraw();
+                        return;
+                    }
                 }
                 let bar_hit = self
                     .action_bar
@@ -1107,6 +1180,8 @@ fn main() {
         toolbar: None,
         thumbs: Thumbs::new(),
         goto_focus: false,
+        scrollbars: (None, None),
+        drag_scroll: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

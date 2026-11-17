@@ -48,6 +48,14 @@ fn main() {
         v.want_thumbnails(fa, fz);
         let thumbs_ready = (fa..=fz).all(|i| v.thumbnail(i).is_some());
         if (wake.is_none() && v.sharp() && v.idle() && thumbs_ready) || t0.elapsed() > Duration::from_secs(20) {
+            // Barra vertical con su globo, como al arrastrarla.
+            let (py, vy, ty) = v.scroll_v();
+            if let Some(sb) = visor_core::ui::Scrollbar::layout(true, vw as i32, vh as i32, py, vy, ty, false, scale) {
+                let mut cv = Canvas { px: &mut view, w: vw as usize, h: vh as usize };
+                sb.draw(&mut cv, true, true, scale);
+                let label = format!("Página {} de {}", v.current_page() + 1, v.page_count());
+                visor_core::ui::draw_scroll_bubble(&mut cv, &mut text, &sb, &label, scale);
+            }
             for row in 0..vh as usize {
                 let o = (row + top as usize) * W as usize;
                 fb[o..o + left as usize].copy_from_slice(&tb[row * left as usize..(row + 1) * left as usize]);

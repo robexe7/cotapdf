@@ -102,7 +102,8 @@ cambios sin guardar).
       detalle para planos muy alejados, composición en GPU, gestos táctiles.
 - [x] **Interfaz:** barra de herramientas con iconos propios y ayudas
       (abrir, guardar, deshacer, páginas, zoom, ajustar, buscar, capas) y
-      panel de miniaturas (clic para ir a la página; sigue a la actual).
+      panel de miniaturas (clic para ir a la página; sigue a la actual) y
+      barras de desplazamiento (arrastrar con globo de página, clic en la guía).
 - [x] **Panel de capas:** lista con casillas dibujada con nuestro propio
       motor de fuentes; al cambiar una capa se sigue viendo la imagen
       anterior hasta que llega la nueva (sin parpadeos).
