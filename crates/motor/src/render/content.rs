@@ -486,7 +486,7 @@ impl<'d> Interpreter<'d> {
                 } else {
                     &self.gs.stroke_cs
                 };
-                let rgb = if matches!(cs, ColorSpace::Pattern)
+                let rgb = if matches!(cs, ColorSpace::Pattern(_))
                     || a.last().is_some_and(|o| o.as_name().is_some())
                 {
                     self.warn("patrones y degradados (de momento en gris)");
