@@ -75,6 +75,11 @@ impl Rasterizer {
             return;
         }
         let w = self.width as f32;
+        // Caso habitual: la arista no toca los bordes laterales.
+        if x0 >= 0.0 && x1 >= 0.0 && x0 <= w && x1 <= w {
+            self.line_inner(x0, y0, x1, y1);
+            return;
+        }
         // Recorte en X: lo que queda a la izquierda se aplasta contra x=0
         // (conserva el efecto en la cobertura); lo de la derecha no se ve.
         let mut ts = [0.0f32, 1.0, 1.0, 1.0];

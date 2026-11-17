@@ -7,9 +7,9 @@ use std::sync::Arc;
 use memchr::memmem;
 
 use super::color::ColorSpace;
+use super::display::PathRef;
 use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
-use super::display::PathRef;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
 use super::stroke::{Cap, Join};
@@ -615,7 +615,12 @@ impl<'d> Interpreter<'d> {
         let path = if fill || stroke || clip.is_some() {
             self.list.push_path(&self.path.segs)
         } else {
-            PathRef { verb: 0, nverbs: 0, pt: 0, npts: 0 }
+            PathRef {
+                verb: 0,
+                nverbs: 0,
+                pt: 0,
+                npts: 0,
+            }
         };
         // Se vacía conservando la memoria reservada para el siguiente trazado.
         self.path.segs.clear();
@@ -910,7 +915,10 @@ impl<'d> Interpreter<'d> {
             }
         });
         for ((_, uses), r) in jobs.iter().zip(results) {
-            let r = r.into_inner().unwrap().unwrap_or_else(|| Err(crate::error::Error::invalid("imagen")));
+            let r = r
+                .into_inner()
+                .unwrap()
+                .unwrap_or_else(|| Err(crate::error::Error::invalid("imagen")));
             match r {
                 Ok(img) => {
                     for &u in uses {
@@ -925,7 +933,12 @@ impl<'d> Interpreter<'d> {
                         // Marcador gris donde iría la imagen.
                         let idx = pending[u].item;
                         let (m, alpha, bbox) = match &self.list.items[idx] {
-                            Item::Image { matrix, alpha, bbox, .. } => (*matrix, *alpha, *bbox),
+                            Item::Image {
+                                matrix,
+                                alpha,
+                                bbox,
+                                ..
+                            } => (*matrix, *alpha, *bbox),
                             _ => continue,
                         };
                         let path = self

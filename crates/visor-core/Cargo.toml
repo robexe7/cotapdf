@@ -1,0 +1,9 @@
+[package]
+name = "visor-core"
+description = "Núcleo del visor, independiente de la plataforma: maquetación, mosaicos, cachés y trabajadores."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+motor = { path = "../motor" }

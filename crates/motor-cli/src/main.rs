@@ -17,11 +17,15 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     let [path, n, out, rest @ ..] = args else {
         return Err("uso: motor render <fichero.pdf> <n> <salida.png> [opciones]".into());
     };
-    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let n: usize = n
+        .parse()
+        .map_err(|_| "número de página inválido".to_string())?;
     let mut dpi = 150.0f64;
     let mut gray = false;
     let mut eink: Option<u32> = None;
-    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
     let mut tile = 256u32;
     let mut crop: Option<[u32; 4]> = None;
     let mut it = rest.iter();
@@ -91,11 +95,18 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
     println!(
         "Pintar:           {}{}",
         ms(t_paint),
-        if crop.is_some() { " (1 mosaico)".to_string() } else { format!(" ({threads} hilos)") }
+        if crop.is_some() {
+            " (1 mosaico)".to_string()
+        } else {
+            format!(" ({threads} hilos)")
+        }
     );
     println!("Guardar PNG:      {}", ms(t_png));
     if !list.warnings.is_empty() {
-        println!("Aún no soportado en esta página: {}", list.warnings.join("; "));
+        println!(
+            "Aún no soportado en esta página: {}",
+            list.warnings.join("; ")
+        );
     }
     Ok(())
 }
@@ -123,14 +134,22 @@ fn info(path: &str) -> Result<(), String> {
     println!("Versión PDF: {}", doc.version());
     println!("Páginas:     {}", doc.page_count());
     println!("Objetos:     {}", doc.object_count());
-    println!("Cifrado:     {}", if doc.is_encrypted() { "sí" } else { "no" });
-    println!("Reparado:    {}", if doc.was_repaired() { "sí" } else { "no" });
+    println!(
+        "Cifrado:     {}",
+        if doc.is_encrypted() { "sí" } else { "no" }
+    );
+    println!(
+        "Reparado:    {}",
+        if doc.was_repaired() { "sí" } else { "no" }
+    );
     println!("Apertura:    {}", ms(t));
     Ok(())
 }
 
 fn page(path: &str, n: &str) -> Result<(), String> {
-    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let n: usize = n
+        .parse()
+        .map_err(|_| "número de página inválido".to_string())?;
     if n == 0 {
         return Err("las páginas empiezan en 1".into());
     }
@@ -154,7 +173,9 @@ fn page(path: &str, n: &str) -> Result<(), String> {
 }
 
 fn obj(path: &str, num: &str) -> Result<(), String> {
-    let num: u32 = num.parse().map_err(|_| "número de objeto inválido".to_string())?;
+    let num: u32 = num
+        .parse()
+        .map_err(|_| "número de objeto inválido".to_string())?;
     let (doc, _) = open(path)?;
     let o = doc.get(ObjRef::new(num, 0)).map_err(|e| e.to_string())?;
     println!("{num} 0 obj\n{o}");
@@ -193,7 +214,11 @@ fn bench(path: &str) -> Result<(), String> {
     let mid = n / 2;
     let t = Instant::now();
     doc.page(mid).map_err(|e| e.to_string())?;
-    println!("Saltar a la página {:<9} {}", format!("{}:", mid + 1), ms(t.elapsed()));
+    println!(
+        "Saltar a la página {:<9} {}",
+        format!("{}:", mid + 1),
+        ms(t.elapsed())
+    );
 
     // Accesos aleatorios en un documento recién abierto.
     let (doc, _) = open(path)?;
@@ -204,7 +229,8 @@ fn bench(path: &str) -> Result<(), String> {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        doc.page((x % n as u64) as usize).map_err(|e| e.to_string())?;
+        doc.page((x % n as u64) as usize)
+            .map_err(|e| e.to_string())?;
     }
     let el = t.elapsed();
     println!(

@@ -88,7 +88,9 @@ fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
         .set_strict_mode(false);
     let mut dec = JpegDecoder::new_with_options(raw, opts);
     let mut data = dec.decode().map_err(err)?;
-    let info = dec.info().ok_or_else(|| Error::invalid("JPEG sin cabecera"))?;
+    let info = dec
+        .info()
+        .ok_or_else(|| Error::invalid("JPEG sin cabecera"))?;
     if n == 4 && has_adobe_marker(raw) {
         for v in data.iter_mut() {
             *v = 255 - *v;

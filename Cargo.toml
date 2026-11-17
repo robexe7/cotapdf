@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/motor", "crates/motor-cli"]
+members = ["crates/motor", "crates/motor-cli", "crates/visor-core", "crates/visor"]
 
 [workspace.package]
 version = "0.1.0"

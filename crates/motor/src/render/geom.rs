@@ -290,67 +290,95 @@ pub fn axis_rect(segs: impl IntoIterator<Item = Seg>, m: &Matrix) -> Option<BBox
     Some(b)
 }
 
-/// Polilínea en coordenadas de dispositivo (píxeles).
+/// Polilíneas en coordenadas de dispositivo (píxeles), en un único búfer.
+///
+/// Se reutiliza entre elementos: `clear()` conserva la memoria reservada, así
+/// que pintar cientos de miles de líneas no hace ni una reserva por línea.
 #[derive(Debug, Clone, Default)]
-pub struct Polyline {
+pub struct Polylines {
     pub pts: Vec<Pt>,
-    pub closed: bool,
+    /// (inicio, longitud, cerrada)
+    pub lines: Vec<(u32, u32, bool)>,
+}
+
+impl Polylines {
+    pub fn clear(&mut self) {
+        self.pts.clear();
+        self.lines.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&[Pt], bool)> {
+        self.lines
+            .iter()
+            .map(|&(s, n, c)| (&self.pts[s as usize..(s + n) as usize], c))
+    }
+
+    /// Añade una polilínea completa.
+    pub fn push(&mut self, pts: &[Pt], closed: bool) {
+        let s = self.pts.len() as u32;
+        self.pts.extend_from_slice(pts);
+        self.lines.push((s, pts.len() as u32, closed));
+    }
 }
 
 /// Tolerancia de aplanado de curvas en píxeles: invisible a simple vista.
 pub const FLATTEN_TOLERANCE: f32 = 0.2;
 
-/// Transforma a dispositivo y aplana las curvas en polilíneas.
-pub fn flatten(segs: impl IntoIterator<Item = Seg>, m: &Matrix, out: &mut Vec<Polyline>) {
-    let mut cur = Polyline::default();
+/// Transforma a dispositivo y aplana las curvas en polilíneas (se añaden a `out`).
+pub fn flatten(segs: impl IntoIterator<Item = Seg>, m: &Matrix, out: &mut Polylines) {
+    let mut begin = out.pts.len();
     let mut last = Pt::default();
     let mut start = Pt::default();
-    let flush = |cur: &mut Polyline, out: &mut Vec<Polyline>| {
-        if cur.pts.len() > 1 || (cur.pts.len() == 1 && cur.closed) {
-            out.push(std::mem::take(cur));
-        } else if cur.pts.len() == 1 {
-            // Punto aislado: se conserva para los remates redondos/cuadrados.
-            out.push(std::mem::take(cur));
-        } else {
-            cur.pts.clear();
-            cur.closed = false;
+    // Cierra la polilínea en curso. Un punto aislado se conserva (remates).
+    let flush = |out: &mut Polylines, begin: &mut usize, closed: bool| {
+        let n = out.pts.len() - *begin;
+        if n >= 1 {
+            out.lines.push((*begin as u32, n as u32, closed));
         }
+        *begin = out.pts.len();
     };
     for s in segs {
         match s {
             Seg::Move(p) => {
-                flush(&mut cur, out);
+                flush(out, &mut begin, false);
                 let p = m.apply_f32(p);
-                cur.pts.push(p);
+                out.pts.push(p);
                 last = p;
                 start = p;
             }
             Seg::Line(p) => {
                 let p = m.apply_f32(p);
-                if cur.pts.is_empty() {
-                    cur.pts.push(last);
+                if out.pts.len() == begin {
+                    out.pts.push(last);
                 }
-                cur.pts.push(p);
+                out.pts.push(p);
                 last = p;
             }
             Seg::Cubic(c1, c2, p) => {
                 let (c1, c2, p) = (m.apply_f32(c1), m.apply_f32(c2), m.apply_f32(p));
-                if cur.pts.is_empty() {
-                    cur.pts.push(last);
+                if out.pts.len() == begin {
+                    out.pts.push(last);
                 }
-                flatten_cubic(last, c1, c2, p, &mut cur.pts);
+                flatten_cubic(last, c1, c2, p, &mut out.pts);
                 last = p;
             }
             Seg::Close => {
-                if !cur.pts.is_empty() {
-                    cur.closed = true;
-                    flush(&mut cur, out);
+                if out.pts.len() > begin {
+                    flush(out, &mut begin, true);
                 }
                 last = start;
             }
         }
     }
-    flush(&mut cur, out);
+    flush(out, &mut begin, false);
 }
 
 /// Aplana una cúbica con el número de segmentos justo (fórmula de Wang).

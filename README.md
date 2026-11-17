@@ -8,6 +8,9 @@ gigantes y planos al instante, hacer zoom sin tirones y editar el texto.
 ```
 crates/motor      Núcleo del motor (biblioteca): lectura, render, edición
 crates/motor-cli  Herramienta `motor` para probar y medir
+crates/visor-core Núcleo del visor, sin plataforma: maquetación, mosaicos,
+                  cachés, trabajadores con prioridades (sirve para iPad/Android/e-ink)
+crates/visor      Visor de escritorio (Windows/Mac): ventana winit + softbuffer
 tools/gen_pdf.py  Generador de PDFs de prueba gigantes
 samples/          PDFs de prueba (no se suben a Git)
 ```
@@ -26,7 +29,15 @@ target/release/motor render fichero.pdf 1 zoom.png --dpi 1200 --crop 26000,13000
 target/release/motor render fichero.pdf 1 eink.png --eink 16
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
 cargo test
+target/release/visor fichero.pdf
+cargo run --release -p visor-core --example headless -- fichero.pdf samples/visor
 ```
+
+### Visor
+
+Rueda: desplazar · Ctrl+rueda o pellizco: zoom hacia el cursor · arrastrar:
+mover · número + Intro: ir a página · Ctrl+0 página entera · Ctrl+1 tamaño
+real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
 
 ## Principios de rendimiento
 
@@ -55,8 +66,13 @@ cargo test
 - [ ] **Fase 1b (resto):** JPEG2000/JBIG2/CCITT, fuentes CFF y Type1,
       Type3, degradados y patrones, máscaras suaves, modos de fusión, capas
       (contenido opcional), cifrado RC4/AES.
-- [ ] **Fase 1c. Visor:** índice espacial de la display list, caché de
-      mosaicos por zoom, prioridades/cancelación, composición en GPU.
+- [x] **Fase 1c. Visor (base):** núcleo portable, mosaicos con caché LRU por
+      zoom, trabajadores con prioridad y cancelación, capas de respaldo (vista
+      previa y zoom anterior) para que el zoom nunca se pare, recortes
+      rectangulares sin máscara, trazos finos sin uniones invisibles.
+- [ ] **Fase 1c (resto):** índice espacial de la display list, nivel de
+      detalle para planos muy alejados, composición en GPU, gestos táctiles,
+      barra de herramientas y miniaturas.
 - [ ] **Fase 2:** texto (extracción, selección, búsqueda), cifrado (RC4/AES).
 - [ ] **Fase 3:** edición de texto y guardado incremental.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

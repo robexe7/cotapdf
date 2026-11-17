@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use super::display::{DisplayList, Item};
-use super::geom::{axis_rect, flatten, BBox, Matrix, Polyline};
+use super::geom::{axis_rect, flatten, BBox, Matrix, Polylines};
 use super::pixmap::{Mask, Pixmap};
 use super::raster::Rasterizer;
-use super::stroke::{self, StrokeParams};
+use super::stroke::{self, StrokeParams, Stroker};
 use crate::document::Page;
 
 /// Matriz página → píxeles para la página completa a `zoom` píxeles por punto,
@@ -33,21 +33,84 @@ pub fn page_matrix(page: &Page, zoom: f64) -> (Matrix, u32, u32) {
     )
 }
 
+/// Recorte activo: un rectángulo de píxeles (casi siempre basta: en planos CAD
+/// casi todos los recortes son rectángulos) y, solo si hace falta, una máscara.
+#[derive(Clone)]
+struct Clip {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    mask: Option<Arc<Mask>>,
+}
+
+impl Clip {
+    fn is_empty(&self) -> bool {
+        self.x0 >= self.x1 || self.y0 >= self.y1
+    }
+
+    fn bbox(&self) -> BBox {
+        BBox {
+            x0: self.x0 as f32,
+            y0: self.y0 as f32,
+            x1: self.x1 as f32,
+            y1: self.y1 as f32,
+        }
+    }
+
+    /// Recorta un rectángulo (en píxeles; se redondea) con este recorte.
+    fn intersect(&self, r: &BBox) -> Clip {
+        let c = |v: f32, lo: u32, hi: u32| (v.round().max(0.0) as u32).clamp(lo, hi);
+        Clip {
+            x0: c(r.x0, self.x0, self.x1),
+            y0: c(r.y0, self.y0, self.y1),
+            x1: c(r.x1, self.x0, self.x1),
+            y1: c(r.y1, self.y0, self.y1),
+            mask: self.mask.clone(),
+        }
+    }
+}
+
+/// Mezcla un tramo de coberturas respetando el recorte.
+#[inline]
+fn blend(pix: &mut Pixmap, clip: &Clip, y: u32, x: u32, c: &[u8], color: [u8; 3], a: u32) {
+    if y < clip.y0 || y >= clip.y1 {
+        return;
+    }
+    let s = x.max(clip.x0);
+    let e = (x + c.len() as u32).min(clip.x1);
+    if s >= e {
+        return;
+    }
+    pix.blend_span(
+        y,
+        s,
+        &c[(s - x) as usize..(e - x) as usize],
+        color,
+        a,
+        clip.mask.as_deref(),
+    );
+}
+
 /// Pinta `list` en `pix`. `m` lleva de coordenadas de página a píxeles de `pix`
 /// (para un mosaico basta con añadir la traslación al origen del mosaico).
 pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
     let (w, h) = (pix.width, pix.height);
-    let view = BBox {
-        x0: 0.0,
-        y0: 0.0,
-        x1: w as f32,
-        y1: h as f32,
-    };
     let scale = m.expansion() as f32;
     let mut ras = Rasterizer::new(w, h);
-    let mut lines: Vec<Polyline> = Vec::new();
-    let mut clips: Vec<Option<Arc<Mask>>> = Vec::new();
-    // >0: dentro de un recorte que no toca este mosaico; se salta todo hasta su cierre.
+    let mut lines = Polylines::default();
+    let mut dashed = Polylines::default();
+    let mut stroker = Stroker::new();
+    let mut pattern: Vec<f32> = Vec::new();
+    let full = Clip {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+        mask: None,
+    };
+    let mut clips: Vec<Clip> = Vec::new();
+    // >0: dentro de un recorte vacío en este mosaico; se salta todo hasta su cierre.
     let mut skip = 0usize;
 
     for item in &list.items {
@@ -59,7 +122,8 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
             }
             continue;
         }
-        let mask = clips.last().and_then(|c| c.as_deref());
+        let clip = clips.last().unwrap_or(&full).clone();
+        let view = clip.bbox();
         match item {
             Item::Fill {
                 path,
@@ -73,15 +137,13 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                 }
                 lines.clear();
                 flatten(list.path(*path).iter(), m, &mut lines);
-                for l in &lines {
-                    if l.pts.len() > 1 {
-                        ras.add_polygon(&l.pts);
+                for (pts, _) in lines.iter() {
+                    if pts.len() > 1 {
+                        ras.add_polygon(pts);
                     }
                 }
                 let a = (alpha * 255.0) as u32;
-                ras.render(*even_odd, |y, x, c| {
-                    pix.blend_span(y, x, c, *color, a, mask)
-                });
+                ras.render(*even_odd, |y, x, c| blend(pix, &clip, y, x, c, *color, a));
             }
             Item::Stroke {
                 path,
@@ -99,9 +161,12 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                 }
                 lines.clear();
                 flatten(list.path(*path).iter(), m, &mut lines);
+                let mut use_dash = false;
                 if !style.dash.is_empty() {
-                    let pat: Vec<f32> = style.dash.iter().map(|d| d * scale).collect();
-                    lines = stroke::dash(&lines, &pat, style.dash_phase * scale);
+                    pattern.clear();
+                    pattern.extend(style.dash.iter().map(|d| d * scale));
+                    use_dash =
+                        stroke::dash(&lines, &pattern, style.dash_phase * scale, &mut dashed);
                 }
                 let params = StrokeParams {
                     half_width: hw,
@@ -109,7 +174,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     join: style.join,
                     miter_limit: style.miter_limit,
                 };
-                stroke::stroke(&lines, &params, &mut ras);
+                stroker.stroke(if use_dash { &dashed } else { &lines }, &params, &mut ras);
                 // Línea más fina que un píxel: se atenúa en vez de engordarla.
                 let thin = if dev_w > 0.0 && dev_w < 1.0 {
                     dev_w.max(0.35)
@@ -117,7 +182,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     1.0
                 };
                 let a = (alpha * thin * 255.0) as u32;
-                ras.render(false, |y, x, c| pix.blend_span(y, x, c, *color, a, mask));
+                ras.render(false, |y, x, c| blend(pix, &clip, y, x, c, *color, a));
             }
             Item::Image {
                 image,
@@ -128,7 +193,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                 if !bbox.transform(m).intersects(&view) {
                     continue;
                 }
-                draw_image(pix, image, &matrix.then(m), *alpha, mask);
+                draw_image(pix, image, &matrix.then(m), *alpha, &clip);
             }
             Item::PushClip {
                 path,
@@ -140,22 +205,31 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     skip = 1;
                     continue;
                 }
-                // Rectángulo que cubre el mosaico entero: no recorta nada.
+                // Recorte rectangular: basta con estrechar el rectángulo.
                 if let Some(r) = axis_rect(list.path(*path).iter(), m) {
-                    if r.x0 <= 0.0 && r.y0 <= 0.0 && r.x1 >= w as f32 && r.y1 >= h as f32 {
-                        clips.push(clips.last().cloned().flatten());
-                        continue;
+                    let c = clip.intersect(&r);
+                    if c.is_empty() {
+                        skip = 1;
+                    } else {
+                        clips.push(c);
                     }
+                    continue;
+                }
+                // Recorte con forma: máscara (limitada al rectángulo actual).
+                let mut bounds = clip.intersect(&dev.expand(1.0));
+                if bounds.is_empty() {
+                    skip = 1;
+                    continue;
                 }
                 let mut new = Mask::new(w, h, 0);
                 lines.clear();
                 flatten(list.path(*path).iter(), m, &mut lines);
-                for l in &lines {
-                    if l.pts.len() > 1 {
-                        ras.add_polygon(&l.pts);
+                for (pts, _) in lines.iter() {
+                    if pts.len() > 1 {
+                        ras.add_polygon(pts);
                     }
                 }
-                let parent = mask;
+                let parent = clip.mask.as_deref();
                 ras.render(*even_odd, |y, x, c| {
                     let o = (y * w + x) as usize;
                     let dst = &mut new.data[o..o + c.len()];
@@ -169,7 +243,8 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                         None => dst.copy_from_slice(c),
                     }
                 });
-                clips.push(Some(Arc::new(new)));
+                bounds.mask = Some(Arc::new(new));
+                clips.push(bounds);
             }
             Item::PopClip => {
                 clips.pop();
@@ -178,14 +253,11 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
     }
 }
 
-fn draw_image(
-    pix: &mut Pixmap,
-    img: &super::image::Image,
-    m: &Matrix,
-    alpha: f32,
-    mask: Option<&Mask>,
-) {
+fn draw_image(pix: &mut Pixmap, img: &super::image::Image, m: &Matrix, alpha: f32, clip: &Clip) {
     let Some(inv) = m.invert() else { return };
+    if img.width == 0 || img.height == 0 {
+        return;
+    }
     let b = BBox {
         x0: 0.0,
         y0: 0.0,
@@ -193,13 +265,14 @@ fn draw_image(
         y1: 1.0,
     }
     .transform(m);
-    let x0 = b.x0.floor().max(0.0) as u32;
-    let y0 = b.y0.floor().max(0.0) as u32;
-    let x1 = (b.x1.ceil() as i64).clamp(0, pix.width as i64) as u32;
-    let y1 = (b.y1.ceil() as i64).clamp(0, pix.height as i64) as u32;
+    let x0 = (b.x0.floor().max(0.0) as u32).max(clip.x0);
+    let y0 = (b.y0.floor().max(0.0) as u32).max(clip.y0);
+    let x1 = ((b.x1.ceil() as i64).clamp(0, pix.width as i64) as u32).min(clip.x1);
+    let y1 = ((b.y1.ceil() as i64).clamp(0, pix.height as i64) as u32).min(clip.y1);
     let (iw, ih) = (img.width as f64, img.height as f64);
     let a = (alpha * 255.0) as u32;
     let pw = pix.width;
+    let mask = clip.mask.as_deref();
     for y in y0..y1 {
         let py = y as f64 + 0.5;
         for x in x0..x1 {
