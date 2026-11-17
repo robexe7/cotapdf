@@ -30,6 +30,8 @@ target/release/motor render fichero.pdf 1 salida.png --dpi 150
 target/release/motor render fichero.pdf 1 zoom.png --dpi 1200 --crop 26000,13000,1600,1000
 target/release/motor render fichero.pdf 1 eink.png --eink 16
 target/release/motor capas fichero.pdf
+target/release/motor texto fichero.pdf 12
+target/release/motor buscar fichero.pdf "interest rate swap"
 target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
 MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
@@ -45,7 +47,9 @@ Rueda: desplazar · Ctrl+rueda o pellizco: zoom hacia el cursor · arrastrar:
 mover · número + Intro: ir a página · Ctrl+0 página entera · Ctrl+1 tamaño
 real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
 L: panel de capas (se abre solo en los planos con capas; clic para encender
-o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista).
+o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista) ·
+Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
+arrastrar sobre texto: seleccionar · Ctrl+C copiar · Ctrl+A seleccionar la página.
 
 ## Principios de rendimiento
 
@@ -95,6 +99,9 @@ o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista).
 - [x] **Panel de capas:** lista con casillas dibujada con nuestro propio
       motor de fuentes; al cambiar una capa se sigue viendo la imagen
       anterior hasta que llega la nueva (sin parpadeos).
-- [ ] **Fase 2:** texto (extracción, selección, búsqueda).
+- [x] **Fase 2:** texto: extracción con la posición de cada letra (también
+      el OCR invisible de los escaneos), búsqueda sin mayúsculas ni acentos
+      en segundo plano con resaltado, selección y copiar. Igual que MuPDF en
+      el 99,7-100 % de las palabras de los PDF de prueba.
 - [ ] **Fase 3:** edición de texto y guardado incremental.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

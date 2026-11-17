@@ -12,3 +12,5 @@ winit = "0.30"
 softbuffer = "0.4"
 # Diálogo nativo de abrir fichero (MIT).
 rfd = "0.15"
+# Portapapeles para copiar texto (MIT/Apache).
+arboard = "3.4"

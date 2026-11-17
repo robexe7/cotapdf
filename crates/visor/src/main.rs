@@ -5,7 +5,9 @@
 //! Rueda: desplazar · Ctrl+rueda / pellizco: zoom hacia el cursor ·
 //! arrastrar: mover · número + Intro: ir a página · Ctrl+0 página entera ·
 //! Ctrl+1 tamaño real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
-//! L: panel de capas (clic en una capa la enciende o apaga).
+//! L: panel de capas (clic en una capa la enciende o apaga) ·
+//! Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
+//! arrastrar sobre texto: seleccionar · Ctrl+C copiar · Ctrl+A seleccionar la página.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -15,14 +17,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
-use visor_core::ui::{group_layers, Canvas, LayerPanel, LayerRow, PanelAction};
+use visor_core::ui::{draw_search_bar, group_layers, Canvas, LayerPanel, LayerRow, PanelAction, Text};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Window, WindowId};
 
 /// Aviso de los hilos de trabajo: hay mosaicos nuevos.
 struct Wake;
@@ -50,6 +52,14 @@ struct App {
     view_buf: Vec<u32>,
     /// El arrastre empezó sobre el documento (no sobre el panel).
     drag_view: bool,
+    /// Arrastrando para seleccionar texto (en vez de mover la página).
+    drag_select: bool,
+    /// Barra de búsqueda abierta y lo escrito.
+    search_open: bool,
+    query: String,
+    ui_text: Option<Text>,
+    clipboard: Option<arboard::Clipboard>,
+    cursor_text: bool,
 }
 
 impl App {
@@ -198,6 +208,44 @@ impl App {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // Escribiendo en la barra de búsqueda.
+        if self.search_open && !ctrl {
+            let mut changed = false;
+            match key.as_ref() {
+                Key::Named(NamedKey::Enter) => {
+                    let back = self.mods.shift_key();
+                    if let Some(v) = &mut self.viewer {
+                        v.search_step(!back);
+                    }
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.search_open = false;
+                    self.query.clear();
+                    if let Some(v) = &mut self.viewer {
+                        v.clear_search();
+                    }
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    changed = self.query.pop().is_some();
+                }
+                Key::Named(NamedKey::Space) => {
+                    self.query.push(' ');
+                    changed = true;
+                }
+                Key::Character(c) => {
+                    self.query.push_str(c);
+                    changed = true;
+                }
+                _ => {}
+            }
+            if changed {
+                if let Some(v) = &mut self.viewer {
+                    v.search(&self.query);
+                }
+            }
+            self.redraw();
+            return;
+        }
         let height = self
             .window
             .as_ref()
@@ -230,6 +278,13 @@ impl App {
                 }
                 "2" => self.viewer.as_mut().map(|v| v.fit_width()).unwrap_or(()),
                 "l" | "L" => self.toggle_panel(),
+                "f" | "F" => self.search_open = true,
+                "c" | "C" => self.copy(),
+                "a" | "A" => {
+                    if let Some(v) = &mut self.viewer {
+                        v.select_page();
+                    }
+                }
                 "q" | "w" => el.exit(),
                 _ => {}
             },
@@ -245,7 +300,12 @@ impl App {
                 }
                 self.goto.clear();
             }
-            Key::Named(NamedKey::Escape) => self.goto.clear(),
+            Key::Named(NamedKey::Escape) => {
+                self.goto.clear();
+                if let Some(v) = &mut self.viewer {
+                    v.clear_selection();
+                }
+            }
             Key::Named(NamedKey::Backspace) => {
                 self.goto.pop();
             }
@@ -270,6 +330,19 @@ impl App {
 }
 
 impl App {
+    /// Copia el texto seleccionado al portapapeles.
+    fn copy(&mut self) {
+        let Some(text) = self.viewer.as_ref().and_then(|v| v.selected_text()) else {
+            return;
+        };
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        if let Some(cb) = &mut self.clipboard {
+            let _ = cb.set_text(text);
+        }
+    }
+
     fn toggle_panel(&mut self) {
         if !self.layers.is_empty() {
             self.panel.open = !self.panel.open;
@@ -361,6 +434,34 @@ impl ApplicationHandler<Wake> for App {
                         None
                     }
                 };
+                if self.search_open {
+                    if self.ui_text.is_none() {
+                        self.ui_text = Text::new(false);
+                    }
+                    let status = match self.viewer.as_ref().and_then(|v| v.search_status()) {
+                        None => String::new(),
+                        Some((0, _, true, _, _)) => "Sin resultados".into(),
+                        Some((n, cur, done, scanned, total)) => {
+                            let mut s = match cur {
+                                Some(c) => format!("{c} de {n}"),
+                                None => format!("{n}"),
+                            };
+                            if !done {
+                                s.push_str(&format!("  ({}%)", scanned * 100 / total.max(1)));
+                            }
+                            s
+                        }
+                    };
+                    let area = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
+                    if let Some(t) = self.ui_text.as_mut() {
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        draw_search_bar(&mut cv, t, area, &self.query, &status, scale);
+                    }
+                }
                 let _ = buf.present();
                 el.set_control_flow(match wake {
                     Some(t) => ControlFlow::WaitUntil(t),
@@ -398,7 +499,27 @@ impl ApplicationHandler<Wake> for App {
                     self.redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if self.drag_select => {
+                self.mouse = position;
+                if let Some(v) = &mut self.viewer {
+                    v.select_to(position.x, position.y);
+                }
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                // Cursor de texto sobre las letras.
+                if !self.dragging && position.x < self.view_width() {
+                    let over = self
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|v| v.over_text(position.x, position.y));
+                    if over != self.cursor_text {
+                        self.cursor_text = over;
+                        if let Some(w) = &self.window {
+                            w.set_cursor(if over { CursorIcon::Text } else { CursorIcon::Default });
+                        }
+                    }
+                }
                 // Resaltado de la fila bajo el ratón.
                 if self.panel.open
                     && (position.x >= self.view_width() || self.mouse.x >= self.view_width())
@@ -415,17 +536,27 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::MouseInput {
                 state,
-                button: MouseButton::Left | MouseButton::Middle,
+                button: button @ (MouseButton::Left | MouseButton::Middle),
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
+                self.drag_select = false;
                 if pressed && self.over_panel() {
                     self.panel_click();
                     self.drag_view = false;
                 } else if pressed {
-                    self.drag_view = true;
+                    // Botón izquierdo sobre texto: seleccionar; si no, mover.
+                    let (mx, my) = (self.mouse.x, self.mouse.y);
+                    let select = button == MouseButton::Left
+                        && self.viewer.as_mut().is_some_and(|v| v.select_start(mx, my));
+                    self.drag_select = select;
+                    self.drag_view = !select;
+                    self.redraw();
                 }
                 self.dragging = pressed;
+                if !pressed {
+                    self.drag_select = false;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(event.logical_key, el);
@@ -459,6 +590,12 @@ fn main() {
         layers: Vec::new(),
         view_buf: Vec::new(),
         drag_view: false,
+        drag_select: false,
+        search_open: false,
+        query: String::new(),
+        ui_text: None,
+        clipboard: None,
+        cursor_text: false,
     };
     let _ = event_loop.run_app(&mut app);
 }

@@ -447,3 +447,65 @@ impl LayerPanel {
         }
     }
 }
+
+// ----------------------------------------------------------------------
+// Barra de búsqueda
+// ----------------------------------------------------------------------
+
+/// Dibuja la barra de búsqueda arriba a la derecha de la zona del documento
+/// (`area_w` = ancho de esa zona).
+pub fn draw_search_bar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    area_w: i32,
+    query: &str,
+    status: &str,
+    scale: f32,
+) {
+    let w = (420.0 * scale) as i32;
+    let h = (40.0 * scale) as i32;
+    let m = (12.0 * scale) as i32;
+    let x0 = (area_w - w - m).max(0);
+    let y0 = m;
+    cv.fill(x0 - 1, y0 - 1, x0 + w + 1, y0 + h + 1, EDGE);
+    cv.fill(x0, y0, x0 + w, y0 + h, BG);
+    let size = 14.0 * scale;
+    let base = y0 as f32 + h as f32 / 2.0 + size * 0.36;
+    let pad = 12.0 * scale;
+    let sw = text.width(status, 12.5 * scale);
+    let field = w as f32 - pad * 3.0 - sw;
+    let shown = if query.is_empty() {
+        None
+    } else {
+        // Si no cabe, se ve el final de lo escrito.
+        let mut s: String = query.to_string();
+        while text.width(&s, size) > field - 8.0 * scale && !s.is_empty() {
+            s.remove(0);
+        }
+        Some(s)
+    };
+    let end = match &shown {
+        Some(s) => text.draw(cv, x0 as f32 + pad, base, s, size, TEXT),
+        None => {
+            text.draw(cv, x0 as f32 + pad, base, "Buscar en el documento", size, DIM);
+            x0 as f32 + pad
+        }
+    };
+    // Cursor de escritura.
+    let cx = if shown.is_some() { end + 1.0 } else { x0 as f32 + pad };
+    cv.fill(
+        cx as i32,
+        (base - size * 0.85) as i32,
+        (cx + (1.5 * scale).max(1.0)) as i32,
+        (base + size * 0.2) as i32,
+        ACCENT,
+    );
+    text.draw(
+        cv,
+        (x0 + w) as f32 - pad - sw,
+        base,
+        status,
+        12.5 * scale,
+        DIM,
+    );
+}

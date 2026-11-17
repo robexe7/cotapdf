@@ -18,6 +18,9 @@ use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, TileKey, TILE};
 use crate::layout::Layout;
+use crate::text::{Search, Selection, TextCache};
+use motor::render::geom::Pt;
+use std::sync::atomic::AtomicU64;
 
 /// Tiempo sin cambios de zoom tras el que se piden mosaicos nítidos.
 const SETTLE: Duration = Duration::from_millis(140);
@@ -54,7 +57,17 @@ pub struct Viewer {
     old_gen: Option<u32>,
     /// Qué páginas usan capas (se calcula al pedirlo y se guarda).
     page_layers: std::collections::HashMap<usize, bool>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    texts: Arc<TextCache>,
+    search: Option<Search>,
+    search_cancel: Arc<AtomicU64>,
+    selection: Option<Selection>,
 }
+
+/// Colores de los resaltados (con su opacidad 0..255).
+const HIT: (u32, u32) = (0xFFD400, 110);
+const HIT_CURRENT: (u32, u32) = (0xFF8A00, 150);
+const SELECT: (u32, u32) = (0x2F7BFF, 90);
 
 impl Viewer {
     /// Abre un PDF. `notify` se llama (desde otros hilos) cuando hay algo nuevo
@@ -76,7 +89,9 @@ impl Viewer {
         } else {
             (612.0, 792.0)
         };
-        let engine = Engine::new(doc, Budgets::default(), notify);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::from(notify);
+        let n2 = notify.clone();
+        let engine = Engine::new(doc, Budgets::default(), Box::new(move || n2()));
 
         // Maquetación provisional con el tamaño de la primera página; los tamaños
         // reales se calculan en segundo plano (un documento de 100.000 páginas
@@ -113,6 +128,11 @@ impl Viewer {
             sharp: false,
             old_gen: None,
             page_layers: std::collections::HashMap::new(),
+            notify,
+            texts: Arc::new(TextCache::new()),
+            search: None,
+            search_cancel: Arc::new(AtomicU64::new(0)),
+            selection: None,
         })
     }
 
@@ -124,6 +144,223 @@ impl Viewer {
     /// Capas del documento con su visibilidad actual.
     pub fn layers(&self) -> Vec<motor::Layer> {
         self.engine.shared.doc.layers()
+    }
+
+    // ------------------------------------------------------------------
+    // Texto: coordenadas, búsqueda y selección
+    // ------------------------------------------------------------------
+
+    /// Página y punto (coordenadas PDF) bajo un punto de la pantalla.
+    pub fn page_point(&self, sx: f64, sy: f64) -> Option<(usize, Pt)> {
+        if self.layout.is_empty() {
+            return None;
+        }
+        let z = self.zoom;
+        let i = self.layout.page_at(self.y + sy / z);
+        let (px, py, pw, ph) = self.layout.rect(i);
+        let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
+        if lx < -8.0 || ly < -8.0 || lx > pw * z + 8.0 || ly > ph * z + 8.0 {
+            return None;
+        }
+        let page = self.engine.shared.doc.page(i).ok()?;
+        let (m, _, _) = motor::render::page_matrix(&page, z);
+        let (x, y) = m.invert()?.apply(lx, ly);
+        Some((i, Pt::new(x as f32, y as f32)))
+    }
+
+    /// Caja en pantalla de un cuadrilátero de la página `i`.
+    fn screen_box(&self, i: usize, q: &[Pt; 4]) -> Option<(f64, f64, f64, f64)> {
+        let z = self.zoom;
+        let (px, py, _, _) = self.layout.rect(i);
+        let page = self.engine.shared.doc.page(i).ok()?;
+        let (m, _, _) = motor::render::page_matrix(&page, z);
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in q {
+            let (x, y) = m.apply(p.x as f64, p.y as f64);
+            let (x, y) = (x + (px - self.x) * z, y + (py - self.y) * z);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        Some((x0, y0, x1, y1))
+    }
+
+    /// Empieza a buscar (vacío = quitar la búsqueda).
+    pub fn search(&mut self, query: &str) {
+        if query.trim().is_empty() {
+            self.search = None;
+            return;
+        }
+        let from = self.current_page();
+        self.search = Some(Search::start(
+            &self.engine.shared,
+            &self.texts,
+            &self.search_cancel,
+            query,
+            from,
+            self.notify.clone(),
+        ));
+    }
+
+    pub fn clear_search(&mut self) {
+        self.search = None;
+    }
+
+    /// (resultados, número del actual, ¿terminada?, páginas revisadas, total).
+    pub fn search_status(&self) -> Option<(usize, Option<usize>, bool, usize, usize)> {
+        let s = self.search.as_ref()?;
+        Some((
+            s.count(),
+            s.current_index(),
+            s.done.load(std::sync::atomic::Ordering::Acquire),
+            s.scanned.load(std::sync::atomic::Ordering::Relaxed),
+            s.total_pages,
+        ))
+    }
+
+    /// Va al resultado siguiente (o anterior) y lo muestra.
+    pub fn search_step(&mut self, forward: bool) {
+        let page = self.current_page();
+        let Some(s) = self.search.as_mut() else { return };
+        let Some((p, i)) = s.step(forward, page) else {
+            return;
+        };
+        let quad = {
+            let h = s.hits.lock().unwrap();
+            h.iter()
+                .find(|(pp, _)| *pp == p)
+                .and_then(|(_, m)| m.get(i))
+                .and_then(|m| m.quads.first().copied())
+        };
+        if let Some(q) = quad {
+            self.reveal(p, &q);
+        }
+    }
+
+    /// Desplaza la vista para que se vea un rectángulo de la página `i`.
+    fn reveal(&mut self, i: usize, q: &[Pt; 4]) {
+        self.touched = true;
+        let Some((x0, y0, x1, y1)) = self.screen_box(i, q) else {
+            return;
+        };
+        let (w, h) = (self.w as f64, self.h as f64);
+        let margin = 60.0;
+        if x0 >= margin && x1 <= w - margin && y0 >= margin && y1 <= h - margin {
+            return;
+        }
+        let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+        self.x += (cx - w / 2.0) / self.zoom;
+        self.y += (cy - h / 2.0) / self.zoom;
+        self.clamp();
+    }
+
+    /// ¿Hay texto bajo este punto de la pantalla? (para el cursor de texto)
+    pub fn over_text(&self, sx: f64, sy: f64) -> bool {
+        let Some((i, p)) = self.page_point(sx, sy) else {
+            return false;
+        };
+        let Some(t) = self.texts.get(i) else {
+            return false;
+        };
+        t.char_near(p, 0.5).is_some()
+    }
+
+    /// Empieza una selección si el punto está sobre texto (true) o la quita.
+    pub fn select_start(&mut self, sx: f64, sy: f64) -> bool {
+        self.selection = None;
+        let Some((i, p)) = self.page_point(sx, sy) else {
+            return false;
+        };
+        let Some(t) = self.texts.get(i) else {
+            return false;
+        };
+        if t.char_near(p, 0.5).is_none() {
+            return false;
+        }
+        let Some(c) = t.caret_near(p, 0.5) else {
+            return false;
+        };
+        self.selection = Some(Selection {
+            page: i,
+            anchor: c,
+            head: c,
+        });
+        true
+    }
+
+    /// Extiende la selección hasta el punto (dentro de la misma página).
+    pub fn select_to(&mut self, sx: f64, sy: f64) {
+        let Some(sel) = self.selection else { return };
+        let Some(t) = self.texts.get(sel.page) else {
+            return;
+        };
+        let z = self.zoom;
+        let (px, py, _, _) = self.layout.rect(sel.page);
+        let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
+        let Ok(page) = self.engine.shared.doc.page(sel.page) else {
+            return;
+        };
+        let (m, _, _) = motor::render::page_matrix(&page, z);
+        let Some(inv) = m.invert() else { return };
+        let (x, y) = inv.apply(lx, ly);
+        if let Some(c) = t.caret_near(Pt::new(x as f32, y as f32), f32::MAX) {
+            self.selection = Some(Selection { head: c, ..sel });
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+    }
+
+    /// Texto seleccionado (para copiar).
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        let t = self.texts.get(sel.page)?;
+        let (a, b) = sel.range();
+        (b > a).then(|| t.range_text(a, b))
+    }
+
+    /// Selecciona todo el texto de la página actual.
+    pub fn select_page(&mut self) {
+        let i = self.current_page();
+        if let Some(t) = self.texts.load(&self.engine.shared.doc, i) {
+            self.selection = Some(Selection {
+                page: i,
+                anchor: 0,
+                head: t.chars.len(),
+            });
+        }
+    }
+
+    /// Pinta resaltados (búsqueda y selección) de las páginas visibles.
+    fn draw_text_overlays(&self, fb: &mut [u32], fw: usize, fh: usize, first: usize, last: usize) {
+        if let Some(s) = &self.search {
+            let h = s.hits.lock().unwrap();
+            for (p, ms) in h.iter().filter(|(p, _)| (first..=last).contains(p)) {
+                for (k, m) in ms.iter().enumerate() {
+                    let cur = s.current == Some((*p, k));
+                    let (c, a) = if cur { HIT_CURRENT } else { HIT };
+                    for q in &m.quads {
+                        if let Some(b) = self.screen_box(*p, q) {
+                            tint(fb, fw, fh, b, c, a);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sel) = self.selection {
+            if (first..=last).contains(&sel.page) {
+                if let Some(t) = self.texts.get(sel.page) {
+                    let (a, b) = sel.range();
+                    for q in t.range_quads(a, b) {
+                        if let Some(bx) = self.screen_box(sel.page, &q) {
+                            tint(fb, fw, fh, bx, SELECT.0, SELECT.1);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// ¿Usa capas la página que se está viendo? (en muchos planos solo
@@ -306,6 +543,14 @@ impl Viewer {
             self.resize(w, h);
         }
         self.poll_sizes();
+        // Al llegar el primer resultado de una búsqueda, se va a él.
+        if self
+            .search
+            .as_ref()
+            .is_some_and(|s| s.current.is_none() && s.count() > 0)
+        {
+            self.search_step(true);
+        }
         let shared = self.engine.shared.clone();
         shared
             .frame
@@ -418,6 +663,12 @@ impl Viewer {
                 }
             }
 
+            // Texto de las páginas visibles (para seleccionar), en segundo plano.
+            for i in first..=last.min(first + 3) {
+                self.texts.prefetch(&shared, i, self.notify.clone());
+            }
+            self.draw_text_overlays(fb, fw, fh, first, last);
+
             // Cola: vistas previas visibles, mosaicos por cercanía al centro y,
             // con menos prioridad, interpretar las páginas vecinas.
             want_tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
@@ -452,6 +703,26 @@ impl Viewer {
     }
 }
 
+/// Tiñe un rectángulo de pantalla con un color semitransparente.
+fn tint(fb: &mut [u32], fw: usize, fh: usize, b: (f64, f64, f64, f64), c: u32, a: u32) {
+    let x0 = b.0.floor().max(0.0) as usize;
+    let y0 = b.1.floor().max(0.0) as usize;
+    let x1 = (b.2.ceil().max(0.0) as usize).min(fw);
+    let y1 = (b.3.ceil().max(0.0) as usize).min(fh);
+    // Multiplicar: el texto negro sigue negro y el fondo blanco toma el color.
+    let (cr, cg, cb) = (c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF);
+    for y in y0..y1 {
+        for p in &mut fb[y * fw + x0..y * fw + x1.max(x0)] {
+            let mix = |d: u32, s: u32| {
+                let m = d * s / 255;
+                (m * a + d * (255 - a)) / 255
+            };
+            let d = *p;
+            *p = mix(d >> 16 & 0xFF, cr) << 16 | mix(d >> 8 & 0xFF, cg) << 8 | mix(d & 0xFF, cb);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fill_rect(fb: &mut [u32], fw: usize, fh: usize, x: f64, y: f64, w: f64, h: f64, c: u32) {
     let x0 = x.floor().max(0.0) as usize;
@@ -469,10 +740,12 @@ fn fill_rect(fb: &mut [u32], fw: usize, fh: usize, x: f64, y: f64, w: f64, h: f6
 /// Vuelca `b` en (ox, oy) escalado por `s` (vecino más cercano; copia directa a escala 1).
 fn blit(fb: &mut [u32], fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64, s: f64) {
     let (bw, bh) = (b.w as usize, b.h as usize);
-    let x0 = ox.floor().max(0.0) as usize;
-    let y0 = oy.floor().max(0.0) as usize;
-    let x1 = ((ox + bw as f64 * s).ceil().max(0.0) as usize).min(fw);
-    let y1 = ((oy + bh as f64 * s).ceil().max(0.0) as usize).min(fh);
+    // Solo los píxeles cuyo centro cae dentro del mosaico: así dos mosaicos
+    // vecinos en posición fraccionaria no se pisan ni repiten una columna.
+    let x0 = (ox - 0.5).ceil().max(0.0) as usize;
+    let y0 = (oy - 0.5).ceil().max(0.0) as usize;
+    let x1 = (((ox + bw as f64 * s) - 0.5).ceil().max(0.0) as usize).min(fw);
+    let y1 = (((oy + bh as f64 * s) - 0.5).ceil().max(0.0) as usize).min(fh);
     if x0 >= x1 || y0 >= y1 {
         return;
     }
@@ -499,6 +772,37 @@ fn blit(fb: &mut [u32], fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64,
         let dst = &mut fb[row * fw + x0..row * fw + x1];
         for (d, &c) in dst.iter_mut().zip(&cols) {
             *d = src[c];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dos mosaicos contiguos colocados en posición fraccionaria: cada columna
+    /// de pantalla debe mostrar la columna correcta, sin repetir ni saltar.
+    #[test]
+    fn mosaicos_contiguos_sin_costuras() {
+        for &ox in &[10.0, 10.25, 10.5, 10.75, 10.999] {
+            let bw = 8usize;
+            let mk = |base: u32| {
+                Arc::new(Bitmap {
+                    w: bw as u32,
+                    h: 1,
+                    px: (0..bw as u32).map(|i| base + i).collect(),
+                    zoom: 1.0,
+                })
+            };
+            let (fw, fh) = (40usize, 1usize);
+            let mut fb = vec![999u32; fw * fh];
+            blit(&mut fb, fw, fh, &mk(0), ox, 0.0, 1.0);
+            blit(&mut fb, fw, fh, &mk(bw as u32), ox + bw as f64, 0.0, 1.0);
+            // La columna x muestra el píxel lógico floor(x + 0.5 - ox).
+            for x in (ox.ceil() as usize)..(ox + 2.0 * bw as f64).floor() as usize {
+                let want = (x as f64 + 0.5 - ox).floor() as u32;
+                assert_eq!(fb[x], want, "ox={ox} x={x}: {:?}", &fb[8..30]);
+            }
         }
     }
 }
