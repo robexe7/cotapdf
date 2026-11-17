@@ -959,3 +959,23 @@ mod tests {
         assert_eq!(strip_subset(b"Arial"), b"Arial");
     }
 }
+
+/// Fuente sans del sistema para la interfaz del visor (Segoe UI en Windows,
+/// San Francisco o Helvetica en Mac, Roboto en Android...).
+pub fn ui_font(bold: bool) -> Option<Arc<TrueType>> {
+    let names: &[&str] = if bold {
+        &["segoeuib.ttf", "SFNS.ttf", "Roboto-Bold.ttf", "DejaVuSans-Bold.ttf"]
+    } else {
+        &["segoeui.ttf", "SFNS.ttf", "Roboto-Regular.ttf", "DejaVuSans.ttf"]
+    };
+    for name in names {
+        for dir in font_dirs() {
+            if let Ok(data) = std::fs::read(dir.join(name)) {
+                if let Some(tt) = TrueType::parse(data, 0) {
+                    return Some(Arc::new(tt));
+                }
+            }
+        }
+    }
+    system_font(if bold { b"Helvetica-Bold" } else { b"Helvetica" }, 0)
+}

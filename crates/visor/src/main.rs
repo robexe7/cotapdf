@@ -4,7 +4,8 @@
 //!
 //! Rueda: desplazar · Ctrl+rueda / pellizco: zoom hacia el cursor ·
 //! arrastrar: mover · número + Intro: ir a página · Ctrl+0 página entera ·
-//! Ctrl+1 tamaño real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
+//! Ctrl+1 tamaño real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
+//! L: panel de capas (clic en una capa la enciende o apaga).
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
+use visor_core::ui::{Canvas, LayerPanel, PanelAction};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -41,6 +43,13 @@ struct App {
     locked: Option<PathBuf>,
     password: String,
     error: Option<String>,
+    /// Panel de capas y la lista de capas del documento (con su estado).
+    panel: LayerPanel,
+    layers: Vec<visor_core::motor::Layer>,
+    /// Búfer donde se pinta el documento cuando el panel ocupa parte de la ventana.
+    view_buf: Vec<u32>,
+    /// El arrastre empezó sobre el documento (no sobre el panel).
+    drag_view: bool,
 }
 
 impl App {
@@ -59,6 +68,10 @@ impl App {
         });
         match Viewer::open_with_password(&path, password.as_bytes(), notify) {
             Ok(v) => {
+                self.layers = v.layers();
+                // Los documentos con capas (planos) abren con el panel a la vista.
+                self.panel.open = !self.layers.is_empty();
+                self.panel.reset_scroll();
                 self.viewer = Some(v);
                 self.error = None;
             }
@@ -110,11 +123,51 @@ impl App {
         w.set_title(&t);
     }
 
+    fn scale(&self) -> f32 {
+        self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0)
+    }
+
+    /// Ancho de la zona del documento (la ventana menos el panel).
+    fn view_width(&self) -> f64 {
+        let w = self.window.as_ref().map(|w| w.inner_size().width).unwrap_or(1);
+        w.saturating_sub(self.panel.width(self.scale())) as f64
+    }
+
+    /// ¿Está el ratón sobre el panel de capas?
+    fn over_panel(&self) -> bool {
+        self.panel.open && self.mouse.x >= self.view_width()
+    }
+
+    fn panel_click(&mut self) {
+        let scale = self.scale();
+        let pw = self.panel.width(scale) as f32;
+        let (x, y) = ((self.mouse.x - self.view_width()) as f32, self.mouse.y as f32);
+        let Some(action) = self.panel.click(x, y, &self.layers, pw, scale) else {
+            return;
+        };
+        let Some(v) = &mut self.viewer else { return };
+        match action {
+            PanelAction::Toggle(id, on) => v.set_layer_visible(id, on),
+            PanelAction::All(on) => {
+                let changes: Vec<_> = self
+                    .layers
+                    .iter()
+                    .filter(|l| l.visible != on)
+                    .map(|l| (l.id, on))
+                    .collect();
+                v.set_layers(&changes);
+            }
+        }
+        self.layers = v.layers();
+        self.redraw();
+    }
+
     fn zoom_center(&mut self, factor: f64) {
         let Some(win) = &self.window else { return };
         let s = win.inner_size();
+        let vw = self.view_width();
         if let Some(v) = &mut self.viewer {
-            v.zoom_at(factor, s.width as f64 / 2.0, s.height as f64 / 2.0);
+            v.zoom_at(factor, vw / 2.0, s.height as f64 / 2.0);
         }
     }
 
@@ -173,9 +226,11 @@ impl App {
                     }
                 }
                 "2" => self.viewer.as_mut().map(|v| v.fit_width()).unwrap_or(()),
+                "l" | "L" => self.toggle_panel(),
                 "q" | "w" => el.exit(),
                 _ => {}
             },
+            Key::Character(c) if c == "l" || c == "L" => self.toggle_panel(),
             Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => {
                 if self.goto.len() < 9 {
                     self.goto.push_str(c);
@@ -208,6 +263,14 @@ impl App {
             _ => return,
         }
         self.redraw();
+    }
+}
+
+impl App {
+    fn toggle_panel(&mut self) {
+        if !self.layers.is_empty() {
+            self.panel.open = !self.panel.open;
+        }
     }
 }
 
@@ -264,7 +327,29 @@ impl ApplicationHandler<Wake> for App {
                 let Ok(mut buf) = surface.buffer_mut() else {
                     return;
                 };
+                let scale = win.scale_factor() as f32;
+                let pw = self.panel.width(scale).min(w.get() - 1);
+                let (fw, fh) = (w.get() as usize, h.get() as usize);
                 let wake = match &mut self.viewer {
+                    Some(v) if pw > 0 => {
+                        // El documento se pinta aparte y se copia a la izquierda del panel.
+                        let vw = fw - pw as usize;
+                        self.view_buf.resize(vw * fh, 0);
+                        let wake = v.render(&mut self.view_buf, vw as u32, fh as u32);
+                        for row in 0..fh {
+                            buf[row * fw..row * fw + vw]
+                                .copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
+                        }
+                        let mouse = (self.mouse.x >= vw as f64)
+                            .then(|| ((self.mouse.x - vw as f64) as f32, self.mouse.y as f32));
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        self.panel.draw(&mut cv, vw as i32, &self.layers, mouse, scale);
+                        wake
+                    }
                     Some(v) => v.render(&mut buf, w.get(), h.get()),
                     None => {
                         buf.fill(0x3B3E43);
@@ -284,6 +369,13 @@ impl ApplicationHandler<Wake> for App {
                     MouseScrollDelta::LineDelta(x, y) => (x as f64 * 60.0, y as f64 * 60.0),
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
+                if self.over_panel() {
+                    let h = self.window.as_ref().map(|w| w.inner_size().height).unwrap_or(1);
+                    let scale = self.scale();
+                    self.panel.wheel(dy as f32, self.layers.len(), h, scale);
+                    self.redraw();
+                    return;
+                }
                 if let Some(v) = &mut self.viewer {
                     if self.mods.control_key() || self.mods.super_key() {
                         v.zoom_at(1.0015f64.powf(dy), self.mouse.x, self.mouse.y);
@@ -302,7 +394,13 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.dragging {
+                // Resaltado de la fila bajo el ratón.
+                if self.panel.open
+                    && (position.x >= self.view_width() || self.mouse.x >= self.view_width())
+                {
+                    self.redraw();
+                }
+                if self.dragging && self.drag_view {
                     if let Some(v) = &mut self.viewer {
                         v.scroll_by(self.mouse.x - position.x, self.mouse.y - position.y);
                         self.redraw();
@@ -315,7 +413,14 @@ impl ApplicationHandler<Wake> for App {
                 button: MouseButton::Left | MouseButton::Middle,
                 ..
             } => {
-                self.dragging = state == ElementState::Pressed;
+                let pressed = state == ElementState::Pressed;
+                if pressed && self.over_panel() {
+                    self.panel_click();
+                    self.drag_view = false;
+                } else if pressed {
+                    self.drag_view = true;
+                }
+                self.dragging = pressed;
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(event.logical_key, el);
@@ -345,6 +450,10 @@ fn main() {
         locked: None,
         password: String::new(),
         error: None,
+        panel: LayerPanel::new(),
+        layers: Vec::new(),
+        view_buf: Vec::new(),
+        drag_view: false,
     };
     let _ = event_loop.run_app(&mut app);
 }

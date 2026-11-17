@@ -7,7 +7,7 @@
 //!   RAM basta con bajar los presupuestos.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -22,6 +22,8 @@ pub const PREVIEW_PX: f64 = 640.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     pub page: u32,
+    /// Versión de la visibilidad de capas con que se pinta.
+    pub gen: u32,
     /// Bits del zoom (f64) al que se pintó.
     pub zoom: u64,
     pub tx: u32,
@@ -29,9 +31,10 @@ pub struct TileKey {
 }
 
 impl TileKey {
-    pub fn new(page: usize, zoom: f64, tx: u32, ty: u32) -> TileKey {
+    pub fn new(page: usize, gen: u32, zoom: f64, tx: u32, ty: u32) -> TileKey {
         TileKey {
             page: page as u32,
+            gen,
             zoom: zoom.to_bits(),
             tx,
             ty,
@@ -43,8 +46,8 @@ impl TileKey {
 pub enum Job {
     /// Interpretar la página (display list).
     List(usize),
-    /// Vista previa de la página entera a baja resolución.
-    Preview(usize),
+    /// Vista previa de la página entera a baja resolución (página, versión de capas).
+    Preview(usize, u32),
     Tile(TileKey),
 }
 
@@ -138,8 +141,13 @@ impl Default for Budgets {
 
 pub struct Shared {
     pub doc: Document,
-    lists: Mutex<Lru<usize, DisplayList>>,
-    building: Mutex<HashSet<usize>>,
+    /// Display lists por (página, versión de capas).
+    lists: Mutex<Lru<(usize, u32), DisplayList>>,
+    building: Mutex<HashSet<(usize, u32)>>,
+    /// Versión de la visibilidad de capas: cambia cada vez que el usuario
+    /// enciende o apaga una. Lo pintado con versiones anteriores sigue en la
+    /// caché y sirve de respaldo mientras llega lo nuevo.
+    gen: AtomicU32,
     tiles: Mutex<Lru<Job, Bitmap>>,
     queue: Mutex<Queue>,
     cv: Condvar,
@@ -160,7 +168,16 @@ impl Shared {
     }
 
     pub fn has_list(&self, page: usize) -> bool {
-        self.lists.lock().unwrap().contains(&page)
+        self.lists.lock().unwrap().contains(&(page, self.gen()))
+    }
+
+    pub fn gen(&self) -> u32 {
+        self.gen.load(Ordering::Acquire)
+    }
+
+    /// Las capas han cambiado: todo se vuelve a interpretar y pintar.
+    pub fn bump_gen(&self) -> u32 {
+        self.gen.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Sustituye la cola de trabajo (por orden de prioridad).
@@ -177,13 +194,14 @@ impl Shared {
         q.jobs.is_empty() && q.running.is_empty()
     }
 
-    fn list(&self, page: usize) -> Option<Arc<DisplayList>> {
+    fn list(&self, page: usize, gen: u32) -> Option<Arc<DisplayList>> {
         let now = self.frame.load(Ordering::Relaxed);
-        if let Some(l) = self.lists.lock().unwrap().get(&page, now) {
+        let key = (page, gen);
+        if let Some(l) = self.lists.lock().unwrap().get(&key, now) {
             return Some(l);
         }
         // Si otro hilo ya la está construyendo, no duplicamos el trabajo.
-        if !self.building.lock().unwrap().insert(page) {
+        if !self.building.lock().unwrap().insert(key) {
             return None;
         }
         let built = self
@@ -192,27 +210,30 @@ impl Shared {
             .ok()
             .and_then(|p| render::build_display_list(&self.doc, &p).ok())
             .map(Arc::new);
-        if let Some(l) = &built {
+        // Si las capas cambiaron mientras tanto, el resultado ya no vale.
+        if let Some(l) = built.as_ref().filter(|_| self.gen() == gen) {
             let bytes = l.memory_bytes();
-            self.lists
-                .lock()
-                .unwrap()
-                .insert(page, l.clone(), bytes, now);
+            self.lists.lock().unwrap().insert(key, l.clone(), bytes, now);
         }
-        self.building.lock().unwrap().remove(&page);
-        built
+        self.building.lock().unwrap().remove(&key);
+        built.filter(|_| self.gen() == gen)
     }
 
     fn run(&self, job: Job) {
         let now = self.frame.load(Ordering::Relaxed);
-        if matches!(job, Job::Preview(_) | Job::Tile(_)) && self.has_tile(&job) {
+        if matches!(job, Job::Preview(..) | Job::Tile(_)) && self.has_tile(&job) {
             return;
         }
-        let page_idx = match job {
-            Job::List(p) | Job::Preview(p) => p,
-            Job::Tile(k) => k.page as usize,
+        let (page_idx, gen) = match job {
+            Job::List(p) => (p, self.gen()),
+            Job::Preview(p, g) => (p, g),
+            Job::Tile(k) => (k.page as usize, k.gen),
         };
-        let Some(list) = self.list(page_idx) else {
+        // Trabajo de una versión de capas anterior: ya no se necesita.
+        if gen != self.gen() {
+            return;
+        }
+        let Some(list) = self.list(page_idx, gen) else {
             return;
         };
         let Ok(page) = self.doc.page(page_idx) else {
@@ -220,7 +241,7 @@ impl Shared {
         };
         let (zoom, x, y, w, h) = match job {
             Job::List(_) => return,
-            Job::Preview(_) => {
+            Job::Preview(..) => {
                 let (pw, ph) = page.size();
                 let z = PREVIEW_PX / pw.max(ph).max(1.0);
                 let (_, w, h) = render::page_matrix(&page, z);
@@ -259,6 +280,7 @@ impl Engine {
             doc,
             lists: Mutex::new(Lru::new(budgets.lists)),
             building: Mutex::new(HashSet::new()),
+            gen: AtomicU32::new(0),
             tiles: Mutex::new(Lru::new(budgets.tiles)),
             queue: Mutex::new(Queue {
                 jobs: Vec::new(),

@@ -36,13 +36,16 @@ python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
 cargo test
 target/release/visor fichero.pdf
 cargo run --release -p visor-core --example headless -- fichero.pdf samples/visor
+cargo run --release -p visor-core --example capas -- plano.pdf samples/capas
 ```
 
 ### Visor
 
 Rueda: desplazar · Ctrl+rueda o pellizco: zoom hacia el cursor · arrastrar:
 mover · número + Intro: ir a página · Ctrl+0 página entera · Ctrl+1 tamaño
-real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
+real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
+L: panel de capas (se abre solo en los planos con capas; clic para encender
+o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista).
 
 ## Principios de rendimiento
 
@@ -88,7 +91,10 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana.
       rectangulares sin máscara, trazos finos sin uniones invisibles.
 - [ ] **Fase 1c (resto):** índice espacial de la display list, nivel de
       detalle para planos muy alejados, composición en GPU, gestos táctiles,
-      barra de herramientas, miniaturas y panel de capas.
+      barra de herramientas y miniaturas.
+- [x] **Panel de capas:** lista con casillas dibujada con nuestro propio
+      motor de fuentes; al cambiar una capa se sigue viendo la imagen
+      anterior hasta que llega la nueva (sin parpadeos).
 - [ ] **Fase 2:** texto (extracción, selección, búsqueda).
 - [ ] **Fase 3:** edición de texto y guardado incremental.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

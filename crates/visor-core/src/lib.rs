@@ -11,3 +11,4 @@ pub mod viewer;
 
 pub use motor;
 pub use viewer::Viewer;
+pub mod ui;

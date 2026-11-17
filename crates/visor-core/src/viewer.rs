@@ -49,6 +49,9 @@ pub struct Viewer {
     touched: bool,
     /// En el último fotograma todo lo visible estaba nítido.
     sharp: bool,
+    /// Versión de capas anterior: sus imágenes se muestran mientras llegan
+    /// las nuevas tras encender o apagar una capa.
+    old_gen: Option<u32>,
 }
 
 impl Viewer {
@@ -106,12 +109,40 @@ impl Viewer {
             fitted: false,
             touched: false,
             sharp: false,
+            old_gen: None,
         })
     }
 
     /// true si en el último fotograma todo lo visible estaba nítido.
     pub fn sharp(&self) -> bool {
         self.sharp && self.zoom_changed.is_none()
+    }
+
+    /// Capas del documento con su visibilidad actual.
+    pub fn layers(&self) -> Vec<motor::Layer> {
+        self.engine.shared.doc.layers()
+    }
+
+    /// Enciende o apaga una capa.
+    pub fn set_layer_visible(&mut self, id: motor::ObjRef, visible: bool) {
+        self.set_layers(&[(id, visible)]);
+    }
+
+    /// Enciende o apaga varias capas de una vez (un solo repintado).
+    pub fn set_layers(&mut self, changes: &[(motor::ObjRef, bool)]) {
+        if changes.is_empty() {
+            return;
+        }
+        let shared = &self.engine.shared;
+        for &(id, v) in changes {
+            shared.doc.set_layer_visible(id, v);
+        }
+        // Si lo visible no estaba completo, el mejor respaldo sigue siendo el viejo.
+        if self.old_gen.is_none() || self.sharp {
+            self.old_gen = Some(shared.gen());
+        }
+        shared.bump_gen();
+        self.sharp = false;
     }
 
     /// true si no queda trabajo pendiente en segundo plano.
@@ -281,6 +312,8 @@ impl Viewer {
         }
 
         fb.fill(BACKGROUND);
+        let gen = shared.gen();
+        let old = self.old_gen;
         let (fw, fh) = (w as usize, h as usize);
         let z = self.zoom;
         let mut want_preview = Vec::new();
@@ -312,10 +345,15 @@ impl Viewer {
                 fill_rect(fb, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
 
                 // 2. Vista previa.
-                let pj = Job::Preview(i);
+                let pj = Job::Preview(i, gen);
                 match shared.tile(&pj) {
                     Some(b) => blit(fb, fw, fh, &b, sx, sy, z / b.zoom),
-                    None => want_preview.push(pj),
+                    None => {
+                        if let Some(b) = old.and_then(|g| shared.tile(&Job::Preview(i, g))) {
+                            blit(fb, fw, fh, &b, sx, sy, z / b.zoom);
+                        }
+                        want_preview.push(pj)
+                    }
                 }
 
                 // 3 y 4. Mosaicos (zoom anterior como respaldo, luego el actual).
@@ -343,12 +381,19 @@ impl Viewer {
                         (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
                     for ty in ty0..ty1 {
                         for tx in tx0..tx1 {
-                            let job = Job::Tile(TileKey::new(i, lz, tx, ty));
+                            let job = Job::Tile(TileKey::new(i, gen, lz, tx, ty));
                             let ox = sx + tx as f64 * step;
                             let oy = sy + ty as f64 * step;
                             match shared.tile(&job) {
                                 Some(b) => blit(fb, fw, fh, &b, ox, oy, s),
                                 None if request => {
+                                    // Mientras llega, lo pintado antes del cambio de capas.
+                                    let stale = old.and_then(|g| {
+                                        shared.tile(&Job::Tile(TileKey::new(i, g, lz, tx, ty)))
+                                    });
+                                    if let Some(b) = stale {
+                                        blit(fb, fw, fh, &b, ox, oy, s);
+                                    }
                                     let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
                                     want_tiles.push((d, job));
                                 }
@@ -364,6 +409,9 @@ impl Viewer {
             want_tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let visible_done = want_preview.is_empty() && want_tiles.is_empty();
             self.sharp = visible_done;
+            if visible_done {
+                self.old_gen = None;
+            }
             let mut jobs = want_preview;
             jobs.extend(want_tiles.into_iter().map(|(_, j)| j));
             let n = self.layout.len();
@@ -380,8 +428,8 @@ impl Viewer {
                 }
             }
             for &i in prefetch.iter().take(2) {
-                if i < n && !shared.has_tile(&Job::Preview(i)) {
-                    jobs.push(Job::Preview(i));
+                if i < n && !shared.has_tile(&Job::Preview(i, gen)) {
+                    jobs.push(Job::Preview(i, gen));
                 }
             }
             shared.set_jobs(jobs);
