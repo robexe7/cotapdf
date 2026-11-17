@@ -66,6 +66,8 @@ pub struct Viewer {
     history: Vec<Arc<Vec<u8>>>,
     /// Hay cambios sin guardar.
     dirty: bool,
+    /// Páginas cuyas miniaturas se ven (para pedirlas en segundo plano).
+    thumbs_wanted: Option<(usize, usize)>,
 }
 
 /// Ediciones que se pueden deshacer.
@@ -142,6 +144,7 @@ impl Viewer {
             selection: None,
             history: Vec::new(),
             dirty: false,
+            thumbs_wanted: None,
         })
     }
 
@@ -635,6 +638,37 @@ impl Viewer {
         Ok(())
     }
 
+    // ------------------------------------------------------------------
+    // Miniaturas
+    // ------------------------------------------------------------------
+
+    /// Vista previa de una página para su miniatura (si ya está calculada).
+    pub fn thumbnail(&self, i: usize) -> Option<Arc<Bitmap>> {
+        let sh = &self.engine.shared;
+        sh.tile(&Job::Preview(i, sh.gen()))
+            .or_else(|| self.old_gen.and_then(|g| sh.tile(&Job::Preview(i, g))))
+    }
+
+    /// Las miniaturas de [a, b] se están viendo: se piden con poca prioridad.
+    pub fn want_thumbnails(&mut self, a: usize, b: usize) {
+        self.thumbs_wanted = Some((a, b));
+    }
+
+    /// Alto / ancho de la página `i` (para dibujar su miniatura).
+    pub fn page_aspect(&self, i: usize) -> f32 {
+        let (_, _, w, h) = self.layout.rect(i);
+        if w > 0.0 {
+            (h / w) as f32
+        } else {
+            1.4
+        }
+    }
+
+    /// ¿Tiene el documento capas?
+    pub fn has_layers(&self) -> bool {
+        !self.engine.shared.doc.layers().is_empty()
+    }
+
     /// ¿Usa capas la página que se está viendo? (en muchos planos solo
     /// algunas hojas conservan las capas de AutoCAD).
     pub fn current_page_uses_layers(&mut self) -> bool {
@@ -967,6 +1001,14 @@ impl Viewer {
             for &i in prefetch.iter().take(2) {
                 if i < n && !shared.has_tile(&Job::Preview(i, gen)) {
                     jobs.push(Job::Preview(i, gen));
+                }
+            }
+            // Miniaturas visibles, después de lo que se ve en grande.
+            if let Some((a, b)) = self.thumbs_wanted {
+                for i in a..=b.min(n.saturating_sub(1)) {
+                    if !shared.has_tile(&Job::Preview(i, gen)) {
+                        jobs.push(Job::Preview(i, gen));
+                    }
                 }
             }
             shared.set_jobs(jobs);

@@ -99,8 +99,10 @@ cambios sin guardar).
       previa y zoom anterior) para que el zoom nunca se pare, recortes
       rectangulares sin máscara, trazos finos sin uniones invisibles.
 - [ ] **Fase 1c (resto):** índice espacial de la display list, nivel de
-      detalle para planos muy alejados, composición en GPU, gestos táctiles,
-      barra de herramientas y miniaturas.
+      detalle para planos muy alejados, composición en GPU, gestos táctiles.
+- [x] **Interfaz:** barra de herramientas con iconos propios y ayudas
+      (abrir, guardar, deshacer, páginas, zoom, ajustar, buscar, capas) y
+      panel de miniaturas (clic para ir a la página; sigue a la actual).
 - [x] **Panel de capas:** lista con casillas dibujada con nuestro propio
       motor de fuentes; al cambiar una capa se sigue viendo la imagen
       anterior hasta que llega la nueva (sin parpadeos).

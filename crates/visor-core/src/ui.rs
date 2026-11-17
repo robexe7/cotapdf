@@ -760,3 +760,561 @@ pub fn draw_inline_editor(
         TEXT,
     );
 }
+
+// ----------------------------------------------------------------------
+// Barra de herramientas
+// ----------------------------------------------------------------------
+
+/// Botones de la barra de herramientas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Thumbs,
+    Open,
+    Save,
+    Undo,
+    PrevPage,
+    PageField,
+    NextPage,
+    ZoomOut,
+    ZoomIn,
+    FitPage,
+    FitWidth,
+    Search,
+    Layers,
+}
+
+impl Tool {
+    fn tip(self) -> &'static str {
+        match self {
+            Tool::Thumbs => "Miniaturas de las páginas",
+            Tool::Open => "Abrir… (Ctrl+O)",
+            Tool::Save => "Guardar (Ctrl+S)",
+            Tool::Undo => "Deshacer (Ctrl+Z)",
+            Tool::PrevPage => "Página anterior (RePág)",
+            Tool::PageField => "Ir a una página: escribe el número y pulsa Intro",
+            Tool::NextPage => "Página siguiente (AvPág)",
+            Tool::ZoomOut => "Alejar (Ctrl + −)",
+            Tool::ZoomIn => "Acercar (Ctrl + +)",
+            Tool::FitPage => "Página entera (Ctrl+0)",
+            Tool::FitWidth => "Ancho de página (Ctrl+2)",
+            Tool::Search => "Buscar (Ctrl+F)",
+            Tool::Layers => "Capas (L)",
+        }
+    }
+}
+
+/// Lo que la barra necesita saber para dibujarse.
+pub struct ToolbarState {
+    pub has_doc: bool,
+    pub page: usize,
+    pub pages: usize,
+    pub zoom_pct: f64,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub has_layers: bool,
+    pub thumbs_on: bool,
+    pub layers_on: bool,
+    pub search_on: bool,
+    /// Número de página que se está escribiendo (si se está escribiendo).
+    pub goto: Option<String>,
+}
+
+/// Barra ya dibujada: dónde quedó cada botón.
+pub struct Toolbar {
+    items: Vec<(Tool, IRect, bool)>,
+}
+
+impl Toolbar {
+    pub fn height(scale: f32) -> u32 {
+        (44.0 * scale) as u32
+    }
+
+    /// Botón bajo el ratón (solo si está activo).
+    pub fn hit(&self, x: f64, y: f64) -> Option<Tool> {
+        let (x, y) = (x as i32, y as i32);
+        self.items
+            .iter()
+            .find(|(_, r, on)| *on && x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(t, _, _)| *t)
+    }
+
+    fn item_at(&self, x: f64, y: f64) -> Option<&(Tool, IRect, bool)> {
+        let (x, y) = (x as i32, y as i32);
+        self.items
+            .iter()
+            .find(|(_, r, _)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+    }
+}
+
+const BAR: u32 = 0x232428;
+const BAR_EDGE: u32 = 0x161719;
+
+/// Rectángulo hueco.
+fn frame(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, c: u32) {
+    let t = t.max(1.0);
+    cv.fill(x0 as i32, y0 as i32, x1 as i32, (y0 + t) as i32, c);
+    cv.fill(x0 as i32, (y1 - t) as i32, x1 as i32, y1 as i32, c);
+    cv.fill(x0 as i32, y0 as i32, (x0 + t) as i32, y1 as i32, c);
+    cv.fill((x1 - t) as i32, y0 as i32, x1 as i32, y1 as i32, c);
+}
+
+/// Contorno de un círculo (o arco) como polígono.
+fn arc(cx: f32, cy: f32, r: f32, a0: f32, a1: f32, n: usize) -> Vec<(f32, f32)> {
+    (0..=n)
+        .map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect()
+}
+
+/// Banda de un arco (anillo parcial) de grosor `t`.
+fn arc_band(cx: f32, cy: f32, r: f32, t: f32, a0: f32, a1: f32) -> Vec<(f32, f32)> {
+    let mut p = arc(cx, cy, r + t / 2.0, a0, a1, 24);
+    let mut inner = arc(cx, cy, r - t / 2.0, a0, a1, 24);
+    inner.reverse();
+    p.extend(inner);
+    p
+}
+
+/// Dibuja el icono de una herramienta centrado en (cx, cy); `s` = medio lado.
+fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (s / 6.0).max(1.2);
+    match tool {
+        Tool::Thumbs => {
+            frame(cv, cx - s, cy - s * 0.8, cx + s, cy + s * 0.8, t, c);
+            cv.fill((cx - s) as i32, (cy - s * 0.8) as i32, (cx - s * 0.25) as i32, (cy + s * 0.8) as i32, c);
+        }
+        Tool::Open => {
+            // Carpeta: pestaña y cuerpo.
+            cv.poly(
+                &[
+                    (cx - s, cy - s * 0.7),
+                    (cx - s * 0.25, cy - s * 0.7),
+                    (cx, cy - s * 0.4),
+                    (cx + s, cy - s * 0.4),
+                    (cx + s, cy + s * 0.75),
+                    (cx - s, cy + s * 0.75),
+                ],
+                c,
+            );
+            cv.fill(
+                (cx - s + t) as i32,
+                (cy - s * 0.15) as i32,
+                (cx + s - t) as i32,
+                (cy - s * 0.15 + t) as i32,
+                BAR,
+            );
+        }
+        Tool::Save => {
+            frame(cv, cx - s * 0.85, cy - s * 0.85, cx + s * 0.85, cy + s * 0.85, t, c);
+            cv.fill((cx - s * 0.45) as i32, (cy - s * 0.85) as i32, (cx + s * 0.4) as i32, (cy - s * 0.2) as i32, c);
+            frame(cv, cx - s * 0.5, cy + s * 0.15, cx + s * 0.5, cy + s * 0.85, t, c);
+        }
+        Tool::Undo => {
+            // Flecha curva hacia la izquierda.
+            let r = s * 0.62;
+            cv.poly(&arc_band(cx + s * 0.1, cy + s * 0.15, r, t * 1.3, -2.6, 1.3), c);
+            let (ax, ay) = (cx + s * 0.1 + r * (-2.6f32).cos(), cy + s * 0.15 + r * (-2.6f32).sin());
+            cv.poly(&[(ax - s * 0.55, ay + s * 0.05), (ax + s * 0.35, ay - s * 0.45), (ax + s * 0.25, ay + s * 0.5)], c);
+        }
+        Tool::PrevPage => cv.poly(&[(cx - s * 0.7, cy + s * 0.4), (cx + s * 0.7, cy + s * 0.4), (cx, cy - s * 0.5)], c),
+        Tool::NextPage => cv.poly(&[(cx - s * 0.7, cy - s * 0.4), (cx + s * 0.7, cy - s * 0.4), (cx, cy + s * 0.5)], c),
+        Tool::ZoomOut | Tool::ZoomIn => {
+            cv.fill((cx - s * 0.75) as i32, (cy - t / 2.0) as i32, (cx + s * 0.75) as i32, (cy + t / 2.0).ceil() as i32, c);
+            if tool == Tool::ZoomIn {
+                cv.fill((cx - t / 2.0) as i32, (cy - s * 0.75) as i32, (cx + t / 2.0).ceil() as i32, (cy + s * 0.75) as i32, c);
+            }
+        }
+        Tool::FitPage => {
+            frame(cv, cx - s * 0.6, cy - s * 0.85, cx + s * 0.6, cy + s * 0.85, t, c);
+            cv.fill((cx - s * 0.3) as i32, (cy - s * 0.35) as i32, (cx + s * 0.3) as i32, (cy - s * 0.35 + t) as i32, c);
+            cv.fill((cx - s * 0.3) as i32, (cy + s * 0.05) as i32, (cx + s * 0.3) as i32, (cy + s * 0.05 + t) as i32, c);
+        }
+        Tool::FitWidth => {
+            cv.fill((cx - s) as i32, (cy - s * 0.7) as i32, (cx - s + t) as i32, (cy + s * 0.7) as i32, c);
+            cv.fill((cx + s - t) as i32, (cy - s * 0.7) as i32, (cx + s) as i32, (cy + s * 0.7) as i32, c);
+            cv.fill((cx - s * 0.5) as i32, (cy - t / 2.0) as i32, (cx + s * 0.5) as i32, (cy + t / 2.0).ceil() as i32, c);
+            cv.poly(&[(cx - s * 0.75, cy), (cx - s * 0.35, cy - s * 0.35), (cx - s * 0.35, cy + s * 0.35)], c);
+            cv.poly(&[(cx + s * 0.75, cy), (cx + s * 0.35, cy - s * 0.35), (cx + s * 0.35, cy + s * 0.35)], c);
+        }
+        Tool::Search => {
+            let r = s * 0.5;
+            cv.poly(&arc_band(cx - s * 0.15, cy - s * 0.15, r, t * 1.2, 0.0, std::f32::consts::TAU), c);
+            let d = std::f32::consts::FRAC_1_SQRT_2;
+            let (hx, hy) = (cx - s * 0.15 + r * d, cy - s * 0.15 + r * d);
+            cv.poly(
+                &[
+                    (hx - t * 0.6, hy + t * 0.6),
+                    (hx + t * 0.6, hy - t * 0.6),
+                    (cx + s * 0.85 + t * 0.6, cy + s * 0.85 - t * 0.6),
+                    (cx + s * 0.85 - t * 0.6, cy + s * 0.85 + t * 0.6),
+                ],
+                c,
+            );
+        }
+        Tool::Layers => {
+            for (k, dy) in [(0, -0.45f32), (1, 0.0), (2, 0.45)] {
+                let col = if k == 0 { c } else { c };
+                let y = cy + dy * s;
+                cv.poly(
+                    &[(cx - s * 0.9, y), (cx, y - s * 0.35), (cx + s * 0.9, y), (cx, y + s * 0.35)],
+                    col,
+                );
+                if k < 2 {
+                    // Separación entre capas.
+                    cv.poly(
+                        &[
+                            (cx - s * 0.9, y + s * 0.22),
+                            (cx, y + s * 0.57),
+                            (cx + s * 0.9, y + s * 0.22),
+                            (cx + s * 0.9, y + s * 0.3),
+                            (cx, y + s * 0.65),
+                            (cx - s * 0.9, y + s * 0.3),
+                        ],
+                        BAR,
+                    );
+                }
+            }
+        }
+        Tool::PageField => {}
+    }
+}
+
+/// Dibuja la barra de herramientas (ancho de `cv`, alto `Toolbar::height`).
+/// Si el ratón está sobre un botón, dibuja también su ayuda debajo.
+pub fn draw_toolbar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    st: &ToolbarState,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> Toolbar {
+    let h = Toolbar::height(scale) as i32;
+    let w = cv.w as i32;
+    cv.fill(0, 0, w, h, BAR);
+    cv.fill(0, h - 1, w, h, BAR_EDGE);
+    let bw = (38.0 * scale) as i32;
+    let bh = (32.0 * scale) as i32;
+    let y0 = (h - bh) / 2;
+    let gap = (10.0 * scale) as i32;
+    let s = 8.5 * scale;
+    let mut items: Vec<(Tool, IRect, bool)> = Vec::new();
+    let mut x = (6.0 * scale) as i32;
+    let d = st.has_doc;
+    let sep = |x: &mut i32, cv: &mut Canvas| {
+        *x += gap / 2;
+        cv.fill(*x, y0 + bh / 5, *x + (1.0 * scale).max(1.0) as i32, y0 + bh - bh / 5, 0x3A3C42);
+        *x += gap / 2;
+    };
+    let mut push = |x: &mut i32, t: Tool, on: bool, wid: i32| {
+        items.push((t, (*x, y0, *x + wid, y0 + bh), on));
+        *x += wid;
+    };
+    push(&mut x, Tool::Thumbs, d, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::Open, true, bw);
+    push(&mut x, Tool::Save, d && st.dirty, bw);
+    push(&mut x, Tool::Undo, d && st.can_undo, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::PrevPage, d && st.page > 0, bw);
+    let field_w = (92.0 * scale) as i32;
+    push(&mut x, Tool::PageField, d, field_w);
+    push(&mut x, Tool::NextPage, d && st.page + 1 < st.pages, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::ZoomOut, d, bw);
+    let zoom_w = (58.0 * scale) as i32;
+    let zoom_x = x;
+    x += zoom_w;
+    push(&mut x, Tool::ZoomIn, d, bw);
+    push(&mut x, Tool::FitPage, d, bw);
+    push(&mut x, Tool::FitWidth, d, bw);
+    // A la derecha: buscar y capas.
+    let mut rx = w - (6.0 * scale) as i32 - bw;
+    items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
+    rx -= bw;
+    items.push((Tool::Search, (rx, y0, rx + bw, y0 + bh), d));
+
+    let hover = mouse.and_then(|(mx, my)| {
+        let (mx, my) = (mx as i32, my as i32);
+        items
+            .iter()
+            .find(|(_, r, _)| mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3)
+            .map(|(t, _, on)| (*t, *on))
+    });
+    for (t, r, on) in &items {
+        let active = match t {
+            Tool::Thumbs => st.thumbs_on,
+            Tool::Layers => st.layers_on,
+            Tool::Search => st.search_on,
+            _ => false,
+        };
+        let over = hover == Some((*t, true)) && *on;
+        if *t == Tool::PageField {
+            // Campo "12 / 247" (o lo que se está escribiendo).
+            let fx0 = r.0 + (4.0 * scale) as i32;
+            let fx1 = r.2 - (4.0 * scale) as i32;
+            let editing = st.goto.is_some();
+            cv.fill(fx0, r.1 + 3, fx1, r.3 - 3, if editing { 0xFFFFFF } else { 0x2E3035 });
+            if !editing {
+                frame(cv, fx0 as f32, (r.1 + 3) as f32, fx1 as f32, (r.3 - 3) as f32, 1.0, if over { 0x6A6E76 } else { 0x3F4248 });
+            }
+            let label = match &st.goto {
+                Some(g) => format!("{g}|"),
+                None if d => format!("{} / {}", st.page + 1, st.pages),
+                None => "—".into(),
+            };
+            let size = 13.0 * scale;
+            let lw = text.width(&label, size);
+            let base = (r.1 + r.3) as f32 / 2.0 + size * 0.36;
+            text.draw(
+                cv,
+                (fx0 + fx1) as f32 / 2.0 - lw / 2.0,
+                base,
+                &label,
+                size,
+                if editing { 0x111111 } else { TEXT },
+            );
+            continue;
+        }
+        if active {
+            cv.fill(r.0 + 2, r.1, r.2 - 2, r.3, 0x37475F);
+        } else if over {
+            cv.fill(r.0 + 2, r.1, r.2 - 2, r.3, 0x3A3D43);
+        }
+        let col = if !on {
+            0x5C5F66
+        } else if active {
+            0x9CC2FF
+        } else {
+            TEXT
+        };
+        let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+        icon(cv, *t, cx, cy, s, col);
+        if *t == Tool::Save && st.dirty {
+            // Punto de "cambios sin guardar".
+            let dd = (4.0 * scale) as i32;
+            cv.fill(r.2 - dd * 2 - 2, r.1 + 3, r.2 - dd - 2, r.1 + 3 + dd, 0xFFB020);
+        }
+    }
+    // Zoom en porcentaje.
+    if d {
+        let label = format!("{:.0}%", st.zoom_pct);
+        let size = 13.0 * scale;
+        let lw = text.width(&label, size);
+        let base = (y0 + y0 + bh) as f32 / 2.0 + size * 0.36;
+        text.draw(cv, zoom_x as f32 + (zoom_w as f32 - lw) / 2.0, base, &label, size, TEXT);
+    }
+    // Ayuda del botón bajo el ratón.
+    if let Some((t, _)) = hover {
+        let bar = Toolbar { items: items.clone() };
+        if let Some((_, r, _)) = bar.item_at(mouse.unwrap().0, mouse.unwrap().1) {
+            let tip = t.tip();
+            let size = 12.0 * scale;
+            let tw = text.width(tip, size) as i32 + (16.0 * scale) as i32;
+            let th = (24.0 * scale) as i32;
+            let tx = ((r.0 + r.2) / 2 - tw / 2).clamp(4, (w - tw - 4).max(4));
+            let ty = h + (6.0 * scale) as i32;
+            cv.fill(tx, ty, tx + tw, ty + th, 0x101113);
+            text.draw(
+                cv,
+                tx as f32 + 8.0 * scale,
+                ty as f32 + th as f32 / 2.0 + size * 0.36,
+                tip,
+                size,
+                0xF0F0F0,
+            );
+        }
+    }
+    Toolbar { items }
+}
+
+// ----------------------------------------------------------------------
+// Miniaturas
+// ----------------------------------------------------------------------
+
+/// Panel de miniaturas de las páginas, a la izquierda.
+pub struct Thumbs {
+    pub open: bool,
+    scroll: f32,
+    /// Página actual en el último dibujo (para seguirla al cambiar).
+    last_current: Option<usize>,
+    /// Miniaturas ya reducidas: (página, puntero de la vista previa, ancho) → píxeles.
+    cache: HashMap<(usize, usize, u32), Arc<(u32, u32, Vec<u32>)>>,
+}
+
+impl Default for Thumbs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Thumbs {
+    pub fn new() -> Thumbs {
+        Thumbs {
+            open: false,
+            scroll: 0.0,
+            last_current: None,
+            cache: HashMap::new(),
+        }
+    }
+
+    pub fn width(&self, scale: f32) -> u32 {
+        if self.open {
+            (190.0 * scale) as u32
+        } else {
+            0
+        }
+    }
+
+    /// Posición vertical de cada miniatura: (inicio, alto de la imagen).
+    fn layout(n: usize, aspect: &dyn Fn(usize) -> f32, w: f32, scale: f32) -> (Vec<(f32, f32)>, f32) {
+        let pad = 16.0 * scale;
+        let label = 22.0 * scale;
+        let tw = w - 2.0 * pad;
+        let mut y = pad;
+        let mut v = Vec::with_capacity(n);
+        for i in 0..n {
+            let th = (tw * aspect(i)).clamp(tw * 0.3, tw * 1.8);
+            v.push((y, th));
+            y += th + label + 8.0 * scale;
+        }
+        (v, y + pad)
+    }
+
+    pub fn wheel(&mut self, dy: f32) {
+        self.scroll = (self.scroll - dy).max(0.0);
+    }
+
+    /// Página bajo un clic (coordenadas relativas al panel).
+    pub fn click(&self, x: f32, y: f32, n: usize, aspect: &dyn Fn(usize) -> f32, w: f32, scale: f32) -> Option<usize> {
+        let (pos, _) = Self::layout(n, aspect, w, scale);
+        let yy = y + self.scroll;
+        let pad = 16.0 * scale;
+        if x < pad * 0.5 || x > w - pad * 0.5 {
+            return None;
+        }
+        pos.iter()
+            .position(|&(top, th)| yy >= top - 4.0 && yy <= top + th + 22.0 * scale)
+    }
+
+    /// Dibuja el panel en `cv` (que es solo el panel). `get` da la vista
+    /// previa de una página si ya está. Devuelve las páginas visibles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        cv: &mut Canvas,
+        text: &mut Text,
+        n: usize,
+        current: usize,
+        aspect: &dyn Fn(usize) -> f32,
+        get: &dyn Fn(usize) -> Option<Arc<crate::engine::Bitmap>>,
+        mouse: Option<(f32, f32)>,
+        scale: f32,
+    ) -> (usize, usize) {
+        let (w, h) = (cv.w as f32, cv.h as f32);
+        cv.fill(0, 0, cv.w as i32, cv.h as i32, BG);
+        cv.fill(cv.w as i32 - (1.0 * scale).max(1.0) as i32, 0, cv.w as i32, cv.h as i32, EDGE);
+        if n == 0 {
+            return (0, 0);
+        }
+        let (pos, total) = Self::layout(n, aspect, w, scale);
+        // Seguir la página actual cuando cambia (al desplazar el documento).
+        if self.last_current != Some(current) {
+            self.last_current = Some(current);
+            let (top, th) = pos[current.min(n - 1)];
+            if top < self.scroll + 8.0 || top + th + 30.0 * scale > self.scroll + h {
+                self.scroll = top - h / 3.0;
+            }
+        }
+        self.scroll = self.scroll.clamp(0.0, (total - h).max(0.0));
+        let pad = 16.0 * scale;
+        let tw = w - 2.0 * pad;
+        let first = pos.partition_point(|&(top, th)| top + th + 30.0 * scale < self.scroll);
+        let mut last = first;
+        let hover = mouse.and_then(|(mx, my)| self.click(mx, my, n, aspect, w, scale));
+        for (i, &(top, th)) in pos.iter().enumerate().skip(first) {
+            let y = top - self.scroll;
+            if y > h {
+                break;
+            }
+            last = i;
+            let (x0, y0) = (pad, y);
+            // Marco: actual en azul, bajo el ratón en gris claro.
+            let b = (3.0 * scale).max(2.0);
+            if i == current {
+                cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, ACCENT);
+            } else if hover == Some(i) {
+                cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, 0x6A6E76);
+            }
+            cv.fill(x0 as i32, y0 as i32, (x0 + tw) as i32, (y0 + th) as i32, 0xFFFFFF);
+            if let Some(bmp) = get(i) {
+                let dw = tw.round() as u32;
+                let dh = th.round() as u32;
+                let key = (i, Arc::as_ptr(&bmp) as usize, dw);
+                let img = self
+                    .cache
+                    .entry(key)
+                    .or_insert_with(|| Arc::new((dw, dh, downscale(&bmp, dw, dh))))
+                    .clone();
+                let (iw, ih, px) = (&img.0, &img.1, &img.2);
+                for yy in 0..*ih {
+                    let sy = y0 as i32 + yy as i32;
+                    if sy < 0 || sy >= cv.h as i32 {
+                        continue;
+                    }
+                    let row = &px[(yy * iw) as usize..((yy + 1) * iw) as usize];
+                    let dx0 = x0 as usize;
+                    let len = (*iw as usize).min(cv.w.saturating_sub(dx0));
+                    let o = sy as usize * cv.w + dx0;
+                    cv.px[o..o + len].copy_from_slice(&row[..len]);
+                }
+            }
+            // Número de página.
+            let label = (i + 1).to_string();
+            let size = 12.0 * scale;
+            let lw = text.width(&label, size);
+            text.draw(
+                cv,
+                x0 + tw / 2.0 - lw / 2.0,
+                y0 + th + 16.0 * scale,
+                &label,
+                size,
+                if i == current { TEXT } else { DIM },
+            );
+        }
+        // Que la caché no crezca sin límite.
+        if self.cache.len() > 400 {
+            self.cache.clear();
+        }
+        (first, last)
+    }
+}
+
+/// Reduce una vista previa a `w`×`h` promediando (se lee bien el contenido).
+fn downscale(b: &crate::engine::Bitmap, w: u32, h: u32) -> Vec<u32> {
+    let (bw, bh) = (b.w.max(1), b.h.max(1));
+    let mut out = vec![0xFFFFFFu32; (w * h) as usize];
+    for y in 0..h {
+        let sy0 = y * bh / h;
+        let sy1 = ((y + 1) * bh / h).max(sy0 + 1).min(bh);
+        for x in 0..w {
+            let sx0 = x * bw / w;
+            let sx1 = ((x + 1) * bw / w).max(sx0 + 1).min(bw);
+            let (mut r, mut g, mut bb, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let c = b.px[(sy * bw + sx) as usize];
+                    r += c >> 16 & 0xFF;
+                    g += c >> 8 & 0xFF;
+                    bb += c & 0xFF;
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                out[(y * w + x) as usize] = (r / n) << 16 | (g / n) << 8 | (bb / n);
+            }
+        }
+    }
+    out
+}

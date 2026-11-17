@@ -19,8 +19,9 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_inline_editor, draw_input_bar, draw_search_bar, group_layers, ActionBar, BarButton,
-    BarHits, Canvas, LayerPanel, LayerRow, PanelAction, SelAction, Text,
+    draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
+    BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, SelAction, Text, Thumbs, Tool,
+    Toolbar, ToolbarState,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -73,6 +74,22 @@ struct App {
     action_bar: Option<ActionBar>,
     /// Barra de búsqueda o edición de arriba (con sus botones).
     top_bar: Option<BarHits>,
+    /// Barra de herramientas (dónde quedó cada botón) y miniaturas.
+    toolbar: Option<Toolbar>,
+    thumbs: Thumbs,
+    /// Escribiendo un número de página en el campo de la barra.
+    goto_focus: bool,
+}
+
+/// Zonas de la ventana: barra arriba, miniaturas a la izquierda, capas a la
+/// derecha y el documento en medio.
+#[derive(Clone, Copy)]
+struct Zones {
+    left: u32,
+    top: u32,
+    vw: u32,
+    vh: u32,
+    pw: u32,
 }
 
 impl App {
@@ -160,21 +177,120 @@ impl App {
         self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0)
     }
 
-    /// Ancho de la zona del documento (la ventana menos el panel).
+    fn zones(&self) -> Zones {
+        let (w, h) = self
+            .window
+            .as_ref()
+            .map(|w| (w.inner_size().width.max(1), w.inner_size().height.max(1)))
+            .unwrap_or((1, 1));
+        let scale = self.scale();
+        let top = Toolbar::height(scale).min(h - 1);
+        let left = if self.viewer.is_some() {
+            self.thumbs.width(scale).min(w / 3)
+        } else {
+            0
+        };
+        let pw = self.panel.width(scale).min(w / 2);
+        Zones {
+            left,
+            top,
+            vw: w.saturating_sub(left + pw).max(1),
+            vh: (h - top).max(1),
+            pw,
+        }
+    }
+
+    /// Ratón en coordenadas de la zona del documento.
+    fn local(&self) -> (f64, f64) {
+        let z = self.zones();
+        (self.mouse.x - z.left as f64, self.mouse.y - z.top as f64)
+    }
+
+    fn in_view(&self) -> bool {
+        let z = self.zones();
+        let (x, y) = self.local();
+        x >= 0.0 && y >= 0.0 && x < z.vw as f64 && y < z.vh as f64
+    }
+
+    /// Borde izquierdo del panel de capas.
     fn view_width(&self) -> f64 {
-        let w = self.window.as_ref().map(|w| w.inner_size().width).unwrap_or(1);
-        w.saturating_sub(self.panel.width(self.scale())) as f64
+        let z = self.zones();
+        (z.left + z.vw) as f64
     }
 
     /// ¿Está el ratón sobre el panel de capas?
     fn over_panel(&self) -> bool {
-        self.panel.open && self.mouse.x >= self.view_width()
+        self.panel.open && self.mouse.x >= self.view_width() && self.mouse.y >= self.zones().top as f64
+    }
+
+    fn over_thumbs(&self) -> bool {
+        let z = self.zones();
+        self.thumbs.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    /// Acción de un botón de la barra de herramientas.
+    fn tool(&mut self, t: Tool) {
+        match t {
+            Tool::Thumbs => self.thumbs.open = !self.thumbs.open,
+            Tool::Open => {
+                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
+                    self.open(p);
+                }
+            }
+            Tool::Save => self.save(),
+            Tool::Undo => {
+                if let Some(v) = &mut self.viewer {
+                    let msg = match v.undo() {
+                        Ok(()) => "Deshecho".to_string(),
+                        Err(e) => format!("No se pudo deshacer: {e}"),
+                    };
+                    *self.status.lock().unwrap() = Some(msg);
+                }
+            }
+            Tool::PrevPage | Tool::NextPage => {
+                if let Some(v) = &mut self.viewer {
+                    let p = v.current_page();
+                    let to = if t == Tool::NextPage { p + 1 } else { p.saturating_sub(1) };
+                    v.goto_page(to);
+                }
+            }
+            Tool::PageField => {
+                self.goto_focus = true;
+                self.goto.clear();
+            }
+            Tool::ZoomOut => self.zoom_center(0.8),
+            Tool::ZoomIn => self.zoom_center(1.25),
+            Tool::FitPage => {
+                if let Some(v) = &mut self.viewer {
+                    v.fit_page();
+                }
+            }
+            Tool::FitWidth => {
+                if let Some(v) = &mut self.viewer {
+                    v.fit_width();
+                }
+            }
+            Tool::Search => {
+                if self.search_open {
+                    self.search_open = false;
+                    self.query.clear();
+                    if let Some(v) = &mut self.viewer {
+                        v.clear_search();
+                    }
+                } else {
+                    self.search_open = true;
+                }
+            }
+            Tool::Layers => self.toggle_panel(),
+        }
+        self.redraw();
     }
 
     fn panel_click(&mut self) {
         let scale = self.scale();
         let pw = self.panel.width(scale) as f32;
-        let (x, y) = ((self.mouse.x - self.view_width()) as f32, self.mouse.y as f32);
+        let top = self.zones().top as f64;
+        let (x, y) = ((self.mouse.x - self.view_width()) as f32, (self.mouse.y - top) as f32);
         let Some(action) = self.panel.click(x, y, &self.layers, pw, scale) else {
             return;
         };
@@ -199,11 +315,9 @@ impl App {
     }
 
     fn zoom_center(&mut self, factor: f64) {
-        let Some(win) = &self.window else { return };
-        let s = win.inner_size();
-        let vw = self.view_width();
+        let z = self.zones();
         if let Some(v) = &mut self.viewer {
-            v.zoom_at(factor, vw / 2.0, s.height as f64 / 2.0);
+            v.zoom_at(factor, z.vw as f64 / 2.0, z.vh as f64 / 2.0);
         }
     }
 
@@ -314,11 +428,7 @@ impl App {
             self.redraw();
             return;
         }
-        let height = self
-            .window
-            .as_ref()
-            .map(|w| w.inner_size().height as f64)
-            .unwrap_or(800.0);
+        let height = self.zones().vh as f64;
         let scale = self
             .window
             .as_ref()
@@ -374,6 +484,9 @@ impl App {
                     self.goto.push_str(c);
                 }
             }
+            Key::Named(NamedKey::Enter | NamedKey::Escape) if self.goto_focus && self.goto.is_empty() => {
+                self.goto_focus = false;
+            }
             Key::Named(NamedKey::Enter | NamedKey::F2) if self.goto.is_empty() => {
                 // Con texto seleccionado: editarlo.
                 match self.viewer.as_ref().map(|v| (v.has_selection(), v.editable_selection())) {
@@ -390,9 +503,11 @@ impl App {
                     v.goto_page(n.saturating_sub(1));
                 }
                 self.goto.clear();
+                self.goto_focus = false;
             }
             Key::Named(NamedKey::Escape) => {
                 self.goto.clear();
+                self.goto_focus = false;
                 if let Some(v) = &mut self.viewer {
                     v.clear_selection();
                 }
@@ -564,6 +679,8 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Resized(_) => self.redraw(),
             WindowEvent::RedrawRequested => {
+                let z = self.zones();
+                let local = Some(self.local());
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
                     return;
                 };
@@ -580,113 +697,172 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 };
                 let scale = win.scale_factor() as f32;
-                let pw = self.panel.width(scale).min(w.get() - 1);
                 let (fw, fh) = (w.get() as usize, h.get() as usize);
-                let wake = match &mut self.viewer {
-                    Some(v) if pw > 0 => {
-                        self.panel.note = (!v.current_page_uses_layers())
-                            .then(|| "Esta hoja no usa capas".to_string());
-                        // El documento se pinta aparte y se copia a la izquierda del panel.
-                        let vw = fw - pw as usize;
-                        self.view_buf.resize(vw * fh, 0);
-                        let wake = v.render(&mut self.view_buf, vw as u32, fh as u32);
-                        for row in 0..fh {
-                            buf[row * fw..row * fw + vw]
-                                .copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
-                        }
-                        let mouse = (self.mouse.x >= vw as f64)
-                            .then(|| ((self.mouse.x - vw as f64) as f32, self.mouse.y as f32));
-                        let mut cv = Canvas {
-                            px: &mut buf,
-                            w: fw,
-                            h: fh,
-                        };
-                        self.panel.draw(&mut cv, vw as i32, &self.layers, mouse, scale);
-                        wake
-                    }
-                    Some(v) => v.render(&mut buf, w.get(), h.get()),
-                    None => {
-                        buf.fill(0x3B3E43);
-                        None
-                    }
-                };
+                let (vw, vh) = (z.vw as usize, z.vh as usize);
+                buf.fill(0x3B3E43);
                 if self.ui_text.is_none() {
                     self.ui_text = Text::new(false);
                 }
+                // 1. Documento y lo que va encima (en su propia zona).
+                self.view_buf.resize(vw * vh, 0);
+                let wake = match &mut self.viewer {
+                    Some(v) => {
+                        self.panel.note = (!v.current_page_uses_layers())
+                            .then(|| "Esta hoja no usa capas".to_string());
+                        v.render(&mut self.view_buf, vw as u32, vh as u32)
+                    }
+                    None => {
+                        self.view_buf.fill(0x3B3E43);
+                        None
+                    }
+                };
                 let sel_box = self.viewer.as_ref().and_then(|v| v.selection_box());
                 self.action_bar = None;
                 self.top_bar = None;
-                if let (Some(edit), Some(sb), Some(t)) = (&self.editing, sel_box, self.ui_text.as_mut()) {
-                    // Edición encima del propio texto.
+                {
+                    let mut cv = Canvas {
+                        px: &mut self.view_buf,
+                        w: vw,
+                        h: vh,
+                    };
+                    if let (Some(edit), Some(sb), Some(t)) = (&self.editing, sel_box, self.ui_text.as_mut()) {
+                        // Edición encima del propio texto.
+                        draw_inline_editor(&mut cv, t, sb, edit, scale);
+                    } else if let (Some(edit), Some(t)) = (&self.editing, self.ui_text.as_mut()) {
+                        self.top_bar = Some(draw_input_bar(
+                            &mut cv,
+                            t,
+                            vw as i32,
+                            edit,
+                            "Texto nuevo",
+                            "Intro aplica · Esc cancela",
+                            false,
+                            local,
+                            scale,
+                        ));
+                    } else if self.search_open {
+                        let status = match self.viewer.as_ref().and_then(|v| v.search_status()) {
+                            None => String::new(),
+                            Some((0, _, true, _, _)) => "Sin resultados".into(),
+                            Some((n, cur, done, scanned, total)) => {
+                                let mut s = match cur {
+                                    Some(c) => format!("{c} de {n}"),
+                                    None => format!("{n}"),
+                                };
+                                if !done {
+                                    s.push_str(&format!("  ({}%)", scanned * 100 / total.max(1)));
+                                }
+                                s
+                            }
+                        };
+                        if let Some(t) = self.ui_text.as_mut() {
+                            self.top_bar =
+                                Some(draw_search_bar(&mut cv, t, vw as i32, &self.query, &status, local, scale));
+                        }
+                    }
+                    // Barra flotante sobre la selección (al soltar el ratón).
+                    if self.editing.is_none() && !self.drag_select {
+                        if let (Some(sb), Some(t)) = (sel_box, self.ui_text.as_mut()) {
+                            let bar = ActionBar::layout(t, sb, (vw as i32, vh as i32), scale);
+                            bar.draw(&mut cv, t, local, scale);
+                            self.action_bar = Some(bar);
+                        }
+                    }
+                }
+                for row in 0..vh {
+                    let o = (row + z.top as usize) * fw + z.left as usize;
+                    buf[o..o + vw].copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
+                }
+                // 2. Miniaturas a la izquierda.
+                if z.left > 0 {
+                    if let (Some(v), Some(t)) = (self.viewer.as_ref(), self.ui_text.as_mut()) {
+                        let lw = z.left as usize;
+                        let mut tb = vec![0u32; lw * vh];
+                        let mut cv = Canvas {
+                            px: &mut tb,
+                            w: lw,
+                            h: vh,
+                        };
+                        let m = (self.mouse.x < z.left as f64)
+                            .then(|| (self.mouse.x as f32, (self.mouse.y - z.top as f64) as f32));
+                        let n = v.page_count();
+                        let cur = v.current_page();
+                        let (a, b) = self.thumbs.draw(
+                            &mut cv,
+                            t,
+                            n,
+                            cur,
+                            &|i| v.page_aspect(i),
+                            &|i| v.thumbnail(i),
+                            m,
+                            scale,
+                        );
+                        for row in 0..vh {
+                            let o = (row + z.top as usize) * fw;
+                            buf[o..o + lw].copy_from_slice(&tb[row * lw..(row + 1) * lw]);
+                        }
+                        if let Some(v) = self.viewer.as_mut() {
+                            v.want_thumbnails(a, b);
+                        }
+                    }
+                } else if let Some(v) = self.viewer.as_mut() {
+                    v.want_thumbnails(1, 0);
+                }
+                // 3. Panel de capas a la derecha.
+                if z.pw > 0 {
+                    let pw = z.pw as usize;
+                    let mut pb = vec![0u32; pw * vh];
+                    let mut cv = Canvas {
+                        px: &mut pb,
+                        w: pw,
+                        h: vh,
+                    };
+                    let px0 = (z.left + z.vw) as f64;
+                    let m = (self.mouse.x >= px0)
+                        .then(|| ((self.mouse.x - px0) as f32, (self.mouse.y - z.top as f64) as f32));
+                    self.panel.draw(&mut cv, 0, &self.layers, m, scale);
+                    for row in 0..vh {
+                        let o = (row + z.top as usize) * fw + (z.left + z.vw) as usize;
+                        buf[o..o + pw].copy_from_slice(&pb[row * pw..(row + 1) * pw]);
+                    }
+                }
+                // 4. Barra de herramientas (su ayuda puede caer sobre el documento).
+                if let Some(t) = self.ui_text.as_mut() {
+                    let st = match &self.viewer {
+                        Some(v) => ToolbarState {
+                            has_doc: true,
+                            page: v.current_page(),
+                            pages: v.page_count(),
+                            zoom_pct: v.zoom() / (96.0 / 72.0 * win.scale_factor()) * 100.0,
+                            dirty: v.is_dirty(),
+                            can_undo: v.can_undo(),
+                            has_layers: !self.layers.is_empty(),
+                            thumbs_on: self.thumbs.open,
+                            layers_on: self.panel.open,
+                            search_on: self.search_open,
+                            goto: (self.goto_focus || !self.goto.is_empty()).then(|| self.goto.clone()),
+                        },
+                        None => ToolbarState {
+                            has_doc: false,
+                            page: 0,
+                            pages: 0,
+                            zoom_pct: 100.0,
+                            dirty: false,
+                            can_undo: false,
+                            has_layers: false,
+                            thumbs_on: false,
+                            layers_on: false,
+                            search_on: false,
+                            goto: None,
+                        },
+                    };
                     let mut cv = Canvas {
                         px: &mut buf,
                         w: fw,
                         h: fh,
                     };
-                    draw_inline_editor(&mut cv, t, sb, edit, scale);
-                } else if let Some(edit) = &self.editing {
-                    let area = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
-                    if let Some(t) = self.ui_text.as_mut() {
-                        let mut cv = Canvas {
-                            px: &mut buf,
-                            w: fw,
-                            h: fh,
-                        };
-                        self.top_bar = Some(draw_input_bar(
-                            &mut cv,
-                            t,
-                            area,
-                            edit,
-                            "Texto nuevo",
-                            "Intro aplica · Esc cancela",
-                            false,
-                            Some((self.mouse.x, self.mouse.y)),
-                            scale,
-                        ));
-                    }
-                } else if self.search_open {
-                    if self.ui_text.is_none() {
-                        self.ui_text = Text::new(false);
-                    }
-                    let status = match self.viewer.as_ref().and_then(|v| v.search_status()) {
-                        None => String::new(),
-                        Some((0, _, true, _, _)) => "Sin resultados".into(),
-                        Some((n, cur, done, scanned, total)) => {
-                            let mut s = match cur {
-                                Some(c) => format!("{c} de {n}"),
-                                None => format!("{n}"),
-                            };
-                            if !done {
-                                s.push_str(&format!("  ({}%)", scanned * 100 / total.max(1)));
-                            }
-                            s
-                        }
-                    };
-                    let area = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
-                    if let Some(t) = self.ui_text.as_mut() {
-                        let mut cv = Canvas {
-                            px: &mut buf,
-                            w: fw,
-                            h: fh,
-                        };
-                        let m = Some((self.mouse.x, self.mouse.y));
-                        self.top_bar = Some(draw_search_bar(&mut cv, t, area, &self.query, &status, m, scale));
-                    }
-                }
-                // Barra flotante sobre la selección (cuando se ha soltado el ratón).
-                if self.editing.is_none() && !self.drag_select {
-                    if let (Some(sb), Some(t)) = (sel_box, self.ui_text.as_mut()) {
-                        let area_w = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
-                        let bar = ActionBar::layout(t, sb, (area_w, h.get() as i32), scale);
-                        let mut cv = Canvas {
-                            px: &mut buf,
-                            w: fw,
-                            h: fh,
-                        };
-                        let m = Some((self.mouse.x, self.mouse.y));
-                        bar.draw(&mut cv, t, m, scale);
-                        self.action_bar = Some(bar);
-                    }
+                    let m = Some((self.mouse.x, self.mouse.y));
+                    self.toolbar = Some(draw_toolbar(&mut cv, t, &st, m, scale));
                 }
                 let _ = buf.present();
                 el.set_control_flow(match wake {
@@ -702,15 +878,21 @@ impl ApplicationHandler<Wake> for App {
                     MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
                 if self.over_panel() {
-                    let h = self.window.as_ref().map(|w| w.inner_size().height).unwrap_or(1);
+                    let h = self.zones().vh;
                     let scale = self.scale();
                     self.panel.wheel(dy as f32, self.layers.len(), h, scale);
                     self.redraw();
                     return;
                 }
+                if self.over_thumbs() {
+                    self.thumbs.wheel(dy as f32);
+                    self.redraw();
+                    return;
+                }
+                let (lx, ly) = self.local();
                 if let Some(v) = &mut self.viewer {
                     if self.mods.control_key() || self.mods.super_key() {
-                        v.zoom_at(1.0015f64.powf(dy), self.mouse.x, self.mouse.y);
+                        v.zoom_at(1.0015f64.powf(dy), lx, ly);
                     } else if self.mods.shift_key() {
                         v.scroll_by(-dy, 0.0);
                     } else {
@@ -720,32 +902,44 @@ impl ApplicationHandler<Wake> for App {
                 }
             }
             WindowEvent::PinchGesture { delta, .. } => {
+                let (lx, ly) = self.local();
                 if let Some(v) = &mut self.viewer {
-                    v.zoom_at(1.0 + delta, self.mouse.x, self.mouse.y);
+                    v.zoom_at(1.0 + delta, lx, ly);
                     self.redraw();
                 }
             }
             WindowEvent::CursorMoved { position, .. } if self.drag_select => {
                 self.mouse = position;
+                let (lx, ly) = self.local();
                 if let Some(v) = &mut self.viewer {
-                    v.select_to(position.x, position.y);
+                    v.select_to(lx, ly);
                 }
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if self.action_bar.as_ref().is_some_and(|b| {
-                    b.contains(position.x, position.y) || b.contains(self.mouse.x, self.mouse.y)
-                }) || self.top_bar.as_ref().is_some_and(|b| {
-                    b.contains(position.x, position.y) || b.contains(self.mouse.x, self.mouse.y)
-                }) {
+                let old = self.local();
+                let old_mouse = self.mouse;
+                self.mouse = position;
+                let new = self.local();
+                self.mouse = old_mouse;
+                let z = self.zones();
+                // Barras y paneles que reaccionan al ratón: repintar.
+                if self.action_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || position.y < z.top as f64 + 40.0
+                    || self.mouse.y < z.top as f64 + 40.0
+                    || (self.thumbs.open && (position.x < z.left as f64 || self.mouse.x < z.left as f64))
+                {
                     self.redraw();
                 }
                 // Cursor de texto sobre las letras.
-                if !self.dragging && position.x < self.view_width() {
-                    let over = self
-                        .viewer
-                        .as_ref()
-                        .is_some_and(|v| v.over_text(position.x, position.y));
+                let inside = new.0 >= 0.0 && new.1 >= 0.0 && new.0 < z.vw as f64 && new.1 < z.vh as f64;
+                if !self.dragging {
+                    let over = inside
+                        && self
+                            .viewer
+                            .as_ref()
+                            .is_some_and(|v| v.over_text(new.0, new.1));
                     if over != self.cursor_text {
                         self.cursor_text = over;
                         if let Some(w) = &self.window {
@@ -774,11 +968,45 @@ impl ApplicationHandler<Wake> for App {
             } => {
                 let pressed = state == ElementState::Pressed;
                 self.drag_select = false;
+                let (lx, ly) = self.local();
+                let left_down = pressed && button == MouseButton::Left;
+                // Barra de herramientas.
+                if left_down && self.mouse.y < self.zones().top as f64 {
+                    if let Some(t) = self.toolbar.as_ref().and_then(|tb| tb.hit(self.mouse.x, self.mouse.y)) {
+                        self.tool(t);
+                    }
+                    return;
+                }
+                // Miniaturas: ir a la página.
+                if left_down && self.over_thumbs() {
+                    let z = self.zones();
+                    let scale = self.scale();
+                    if let Some(v) = self.viewer.as_mut() {
+                        let n = v.page_count();
+                        let aspects: Vec<f32> = (0..n).map(|i| v.page_aspect(i)).collect();
+                        let hit = self.thumbs.click(
+                            self.mouse.x as f32,
+                            (self.mouse.y - z.top as f64) as f32,
+                            n,
+                            &|i| aspects[i],
+                            z.left as f32,
+                            scale,
+                        );
+                        if let Some(p) = hit {
+                            v.goto_page(p);
+                        }
+                    }
+                    self.redraw();
+                    return;
+                }
+                if left_down && self.goto_focus {
+                    self.goto_focus = false;
+                }
                 let bar_hit = self
                     .action_bar
                     .as_ref()
-                    .filter(|_| pressed && button == MouseButton::Left)
-                    .map(|b| (b.contains(self.mouse.x, self.mouse.y), b.hit(self.mouse.x, self.mouse.y)));
+                    .filter(|_| left_down)
+                    .map(|b| (b.contains(lx, ly), b.hit(lx, ly)));
                 if let Some((true, hit)) = bar_hit {
                     if let Some(a) = hit {
                         self.sel_action(a);
@@ -786,9 +1014,9 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 // Botones de la barra de arriba: anterior, siguiente, cerrar.
-                if let Some(tb) = self.top_bar.as_ref().filter(|_| pressed && button == MouseButton::Left) {
-                    if tb.contains(self.mouse.x, self.mouse.y) {
-                        match tb.hit(self.mouse.x, self.mouse.y) {
+                if let Some(tb) = self.top_bar.as_ref().filter(|_| left_down) {
+                    if tb.contains(lx, ly) {
+                        match tb.hit(lx, ly) {
                             Some(BarButton::Close) => {
                                 if self.editing.take().is_none() {
                                     self.search_open = false;
@@ -816,11 +1044,10 @@ impl ApplicationHandler<Wake> for App {
                 if pressed && self.over_panel() {
                     self.panel_click();
                     self.drag_view = false;
-                } else if pressed {
+                } else if pressed && self.in_view() {
                     // Botón izquierdo sobre texto: seleccionar; si no, mover.
-                    let (mx, my) = (self.mouse.x, self.mouse.y);
                     let select = button == MouseButton::Left
-                        && self.viewer.as_mut().is_some_and(|v| v.select_start(mx, my));
+                        && self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly));
                     self.drag_select = select;
                     self.drag_view = !select;
                     self.redraw();
@@ -877,6 +1104,9 @@ fn main() {
         editing: None,
         action_bar: None,
         top_bar: None,
+        toolbar: None,
+        thumbs: Thumbs::new(),
+        goto_focus: false,
     };
     let _ = event_loop.run_app(&mut app);
 }
