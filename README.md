@@ -59,7 +59,10 @@ arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar ·
 al soltar una selección aparece una barra con Copiar · Editar · Buscar ·
 Resaltar (el texto se edita encima de él mismo) · Intro o F2 con texto seleccionado: editarlo (F2 en la búsqueda: cambiar el
 resultado actual) · Ctrl+Z deshacer · Ctrl+S guardar (avisa al cerrar si hay
-cambios sin guardar).
+cambios sin guardar) ·
+formularios: clic en un campo para escribir, Intro aplicar, Tab siguiente campo,
+Mayús+Intro nueva línea (en campos de una sola línea salta al siguiente),
+Esc cancelar.
 
 ## Principios de rendimiento
 

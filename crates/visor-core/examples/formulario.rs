@@ -58,7 +58,8 @@ fn main() {
     let pi = v.form_fields().iter().position(|f| f.name == "provincia").unwrap();
     let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };
     if let Some(b) = v.widget_box(oi, 0) {
-        draw_inline_editor(&mut cv, &mut t, b, "Escribiendo aquí…", 1.0);
+        let b = (b.0, b.1, b.2, b.3.min(b.1 + 26.0));
+        draw_inline_editor(&mut cv, &mut t, b, "Primera línea\nSegunda línea, más larga\nTercera", 1.0);
     }
     if let (Some(b), FieldKind::Choice { options, .. }) = (v.widget_box(pi, 0), &v.form_fields()[pi].kind) {
         let items: Vec<String> = options.iter().map(|(_, d)| d.clone()).collect();

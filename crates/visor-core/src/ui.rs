@@ -714,23 +714,45 @@ pub fn draw_inline_editor(
     value: &str,
     scale: f32,
 ) {
+    draw_inline_editor_hint(cv, text, sel, value, "Intro: aplicar · Esc: cancelar", scale);
+}
+
+/// Campo de edición encima de una caja, con varias líneas si el texto lleva
+/// saltos (el recuadro crece hacia abajo) y una ayuda debajo.
+pub fn draw_inline_editor_hint(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sel: (f64, f64, f64, f64),
+    value: &str,
+    hint: &str,
+    scale: f32,
+) {
     // Letra parecida a la del documento (con un mínimo legible).
     let line_h = (sel.3 - sel.1) as f32;
     let size = (line_h * 0.62).clamp(13.0 * scale, 40.0 * scale);
     let pad = 6.0 * scale;
-    let tw = text.width(value, size);
+    let lines: Vec<&str> = value.split('\n').collect();
+    let lead = size * 1.3;
+    let tw = lines.iter().map(|l| text.width(l, size)).fold(0.0f32, f32::max);
     let x0 = sel.0 as f32 - pad;
     let y0 = sel.1 as f32 - pad;
     let w = (tw + 3.0 * pad)
         .max((sel.2 - sel.0) as f32 + 2.0 * pad)
         .max(160.0 * scale);
-    let h = (size * 1.5).max(line_h + 2.0 * pad);
+    let one = (size * 1.5).max(line_h + 2.0 * pad);
+    let h = one + lead * (lines.len() - 1) as f32;
     let (bx0, by0, bx1, by1) = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
     let b = (2.0 * scale).max(1.0) as i32;
     cv.fill(bx0 - b, by0 - b, bx1 + b, by1 + b, ACCENT);
     cv.fill(bx0, by0, bx1, by1, 0xFFFFFF);
-    let base = y0 + h / 2.0 + size * 0.36;
-    let end = text.draw(cv, x0 + pad, base, value, size, 0x111111);
+    let first_base = y0 + one / 2.0 + size * 0.36;
+    let mut end = x0 + pad;
+    let mut base = first_base;
+    for (i, l) in lines.iter().enumerate() {
+        base = first_base + lead * i as f32;
+        end = text.draw(cv, x0 + pad, base, l, size, 0x111111);
+    }
+    // Cursor al final de la última línea.
     cv.fill(
         (end + 1.0) as i32,
         (base - size * 0.85) as i32,
@@ -739,7 +761,6 @@ pub fn draw_inline_editor(
         ACCENT,
     );
     // Ayuda debajo.
-    let hint = "Intro: aplicar · Esc: cancelar";
     let hs = 11.5 * scale;
     let hw = text.width(hint, hs);
     let hy0 = by1 + b + (4.0 * scale) as i32;

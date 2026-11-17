@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
+    draw_inline_editor, draw_inline_editor_hint, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
     draw_stroke, Menu, PadButton, SelAction, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
@@ -369,6 +369,10 @@ impl App {
     }
 
     /// Siguiente campo de texto (Tab).
+    fn field_multiline(&self, fi: usize) -> bool {
+        self.viewer.as_ref().and_then(|v| v.form_fields().get(fi)).is_some_and(field_is_multiline)
+    }
+
     fn next_text_field(&self, from: usize) -> Option<(usize, usize, String)> {
         let v = self.viewer.as_ref()?;
         let fs = v.form_fields();
@@ -686,9 +690,17 @@ impl App {
                 self.field_edit = Some((fi, wi, text));
             } else {
                 match key.as_ref() {
+                    // Mayús+Intro: salto de línea si el campo admite varias;
+                    // si no, pasa al siguiente campo (como Tab).
                     Key::Named(NamedKey::Enter) if self.mods.shift_key() => {
-                        text.push('\n');
-                        self.field_edit = Some((fi, wi, text));
+                        if self.field_multiline(fi) {
+                            text.push('\n');
+                            self.field_edit = Some((fi, wi, text));
+                        } else {
+                            self.field_edit = Some((fi, wi, text));
+                            self.commit_field();
+                            self.field_edit = self.next_text_field(fi);
+                        }
                     }
                     Key::Named(NamedKey::Enter) => {
                         self.field_edit = Some((fi, wi, text));
@@ -1142,7 +1154,14 @@ impl ApplicationHandler<Wake> for App {
                         (&self.text_input, self.viewer.as_ref(), self.ui_text.as_mut())
                     {
                         let hgt = (12.0 * v.zoom()).max(14.0);
-                        draw_inline_editor(&mut cv, t, (sp.0, sp.1, sp.0 + 160.0 * scale as f64, sp.1 + hgt), &text.replace('\n', " ⏎ "), scale);
+                        draw_inline_editor_hint(
+                            &mut cv,
+                            t,
+                            (sp.0, sp.1, sp.0 + 160.0 * scale as f64, sp.1 + hgt),
+                            text,
+                            "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar",
+                            scale,
+                        );
                     }
                     // Firma siguiendo al ratón antes de colocarla.
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
@@ -1165,7 +1184,12 @@ impl ApplicationHandler<Wake> for App {
                         if let Some(b) = v.widget_box(*fi, *wi) {
                             // En campos altos (varias líneas), letra de tamaño normal.
                             let b = (b.0, b.1, b.2, b.3.min(b.1 + 26.0 * scale as f64));
-                            draw_inline_editor(&mut cv, t, b, &text.replace('\n', " ⏎ "), scale);
+                            let hint = if v.form_fields().get(*fi).is_some_and(field_is_multiline) {
+                                "Mayús+Intro: nueva línea · Intro: aplicar · Tab: siguiente"
+                            } else {
+                                "Intro: aplicar · Tab o Mayús+Intro: siguiente · Esc: cancelar"
+                            };
+                            draw_inline_editor_hint(&mut cv, t, b, text, hint, scale);
                         }
                     }
                     if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
@@ -1772,4 +1796,9 @@ fn main() {
         signature: load_signature(),
     };
     let _ = event_loop.run_app(&mut app);
+}
+
+/// Campo de texto que admite varias líneas.
+fn field_is_multiline(f: &visor_core::motor::forms::Field) -> bool {
+    matches!(f.kind, visor_core::motor::forms::FieldKind::Text { multiline: true, .. })
 }
