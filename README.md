@@ -51,7 +51,8 @@ L: panel de capas (se abre solo en los planos con capas; clic para encender
 o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista) ·
 Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
 arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento ·
-Intro o F2 con texto seleccionado: editarlo (F2 en la búsqueda: cambiar el
+al soltar una selección aparece una barra con Copiar · Editar · Buscar ·
+Resaltar (el texto se edita encima de él mismo) · Intro o F2 con texto seleccionado: editarlo (F2 en la búsqueda: cambiar el
 resultado actual) · Ctrl+Z deshacer · Ctrl+S guardar (avisa al cerrar si hay
 cambios sin guardar).
 
@@ -111,6 +112,9 @@ cambios sin guardar).
       dentro del fichero; validado con MuPDF y pypdf) y edición de texto:
       con la fuente original si tiene las letras; si no, con la fuente
       estándar del mismo estilo en el mismo sitio y color. Deshacer.
+- [x] **Anotaciones:** se dibujan las de otros programas (apariencia /AP:
+      resaltados, notas, sellos, campos rellenados) y se crean resaltados que
+      Acrobat y MuPDF reconocen como tales.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, anotaciones.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

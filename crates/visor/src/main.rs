@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_input_bar, draw_search_bar, group_layers, Canvas, LayerPanel, LayerRow, PanelAction, Text,
+    draw_inline_editor, draw_input_bar, draw_search_bar, group_layers, ActionBar, Canvas,
+    LayerPanel, LayerRow, PanelAction, SelAction, Text,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -68,6 +69,8 @@ struct App {
     path: Option<PathBuf>,
     /// Editando el texto seleccionado: lo que se va escribiendo.
     editing: Option<String>,
+    /// Barra flotante sobre la selección (Copiar, Editar, Buscar, Resaltar).
+    action_bar: Option<ActionBar>,
 }
 
 impl App {
@@ -416,6 +419,38 @@ impl App {
 }
 
 impl App {
+    /// Ejecuta una acción de la barra flotante.
+    fn sel_action(&mut self, a: SelAction) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        match a {
+            SelAction::Copy => self.copy(),
+            SelAction::Edit => match v.editable_selection() {
+                Some(t) => self.editing = Some(t),
+                None => {
+                    *self.status.lock().unwrap() =
+                        Some("Para editar, selecciona texto de una sola página".into())
+                }
+            },
+            SelAction::Search => {
+                if let Some(t) = v.selection_text_now() {
+                    let q: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let q: String = q.chars().take(120).collect();
+                    v.search(&q);
+                    self.query = q;
+                    self.search_open = true;
+                }
+            }
+            SelAction::Highlight => {
+                let msg = match v.highlight_selection() {
+                    Ok(()) => "Resaltado. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
+                    Err(e) => format!("No se pudo resaltar: {e}"),
+                };
+                *self.status.lock().unwrap() = Some(msg);
+            }
+        }
+        self.redraw();
+    }
+
     /// Guarda los cambios en el mismo fichero.
     fn save(&mut self) {
         let (Some(v), Some(path)) = (self.viewer.as_mut(), self.path.clone()) else {
@@ -573,10 +608,20 @@ impl ApplicationHandler<Wake> for App {
                         None
                     }
                 };
-                if let Some(edit) = &self.editing {
-                    if self.ui_text.is_none() {
-                        self.ui_text = Text::new(false);
-                    }
+                if self.ui_text.is_none() {
+                    self.ui_text = Text::new(false);
+                }
+                let sel_box = self.viewer.as_ref().and_then(|v| v.selection_box());
+                self.action_bar = None;
+                if let (Some(edit), Some(sb), Some(t)) = (&self.editing, sel_box, self.ui_text.as_mut()) {
+                    // Edición encima del propio texto.
+                    let mut cv = Canvas {
+                        px: &mut buf,
+                        w: fw,
+                        h: fh,
+                    };
+                    draw_inline_editor(&mut cv, t, sb, edit, scale);
+                } else if let Some(edit) = &self.editing {
                     let area = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
                     if let Some(t) = self.ui_text.as_mut() {
                         let mut cv = Canvas {
@@ -620,6 +665,21 @@ impl ApplicationHandler<Wake> for App {
                             h: fh,
                         };
                         draw_search_bar(&mut cv, t, area, &self.query, &status, scale);
+                    }
+                }
+                // Barra flotante sobre la selección (cuando se ha soltado el ratón).
+                if self.editing.is_none() && !self.drag_select {
+                    if let (Some(sb), Some(t)) = (sel_box, self.ui_text.as_mut()) {
+                        let area_w = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
+                        let bar = ActionBar::layout(t, sb, (area_w, h.get() as i32), scale);
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        let m = Some((self.mouse.x, self.mouse.y));
+                        bar.draw(&mut cv, t, m, scale);
+                        self.action_bar = Some(bar);
                     }
                 }
                 let _ = buf.present();
@@ -667,6 +727,11 @@ impl ApplicationHandler<Wake> for App {
                 self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
+                if self.action_bar.as_ref().is_some_and(|b| {
+                    b.contains(position.x, position.y) || b.contains(self.mouse.x, self.mouse.y)
+                }) {
+                    self.redraw();
+                }
                 // Cursor de texto sobre las letras.
                 if !self.dragging && position.x < self.view_width() {
                     let over = self
@@ -701,6 +766,21 @@ impl ApplicationHandler<Wake> for App {
             } => {
                 let pressed = state == ElementState::Pressed;
                 self.drag_select = false;
+                let bar_hit = self
+                    .action_bar
+                    .as_ref()
+                    .filter(|_| pressed && button == MouseButton::Left)
+                    .map(|b| (b.contains(self.mouse.x, self.mouse.y), b.hit(self.mouse.x, self.mouse.y)));
+                if let Some((true, hit)) = bar_hit {
+                    if let Some(a) = hit {
+                        self.sel_action(a);
+                    }
+                    return;
+                }
+                // Un clic fuera mientras se edita: se cancela la edición.
+                if pressed && self.editing.is_some() {
+                    self.editing = None;
+                }
                 if pressed && self.over_panel() {
                     self.panel_click();
                     self.drag_view = false;
@@ -716,6 +796,7 @@ impl ApplicationHandler<Wake> for App {
                 self.dragging = pressed;
                 if !pressed {
                     self.drag_select = false;
+                    self.redraw();
                 }
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
@@ -762,6 +843,7 @@ fn main() {
         status: Arc::new(std::sync::Mutex::new(None)),
         path: None,
         editing: None,
+        action_bar: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

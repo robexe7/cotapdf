@@ -461,6 +461,87 @@ impl Viewer {
         true
     }
 
+    /// Caja en pantalla de la parte visible de la selección.
+    pub fn selection_box(&self) -> Option<(f64, f64, f64, f64)> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        if self.layout.is_empty() {
+            return None;
+        }
+        let first = self.layout.page_at(self.y);
+        let last = self.layout.page_at(self.y + self.h as f64 / self.zoom);
+        let mut bx: Option<(f64, f64, f64, f64)> = None;
+        for p in first..=last {
+            let (Some((a, b)), Some(t)) = (sel.page_range(p), self.texts.get(p)) else {
+                continue;
+            };
+            for q in t.range_quads(a, b) {
+                if let Some(r) = self.screen_box(p, &q) {
+                    bx = Some(match bx {
+                        None => r,
+                        Some(o) => (o.0.min(r.0), o.1.min(r.1), o.2.max(r.2), o.3.max(r.3)),
+                    });
+                }
+            }
+        }
+        let b = bx?;
+        // Solo si se ve algo de ella.
+        (b.2 > 0.0 && b.3 > 0.0 && b.0 < self.w as f64 && b.1 < self.h as f64).then_some(b)
+    }
+
+    /// Texto seleccionado (hasta 4 páginas) en el hilo actual: para buscarlo.
+    pub fn selection_text_now(&self) -> Option<String> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        let (s, e) = sel.ordered();
+        let mut out = String::new();
+        for p in s.0..=e.0.min(s.0 + 3) {
+            let t = self.texts.load(&self.engine.shared.doc, p)?;
+            if let Some((a, b)) = sel.page_range(p) {
+                out.push_str(&t.range_text(a, b));
+            }
+        }
+        Some(out)
+    }
+
+    /// Resalta en amarillo el texto seleccionado (anotación de resaltado).
+    pub fn highlight_selection(&mut self) -> motor::Result<()> {
+        let sel = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
+        let (s, e) = sel.ordered();
+        let original = self.engine.shared.doc.data().to_vec();
+        let mut bytes: Option<Vec<u8>> = None;
+        for p in s.0..=e.0 {
+            let Some(t) = self.texts.load(&self.engine.shared.doc, p) else {
+                continue;
+            };
+            let Some((a, b)) = sel.page_range(p) else { continue };
+            let quads = t.range_quads(a, b);
+            if quads.is_empty() {
+                continue;
+            }
+            // Cada página se añade sobre el resultado de la anterior.
+            let next = match &bytes {
+                Some(prev) => {
+                    let d = Document::from_bytes(prev.clone())?;
+                    motor::annot::add_highlight(&d, p, &quads, [1.0, 0.83, 0.0])?
+                }
+                None => motor::annot::add_highlight(&self.engine.shared.doc, p, &quads, [1.0, 0.83, 0.0])?,
+            };
+            bytes = Some(next);
+        }
+        let Some(b) = bytes else {
+            return Err(motor::Error::invalid("no hay texto que resaltar"));
+        };
+        self.history.push(Arc::new(original));
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.replace_document(b)?;
+        self.dirty = true;
+        Ok(())
+    }
+
     /// Texto seleccionado si está en una sola página (lo que se puede editar).
     pub fn editable_selection(&self) -> Option<String> {
         let sel = self.selection.filter(|s| !s.is_empty())?;

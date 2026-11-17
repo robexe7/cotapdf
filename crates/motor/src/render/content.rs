@@ -190,6 +190,8 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
     let t_decode = t.elapsed();
     let t = std::time::Instant::now();
     it.run(&data, &resources);
+    // Anotaciones (resaltados, notas, sellos, campos de formulario...).
+    it.annotations(page, &resources);
     let t_run = t.elapsed();
     let t = std::time::Instant::now();
     it.decode_images();
@@ -1048,6 +1050,114 @@ impl<'d> Interpreter<'d> {
         }
         if self.marked.len() < 4096 {
             self.marked.push(hide);
+        }
+    }
+
+    /// Dibuja las anotaciones de la página con su apariencia (/AP /N),
+    /// colocada en su /Rect como dice la norma (12.5.5).
+    fn annotations(&mut self, page: &Page, page_res: &Dict) {
+        let Some(list) = page
+            .dict
+            .get(b"Annots")
+            .and_then(|a| self.doc.resolve(a).ok())
+            .and_then(|a| a.as_array().map(|a| a.to_vec()))
+        else {
+            return;
+        };
+        for a in list {
+            let obj = match &a {
+                Object::Ref(r) => match self.doc.get(*r) {
+                    Ok(o) => o,
+                    Err(_) => continue,
+                },
+                o => Arc::new(o.clone()),
+            };
+            let Some(d) = obj.as_dict() else { continue };
+            // Ocultas o que no se ven en pantalla; las ventanas emergentes no.
+            let flags = d.get_int(b"F").unwrap_or(0);
+            if flags & (2 | 32) != 0 || d.get_name(b"Subtype") == Some(b"Popup") {
+                continue;
+            }
+            if d.get(b"OC").is_some_and(|oc| !self.doc.oc_visible(oc)) {
+                continue;
+            }
+            let Some(ap) = d.get(b"AP").and_then(|o| self.doc.resolve(o).ok()) else {
+                continue;
+            };
+            let Some(n) = ap.as_dict().and_then(|ap| ap.get(b"N")).cloned() else {
+                continue;
+            };
+            // /N puede ser la apariencia o un diccionario de estados (/AS elige).
+            let n_obj = match self.doc.resolve(&n) {
+                Ok(o) => o,
+                Err(_) => continue,
+            };
+            let (num, stream) = match &*n_obj {
+                Object::Stream(s) => (n.as_objref().map(|r| r.num as usize), s.clone()),
+                Object::Dict(states) => {
+                    let Some(state) = d.get_name(b"AS").and_then(|s| states.get(s)) else {
+                        continue;
+                    };
+                    match self.doc.resolve(state) {
+                        Ok(o) => match o.as_stream() {
+                            Some(s) => (state.as_objref().map(|r| r.num as usize), s.clone()),
+                            None => continue,
+                        },
+                        Err(_) => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let rect: Vec<f64> = d
+                .get(b"Rect")
+                .map(|r| self.doc.resolve_deep(r, 0))
+                .and_then(|r| r.as_array().map(|a| a.iter().map(num_of).collect()))
+                .unwrap_or_default();
+            if rect.len() < 4 {
+                continue;
+            }
+            let (rx0, ry0, rx1, ry1) = (
+                rect[0].min(rect[2]),
+                rect[1].min(rect[3]),
+                rect[0].max(rect[2]),
+                rect[1].max(rect[3]),
+            );
+            let bb: Vec<f64> = stream
+                .dict
+                .get(b"BBox")
+                .map(|r| self.doc.resolve_deep(r, 0))
+                .and_then(|r| r.as_array().map(|a| a.iter().map(num_of).collect()))
+                .unwrap_or_default();
+            if bb.len() < 4 {
+                continue;
+            }
+            let fm = stream
+                .dict
+                .get(b"Matrix")
+                .and_then(|o| o.as_array())
+                .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
+                .and_then(|v| Matrix::from_slice(&v))
+                .unwrap_or(Matrix::IDENTITY);
+            let tb = BBox {
+                x0: bb[0].min(bb[2]) as f32,
+                y0: bb[1].min(bb[3]) as f32,
+                x1: bb[0].max(bb[2]) as f32,
+                y1: bb[1].max(bb[3]) as f32,
+            }
+            .transform(&fm);
+            let (tw, th) = ((tb.x1 - tb.x0) as f64, (tb.y1 - tb.y0) as f64);
+            if tw <= 0.0 || th <= 0.0 {
+                continue;
+            }
+            // La caja transformada se ajusta al rectángulo de la anotación.
+            let a = Matrix::translate(-tb.x0 as f64, -tb.y0 as f64)
+                .then(&Matrix::scale((rx1 - rx0) / tw, (ry1 - ry0) / th))
+                .then(&Matrix::translate(rx0, ry0));
+            let saved = std::mem::replace(&mut self.gs, GState::new(a));
+            let saved_base = std::mem::replace(&mut self.base_ctm, a);
+            self.form(num, &stream, page_res);
+            self.gs = saved;
+            self.base_ctm = saved_base;
         }
     }
 

@@ -123,3 +123,24 @@ fn letras_que_la_fuente_no_tiene_usan_el_respaldo() {
     assert!(s.contains("/Helvetica-Bold"));
     assert!(s.contains("0.8 0 0 rg"));
 }
+
+#[test]
+fn resaltar_crea_una_anotacion_que_se_ve() {
+    use motor::render::{build_display_list, render_page_parallel};
+    let doc = Document::from_bytes(helvetica_pdf()).unwrap();
+    let t = extract_text(&doc, &doc.page(0).unwrap()).unwrap();
+    let m = &t.search("mundo")[0];
+    let bytes = motor::annot::add_highlight(&doc, 0, &m.quads, [1.0, 0.85, 0.0]).unwrap();
+    let doc2 = Document::from_bytes(bytes).unwrap();
+    let page = doc2.page(0).unwrap();
+    let s = String::from_utf8_lossy(doc2.data());
+    assert!(s.contains("/Subtype /Highlight") && s.contains("/QuadPoints"));
+    // Se pinta: un punto del hueco entre letras de "mundo" sale amarillo.
+    let list = build_display_list(&doc2, &page).unwrap();
+    let pix = render_page_parallel(&list, &page, 1.0, 256, 2);
+    let q = m.quads[0];
+    let (x, y) = ((q[0].x + 1.0) as usize, (792.0 - (q[0].y + 1.0)) as usize);
+    let i = (y * pix.width as usize + x) * 4;
+    let c = &pix.data[i..i + 3];
+    assert!(c[0] > 200 && c[1] > 170 && c[2] < 80, "color {c:?}");
+}

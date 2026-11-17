@@ -12,6 +12,7 @@
 //! - [`render`]: intérprete de contenido, rasterizador propio con antialiasing,
 //!   trazos, colores, imágenes y fuentes; pinta por mosaicos en paralelo.
 
+pub mod annot;
 pub mod codec;
 pub mod crypt;
 pub mod document;

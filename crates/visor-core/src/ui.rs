@@ -522,3 +522,162 @@ pub fn draw_input_bar(
         DIM,
     );
 }
+
+// ----------------------------------------------------------------------
+// Barra flotante sobre la selección y edición en el sitio
+// ----------------------------------------------------------------------
+
+/// Acciones de la barra que aparece al seleccionar texto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelAction {
+    Copy,
+    Edit,
+    Search,
+    Highlight,
+}
+
+type IRect = (i32, i32, i32, i32);
+
+/// Barra flotante ya colocada en pantalla.
+pub struct ActionBar {
+    pub rect: IRect,
+    buttons: Vec<(SelAction, &'static str, IRect)>,
+}
+
+impl ActionBar {
+    /// Coloca la barra encima de la selección (o debajo si no cabe).
+    /// `sel` = caja de la selección en pantalla; `area` = ancho y alto útiles.
+    pub fn layout(text: &Text, sel: (f64, f64, f64, f64), area: (i32, i32), scale: f32) -> ActionBar {
+        let items: [(SelAction, &'static str); 4] = [
+            (SelAction::Copy, "Copiar"),
+            (SelAction::Edit, "Editar"),
+            (SelAction::Search, "Buscar"),
+            (SelAction::Highlight, "Resaltar"),
+        ];
+        let size = 13.0 * scale;
+        let pad = (12.0 * scale) as i32;
+        let h = (34.0 * scale) as i32;
+        let widths: Vec<i32> = items
+            .iter()
+            .map(|(a, l)| {
+                let extra = if *a == SelAction::Highlight {
+                    (16.0 * scale) as i32
+                } else {
+                    0
+                };
+                text.width(l, size) as i32 + 2 * pad + extra
+            })
+            .collect();
+        let inner = (4.0 * scale) as i32;
+        let w: i32 = widths.iter().sum::<i32>() + inner * 2;
+        let gap = (8.0 * scale) as i32;
+        let cx = ((sel.0 + sel.2) / 2.0) as i32;
+        let x0 = (cx - w / 2).clamp(4, (area.0 - w - 4).max(4));
+        let mut y0 = sel.1 as i32 - h - gap;
+        if y0 < 4 {
+            y0 = (sel.3 as i32 + gap).min(area.1 - h - 4);
+        }
+        let mut buttons = Vec::new();
+        let mut x = x0 + inner;
+        for ((a, l), bw) in items.iter().zip(&widths) {
+            buttons.push((*a, *l, (x, y0 + inner - 1, x + bw, y0 + h - inner + 1)));
+            x += bw;
+        }
+        ActionBar {
+            rect: (x0, y0, x0 + w, y0 + h),
+            buttons,
+        }
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<SelAction> {
+        let (x, y) = (x as i32, y as i32);
+        self.buttons
+            .iter()
+            .find(|(_, _, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(a, _, _)| *a)
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
+        let (x0, y0, x1, y1) = self.rect;
+        let sh = (2.0 * scale) as i32;
+        cv.fill(x0 + sh, y0 + sh, x1 + sh, y1 + sh, 0x1A1B1E);
+        cv.fill(x0, y0, x1, y1, BG);
+        let size = 13.0 * scale;
+        for (a, label, r) in &self.buttons {
+            let over = mouse.is_some_and(|(mx, my)| self.hit(mx, my) == Some(*a));
+            if over {
+                cv.fill(r.0, r.1, r.2, r.3, 0x45484F);
+            }
+            let mut tx = r.0 as f32 + 12.0 * scale;
+            if *a == SelAction::Highlight {
+                // Muestra del color del resaltado.
+                let s = (10.0 * scale) as i32;
+                let yy = (r.1 + r.3) / 2 - s / 2;
+                cv.fill(tx as i32, yy, tx as i32 + s, yy + s, 0xFFD400);
+                tx += 16.0 * scale;
+            }
+            let base = (r.1 + r.3) as f32 / 2.0 + size * 0.36;
+            text.draw(cv, tx, base, label, size, TEXT);
+        }
+    }
+}
+
+/// Campo de edición dibujado encima del texto seleccionado.
+pub fn draw_inline_editor(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sel: (f64, f64, f64, f64),
+    value: &str,
+    scale: f32,
+) {
+    // Letra parecida a la del documento (con un mínimo legible).
+    let line_h = (sel.3 - sel.1) as f32;
+    let size = (line_h * 0.62).clamp(13.0 * scale, 40.0 * scale);
+    let pad = 6.0 * scale;
+    let tw = text.width(value, size);
+    let x0 = sel.0 as f32 - pad;
+    let y0 = sel.1 as f32 - pad;
+    let w = (tw + 3.0 * pad)
+        .max((sel.2 - sel.0) as f32 + 2.0 * pad)
+        .max(160.0 * scale);
+    let h = (size * 1.5).max(line_h + 2.0 * pad);
+    let (bx0, by0, bx1, by1) = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
+    let b = (2.0 * scale).max(1.0) as i32;
+    cv.fill(bx0 - b, by0 - b, bx1 + b, by1 + b, ACCENT);
+    cv.fill(bx0, by0, bx1, by1, 0xFFFFFF);
+    let base = y0 + h / 2.0 + size * 0.36;
+    let end = text.draw(cv, x0 + pad, base, value, size, 0x111111);
+    cv.fill(
+        (end + 1.0) as i32,
+        (base - size * 0.85) as i32,
+        (end + 1.0 + (1.5 * scale).max(1.0)) as i32,
+        (base + size * 0.2) as i32,
+        ACCENT,
+    );
+    // Ayuda debajo.
+    let hint = "Intro: aplicar · Esc: cancelar";
+    let hs = 11.5 * scale;
+    let hw = text.width(hint, hs);
+    let hy0 = by1 + b + (4.0 * scale) as i32;
+    let hy1 = hy0 + (20.0 * scale) as i32;
+    cv.fill(
+        bx0 - b,
+        hy0,
+        bx0 - b + hw as i32 + (12.0 * scale) as i32,
+        hy1,
+        BG,
+    );
+    text.draw(
+        cv,
+        bx0 as f32 - b as f32 + 6.0 * scale,
+        hy1 as f32 - 6.0 * scale,
+        hint,
+        hs,
+        TEXT,
+    );
+}

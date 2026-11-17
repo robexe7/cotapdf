@@ -294,6 +294,23 @@ fn edit_cmd(path: &str, n: &str, old: &str, new: &str, out: &str) -> Result<(), 
     Ok(())
 }
 
+/// Resalta todas las apariciones de un texto en una página.
+fn highlight_cmd(path: &str, n: &str, what: &str, out: &str) -> Result<(), String> {
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let (doc, _) = open(path)?;
+    let page = doc.page(n.saturating_sub(1)).map_err(|e| e.to_string())?;
+    let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+    let quads: Vec<_> = text.search(what).into_iter().flat_map(|m| m.quads).collect();
+    if quads.is_empty() {
+        return Err(format!("no se encontró \"{what}\" en la página {n}"));
+    }
+    let bytes = motor::annot::add_highlight(&doc, n - 1, &quads, [1.0, 0.85, 0.0])
+        .map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!("{} rectángulos resaltados → {out}", quads.len());
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -429,6 +446,15 @@ fn main() -> ExitCode {
     let a = |i: usize| args.get(i).map(String::as_str);
     if a(1) == Some("render") {
         return match render_cmd(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let (Some("resaltar"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {
+        return match highlight_cmd(f, n, w, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Error: {e}");
