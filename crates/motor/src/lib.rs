@@ -19,6 +19,7 @@ pub mod document;
 pub mod edit;
 pub mod error;
 pub mod filter;
+pub mod forms;
 pub mod lexer;
 pub mod object;
 pub mod objstm;

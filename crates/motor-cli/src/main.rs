@@ -10,6 +10,8 @@
 //!   motor paginas <fichero.pdf> 3,1,2g90 <salida.pdf>   (orden, borrar, girar)
 //!   motor extraer <fichero.pdf> 2,5 <salida.pdf>
 //!   motor unir <a.pdf> <b.pdf> <salida.pdf>
+//!   motor campos <fichero.pdf>
+//!   motor rellenar <fichero.pdf> <salida.pdf> nombre=valor ...
 //!   motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16]
 //!                [--threads N] [--tile 256] [--crop x,y,w,h]
 //!                [--todas-capas] [--mostrar NOMBRE] [--ocultar NOMBRE]
@@ -383,6 +385,78 @@ fn merge_cmd(a: &str, b: &str, out: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Lista los campos del formulario.
+fn fields_cmd(path: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let fs = motor::forms::fields(&doc);
+    if fs.is_empty() {
+        println!("El documento no tiene formulario.");
+    }
+    for f in fs {
+        let kind = match &f.kind {
+            motor::forms::FieldKind::Text { multiline: true, .. } => "texto (varias líneas)".to_string(),
+            motor::forms::FieldKind::Text { .. } => "texto".to_string(),
+            motor::forms::FieldKind::Check => "casilla".to_string(),
+            motor::forms::FieldKind::Radio => {
+                let opts: Vec<String> = f
+                    .widgets
+                    .iter()
+                    .filter_map(|w| w.on_state.as_ref().map(|s| String::from_utf8_lossy(s).into_owned()))
+                    .collect();
+                format!("opciones [{}]", opts.join(", "))
+            }
+            motor::forms::FieldKind::Choice { options, .. } => {
+                let o: Vec<&str> = options.iter().map(|(v, _)| v.as_str()).collect();
+                format!("lista [{}]", o.join(", "))
+            }
+            motor::forms::FieldKind::Button => "botón".to_string(),
+            motor::forms::FieldKind::Signature => "firma".to_string(),
+            motor::forms::FieldKind::Other => "otro".to_string(),
+        };
+        println!(
+            "{:<24} {:<28} = {:?}{}",
+            f.name,
+            kind,
+            f.value,
+            if f.read_only { " (solo lectura)" } else { "" }
+        );
+    }
+    Ok(())
+}
+
+/// Rellena campos: "nombre=valor" (casillas: si/no; opciones: el nombre de la opción).
+fn fill_cmd(path: &str, out: &str, assigns: &[String]) -> Result<(), String> {
+    use motor::forms::{FieldKind, Value};
+    let (doc, _) = open(path)?;
+    let fs = motor::forms::fields(&doc);
+    let mut changes = Vec::new();
+    for a in assigns {
+        let (name, val) = a.split_once('=').ok_or(format!("se esperaba nombre=valor: {a}"))?;
+        let group: Vec<_> = fs.iter().filter(|f| f.name == name).collect();
+        let f = group.first().ok_or(format!("no hay ningún campo \"{name}\""))?;
+        match &f.kind {
+            FieldKind::Check => {
+                let on = matches!(val.to_lowercase().as_str(), "si" | "sí" | "true" | "1" | "x");
+                changes.push((f.id, Value::Check(on)));
+            }
+            FieldKind::Radio => {
+                for g in &group {
+                    let mine = g.widgets.iter().any(|w| w.on_state.as_deref() == Some(val.as_bytes()));
+                    let v = if mine { val.as_bytes().to_vec() } else { b"Off".to_vec() };
+                    changes.push((g.id, Value::Radio(v)));
+                }
+            }
+            FieldKind::Choice { .. } => changes.push((f.id, Value::Choice(val.to_string()))),
+            _ => changes.push((f.id, Value::Text(val.to_string()))),
+        }
+    }
+    let t = Instant::now();
+    let bytes = motor::forms::fill(&doc, &changes).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!("{} campos rellenados → {out} ({})", assigns.len(), ms(t.elapsed()));
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -536,6 +610,8 @@ fn main() -> ExitCode {
         (Some("paginas"), Some(f), Some(spec), Some(out)) => return run(pages_cmd(f, spec, out)),
         (Some("extraer"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
         (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
+        (Some("campos"), Some(f), _, _) => return run(fields_cmd(f)),
+        (Some("rellenar"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
         _ => {}
     }
     if let (Some("resaltar"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {

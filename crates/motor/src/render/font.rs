@@ -522,6 +522,11 @@ impl Font {
             }
             return Some(prog.outline(gid));
         }
+        // ZapfDingbats sin incrustar (típico en casillas de formularios): los
+        // símbolos más usados, dibujados aquí.
+        if self.program.is_none() && self.name.to_ascii_lowercase().contains("dingbats") {
+            return dingbat(code);
+        }
         let fb = self.fallback.as_ref()?;
         let gid = self.fallback_gid(fb, code)?;
         let path = fb.outline(gid);
@@ -1045,4 +1050,67 @@ pub fn ui_font(bold: bool) -> Option<Arc<TrueType>> {
         }
     }
     system_font(if bold { b"Helvetica-Bold" } else { b"Helvetica" }, 0)
+}
+
+/// Fuente del sistema con las medidas de Helvetica (Arial en Windows,
+/// Liberation Sans en Linux, Helvetica en Mac): para medir texto que se
+/// escribirá con la Helvetica estándar de PDF.
+pub fn helvetica_metrics(bold: bool) -> Option<Arc<TrueType>> {
+    system_font(if bold { b"Helvetica-Bold" } else { b"Helvetica" }, 0)
+}
+
+/// Símbolos de ZapfDingbats más usados en formularios, en unidades de em
+/// (línea base en 0): ✓ ✔ ✖ ● ■ ◆ ★.
+fn dingbat(code: u32) -> Option<Path> {
+    use super::geom::Pt;
+    let mut p = Path::new();
+    let poly = |p: &mut Path, pts: &[(f32, f32)]| {
+        p.move_to(Pt::new(pts[0].0, pts[0].1));
+        for &(x, y) in &pts[1..] {
+            p.line_to(Pt::new(x, y));
+        }
+        p.close();
+    };
+    match code {
+        // ✓ y ✔ (marca de verificación).
+        0x33 | 0x34 => poly(
+            &mut p,
+            &[(0.06, 0.38), (0.30, 0.10), (0.78, 0.70), (0.68, 0.78), (0.30, 0.28), (0.15, 0.47)],
+        ),
+        // ✖ (aspa).
+        0x37 | 0x38 => {
+            let t = 0.09;
+            poly(&mut p, &[(0.10 - t, 0.08 + t), (0.10 + t, 0.08 - t), (0.70 + t, 0.68 - t), (0.70 - t, 0.68 + t)]);
+            poly(&mut p, &[(0.70 - t, 0.08 - t), (0.70 + t, 0.08 + t), (0.10 + t, 0.68 + t), (0.10 - t, 0.68 - t)]);
+        }
+        // ● (círculo).
+        0x6C => {
+            let (cx, cy, r) = (0.40f32, 0.36f32, 0.33f32);
+            let k = 0.5523 * r;
+            p.move_to(Pt::new(cx + r, cy));
+            p.cubic_to(Pt::new(cx + r, cy + k), Pt::new(cx + k, cy + r), Pt::new(cx, cy + r));
+            p.cubic_to(Pt::new(cx - k, cy + r), Pt::new(cx - r, cy + k), Pt::new(cx - r, cy));
+            p.cubic_to(Pt::new(cx - r, cy - k), Pt::new(cx - k, cy - r), Pt::new(cx, cy - r));
+            p.cubic_to(Pt::new(cx + k, cy - r), Pt::new(cx + r, cy - k), Pt::new(cx + r, cy));
+            p.close();
+        }
+        // ■ (cuadrado).
+        0x6E => poly(&mut p, &[(0.06, 0.04), (0.70, 0.04), (0.70, 0.68), (0.06, 0.68)]),
+        // ◆ (rombo).
+        0x75 => poly(&mut p, &[(0.38, 0.0), (0.74, 0.36), (0.38, 0.72), (0.02, 0.36)]),
+        // ★ (estrella).
+        0x48 => {
+            let (cx, cy) = (0.40f32, 0.34f32);
+            let pts: Vec<(f32, f32)> = (0..10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { 0.38 } else { 0.15 };
+                    let a = std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                    (cx + r * a.cos(), cy + r * a.sin())
+                })
+                .collect();
+            poly(&mut p, &pts);
+        }
+        _ => return None,
+    }
+    Some(p)
 }
