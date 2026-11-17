@@ -55,7 +55,10 @@ pub fn stroke(lines: &[Polyline], p: &StrokeParams, r: &mut Rasterizer) {
         // Quitamos puntos repetidos.
         let mut pts: Vec<Pt> = Vec::with_capacity(line.pts.len());
         for &q in &line.pts {
-            if pts.last().is_none_or(|l: &Pt| (l.x - q.x).abs() > 1e-4 || (l.y - q.y).abs() > 1e-4) {
+            if pts
+                .last()
+                .is_none_or(|l: &Pt| (l.x - q.x).abs() > 1e-4 || (l.y - q.y).abs() > 1e-4)
+            {
                 pts.push(q);
             }
         }
@@ -95,7 +98,9 @@ pub fn stroke(lines: &[Polyline], p: &StrokeParams, r: &mut Rasterizer) {
         for i in 0..seg_count {
             let a = pts[i];
             let b = pts[(i + 1) % n];
-            let Some((_, nrm)) = dir_normal(a, b) else { continue };
+            let Some((_, nrm)) = dir_normal(a, b) else {
+                continue;
+            };
             let o = Pt::new(nrm.x * hw, nrm.y * hw);
             emit(
                 &[
@@ -171,7 +176,11 @@ fn join(prev: Pt, cur: Pt, next: Pt, p: &StrokeParams, emit: &mut dyn FnMut(&[Pt
             let ndot = n0.x * n1.x + n0.y * n1.y;
             let denom = 1.0 + ndot;
             // Relación longitud de inglete / grosor = 1/sin(θ/2) = sqrt(2/(1+cosφ)).
-            let ratio = if denom > 1e-6 { (2.0 / denom).sqrt() } else { f32::INFINITY };
+            let ratio = if denom > 1e-6 {
+                (2.0 / denom).sqrt()
+            } else {
+                f32::INFINITY
+            };
             if ratio <= p.miter_limit {
                 let k = hw / denom;
                 let tip = Pt::new(cur.x + s * (n0.x + n1.x) * k, cur.y + s * (n0.y + n1.y) * k);
@@ -186,7 +195,9 @@ fn join(prev: Pt, cur: Pt, next: Pt, p: &StrokeParams, emit: &mut dyn FnMut(&[Pt
 /// Remate en `end`, siendo `from` el punto anterior del trazo.
 fn cap(from: Pt, end: Pt, p: &StrokeParams, emit: &mut dyn FnMut(&[Pt])) {
     let hw = p.half_width;
-    let Some((d, nrm)) = dir_normal(from, end) else { return };
+    let Some((d, nrm)) = dir_normal(from, end) else {
+        return;
+    };
     match p.cap {
         Cap::Butt => {}
         Cap::Round => emit(&circle(end, hw)),
@@ -319,7 +330,9 @@ mod tests {
             &mut r,
         );
         let mut rows = [0u32; 10];
-        r.render(false, |y, _, c| rows[y as usize] += c.iter().map(|&v| v as u32).sum::<u32>());
+        r.render(false, |y, _, c| {
+            rows[y as usize] += c.iter().map(|&v| v as u32).sum::<u32>()
+        });
         assert_eq!(rows[4], 8 * 255);
         assert_eq!(rows[5], 8 * 255);
         assert_eq!(rows[3], 0);

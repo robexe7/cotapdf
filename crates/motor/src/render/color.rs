@@ -62,7 +62,11 @@ impl ColorSpace {
                 c.get(1).copied().unwrap_or(0.0),
                 c.get(2).copied().unwrap_or(0.0),
             ),
-            ColorSpace::Indexed { base, hival, lookup } => {
+            ColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
                 let idx = (c.first().copied().unwrap_or(0.0).round().max(0.0) as u32).min(*hival)
                     as usize;
                 let n = base.ncomps();
@@ -174,7 +178,9 @@ impl ColorSpace {
                             doc.resolve(a.get(1)?).ok()?.as_array()?.len().max(1)
                         };
                         // Separation /All = registro (todas las tintas): negro.
-                        if kind == b"Separation" && a.get(1).and_then(|o| o.as_name()) == Some(b"None") {
+                        if kind == b"Separation"
+                            && a.get(1).and_then(|o| o.as_name()) == Some(b"None")
+                        {
                             return Some(ColorSpace::Tint {
                                 n,
                                 alt: Box::new(ColorSpace::Gray),
@@ -351,12 +357,28 @@ impl Function {
                 if funcs.is_empty() {
                     return vec![0.0];
                 }
-                let x = input.first().copied().unwrap_or(0.0).clamp(domain.0, domain.1);
-                let i = bounds.iter().take_while(|b| x >= **b).count().min(funcs.len() - 1);
+                let x = input
+                    .first()
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(domain.0, domain.1);
+                let i = bounds
+                    .iter()
+                    .take_while(|b| x >= **b)
+                    .count()
+                    .min(funcs.len() - 1);
                 let lo = if i == 0 { domain.0 } else { bounds[i - 1] };
-                let hi = if i < bounds.len() { bounds[i] } else { domain.1 };
+                let hi = if i < bounds.len() {
+                    bounds[i]
+                } else {
+                    domain.1
+                };
                 let (e0, e1) = encode.get(i).copied().unwrap_or((0.0, 1.0));
-                let t = if hi > lo { e0 + (x - lo) / (hi - lo) * (e1 - e0) } else { e0 };
+                let t = if hi > lo {
+                    e0 + (x - lo) / (hi - lo) * (e1 - e0)
+                } else {
+                    e0
+                };
                 funcs[i].eval(&[t])
             }
             Function::Sampled {
@@ -373,7 +395,11 @@ impl Function {
                 let (d0, d1) = domain.first().copied().unwrap_or((0.0, 1.0));
                 let (e0, e1) = encode.first().copied().unwrap_or((0.0, 1.0));
                 let x = x.clamp(d0.min(d1), d0.max(d1));
-                let e = if d1 != d0 { e0 + (x - d0) / (d1 - d0) * (e1 - e0) } else { e0 };
+                let e = if d1 != d0 {
+                    e0 + (x - d0) / (d1 - d0) * (e1 - e0)
+                } else {
+                    e0
+                };
                 let idx = (e.round().max(0.0) as usize).min(size.first().copied().unwrap_or(1) - 1);
                 let max = ((1u64 << *bps) - 1) as f32;
                 (0..*outputs)

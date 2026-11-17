@@ -22,9 +22,15 @@ const MAX_OBJECTS: usize = 50_000_000;
 pub enum XrefEntry {
     Free,
     /// Objeto en el fichero, en ese desplazamiento.
-    Offset { offset: u64, gen: u16 },
+    Offset {
+        offset: u64,
+        gen: u16,
+    },
     /// Objeto dentro de un object stream.
-    Compressed { stream: u32, index: u32 },
+    Compressed {
+        stream: u32,
+        index: u32,
+    },
 }
 
 pub struct Xref {
@@ -188,11 +194,7 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
     }
 }
 
-fn read_xref_stream(
-    data: &[u8],
-    off: usize,
-    entries: &mut Vec<Option<XrefEntry>>,
-) -> Result<Dict> {
+fn read_xref_stream(data: &[u8], off: usize, entries: &mut Vec<Option<XrefEntry>>) -> Result<Dict> {
     let (_, obj) = Parser::new(data, off).parse_indirect(|_| None)?;
     let Object::Stream(s) = obj else {
         return Err(Error::syntax("se esperaba un xref stream"));
@@ -206,7 +208,11 @@ fn read_xref_stream(
         .dict
         .get(b"W")
         .and_then(|o| o.as_array())
-        .map(|a| a.iter().map(|o| o.as_int().unwrap_or(0).clamp(0, 8) as usize).collect())
+        .map(|a| {
+            a.iter()
+                .map(|o| o.as_int().unwrap_or(0).clamp(0, 8) as usize)
+                .collect()
+        })
         .unwrap_or_default();
     if w.len() < 3 {
         return Err(Error::syntax("xref stream sin /W válido"));
@@ -228,7 +234,9 @@ fn read_xref_stream(
         return Err(Error::syntax("xref stream con /W vacío"));
     }
     let field = |p: usize, n: usize| -> u64 {
-        dec[p..p + n].iter().fold(0u64, |acc, &b| (acc << 8) | b as u64)
+        dec[p..p + n]
+            .iter()
+            .fold(0u64, |acc, &b| (acc << 8) | b as u64)
     };
 
     let mut pos = 0usize;
@@ -277,9 +285,10 @@ pub fn reconstruct(data: &[u8]) -> Result<Xref> {
     // o, en último caso, el objeto /Type /Catalog.
     if trailer.get(b"Root").is_none() {
         for e in entries.iter() {
-            let Some(XrefEntry::Offset { offset, .. }) = e else { continue };
-            let Ok((id, obj)) = Parser::new(data, *offset as usize).parse_indirect(|_| None)
-            else {
+            let Some(XrefEntry::Offset { offset, .. }) = e else {
+                continue;
+            };
+            let Ok((id, obj)) = Parser::new(data, *offset as usize).parse_indirect(|_| None) else {
                 continue;
             };
             let Some(d) = obj.as_dict() else { continue };
@@ -346,8 +355,12 @@ pub fn reconstruct_entries(data: &[u8]) -> Vec<Option<XrefEntry>> {
             continue;
         };
         let Ok(raw) = s.raw(data) else { continue };
-        let Ok(dec) = filter::decode(raw, &s.dict) else { continue };
-        let Ok(os) = ObjStm::parse(dec, &s.dict) else { continue };
+        let Ok(dec) = filter::decode(raw, &s.dict) else {
+            continue;
+        };
+        let Ok(os) = ObjStm::parse(dec, &s.dict) else {
+            continue;
+        };
         for (i, &(n, _)) in os.offsets.iter().enumerate() {
             let n = n as usize;
             if n >= MAX_OBJECTS {

@@ -9,6 +9,7 @@ use memchr::memmem;
 use super::color::ColorSpace;
 use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
+use super::display::PathRef;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
 use super::stroke::{Cap, Join};
@@ -84,6 +85,15 @@ impl GState {
     }
 }
 
+/// Imagen pendiente de decodificar (se decodifican todas juntas en paralelo).
+struct PendingImage {
+    num: Option<u32>,
+    stream: Stream,
+    res: Dict,
+    fill: [u8; 3],
+    item: usize,
+}
+
 pub struct Interpreter<'d> {
     doc: &'d Document,
     list: DisplayList,
@@ -99,6 +109,8 @@ pub struct Interpreter<'d> {
     depth: u32,
     forms: Vec<u32>,
     fonts: HashMap<usize, Arc<Font>>,
+    last_style: Option<Arc<StrokeStyle>>,
+    pending: Vec<PendingImage>,
 }
 
 /// Interpreta una página completa.
@@ -109,8 +121,24 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
         None => None,
     }
     .unwrap_or_default();
+    let timing = std::env::var_os("MOTOR_TIMING").is_some();
+    let t = std::time::Instant::now();
     let data = page_contents(doc, page);
+    let t_decode = t.elapsed();
+    let t = std::time::Instant::now();
     it.run(&data, &resources);
+    let t_run = t.elapsed();
+    let t = std::time::Instant::now();
+    it.decode_images();
+    if timing {
+        eprintln!(
+            "[tiempos] contenido {:.1} MB: descomprimir {:.1} ms, interpretar {:.1} ms, imágenes {:.1} ms",
+            data.len() as f64 / 1e6,
+            t_decode.as_secs_f64() * 1e3,
+            t_run.as_secs_f64() * 1e3,
+            t.elapsed().as_secs_f64() * 1e3
+        );
+    }
     // Recortes que quedaron abiertos (contenido mal balanceado).
     let open = it.gs.clips;
     for _ in 0..open {
@@ -121,27 +149,55 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
 
 /// Concatena el contenido de la página (puede ser un stream o un array de streams).
 fn page_contents(doc: &Document, page: &Page) -> Vec<u8> {
-    let mut out = Vec::new();
-    let Some(c) = page.dict.get(b"Contents") else { return out };
-    let Ok(c) = doc.resolve(c) else { return out };
-    let mut push = |s: &Stream| {
-        if let Ok(d) = doc.decode_stream(s) {
-            out.extend_from_slice(&d);
-            out.push(b'\n');
-        }
+    let Some(c) = page.dict.get(b"Contents") else {
+        return Vec::new();
     };
-    match &*c {
-        Object::Stream(s) => push(s),
-        Object::Array(a) => {
-            for o in a {
-                if let Ok(r) = doc.resolve(o) {
-                    if let Some(s) = r.as_stream() {
-                        push(s);
-                    }
-                }
-            }
-        }
-        _ => {}
+    let Ok(c) = doc.resolve(c) else {
+        return Vec::new();
+    };
+    let streams: Vec<Arc<Object>> = match &*c {
+        Object::Stream(s) => vec![Arc::new(Object::Stream(s.clone()))],
+        Object::Array(a) => a
+            .iter()
+            .filter_map(|o| match o {
+                Object::Ref(r) => doc.get(*r).ok(),
+                o => Some(Arc::new(o.clone())),
+            })
+            .filter(|o| o.as_stream().is_some())
+            .collect(),
+        _ => Vec::new(),
+    };
+    // Los planos traen decenas de MB comprimidos repartidos en varios streams:
+    // se descomprimen a la vez, uno por hilo.
+    let decoded: Vec<Vec<u8>> = if streams.len() > 1 {
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = streams
+                .iter()
+                .map(|o| {
+                    sc.spawn(move || {
+                        doc.decode_stream(o.as_stream().unwrap())
+                            .unwrap_or_default()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    } else {
+        streams
+            .iter()
+            .map(|o| {
+                doc.decode_stream(o.as_stream().unwrap())
+                    .unwrap_or_default()
+            })
+            .collect()
+    };
+    let mut out = Vec::with_capacity(decoded.iter().map(|d| d.len() + 1).sum());
+    for d in decoded {
+        out.extend_from_slice(&d);
+        out.push(b'\n');
     }
     out
 }
@@ -167,6 +223,8 @@ impl<'d> Interpreter<'d> {
             depth: 0,
             forms: Vec::new(),
             fonts: HashMap::new(),
+            last_style: None,
+            pending: Vec::new(),
         }
     }
 
@@ -219,6 +277,48 @@ impl<'d> Interpreter<'d> {
 
     fn op(&mut self, op: &[u8], a: &[Object], res: &Dict) {
         let n = |i: usize| a.get(i).map(num).unwrap_or(0.0);
+        // Camino rápido: en un plano CAD casi todo son l/c/m/h/S/f. Se despachan
+        // por un solo byte antes de la comparación general de operadores.
+        if op.len() == 1 {
+            match op[0] {
+                b'l' if a.len() >= 2 => {
+                    let p = self.user(n(0), n(1));
+                    self.ensure_current(p);
+                    self.path.line_to(p);
+                    self.current = Some(p);
+                    return;
+                }
+                b'c' if a.len() >= 6 => {
+                    let (c1, c2, p) = (
+                        self.user(n(0), n(1)),
+                        self.user(n(2), n(3)),
+                        self.user(n(4), n(5)),
+                    );
+                    self.ensure_current(c1);
+                    self.path.cubic_to(c1, c2, p);
+                    self.current = Some(p);
+                    return;
+                }
+                b'm' if a.len() >= 2 => {
+                    let p = self.user(n(0), n(1));
+                    self.path.move_to(p);
+                    self.current = Some(p);
+                    self.subpath_start = p;
+                    return;
+                }
+                b'h' => {
+                    if self.current.is_some() {
+                        self.path.close();
+                        self.current = Some(self.subpath_start);
+                    }
+                    return;
+                }
+                b'S' => return self.paint(false, true, false),
+                b'f' => return self.paint(true, false, false),
+                b'n' => return self.paint(false, false, false),
+                _ => {}
+            }
+        }
         match op {
             // --- Estado gráfico ---
             b"q" => {
@@ -274,7 +374,11 @@ impl<'d> Interpreter<'d> {
                 self.current = Some(p);
             }
             b"c" if a.len() >= 6 => {
-                let (c1, c2, p) = (self.user(n(0), n(1)), self.user(n(2), n(3)), self.user(n(4), n(5)));
+                let (c1, c2, p) = (
+                    self.user(n(0), n(1)),
+                    self.user(n(2), n(3)),
+                    self.user(n(4), n(5)),
+                );
                 self.ensure_current(c1);
                 self.path.cubic_to(c1, c2, p);
                 self.current = Some(p);
@@ -351,11 +455,13 @@ impl<'d> Interpreter<'d> {
             }
             b"k" => {
                 self.gs.fill_cs = ColorSpace::Cmyk;
-                self.gs.fill = ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+                self.gs.fill =
+                    ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
             }
             b"K" => {
                 self.gs.stroke_cs = ColorSpace::Cmyk;
-                self.gs.stroke = ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+                self.gs.stroke =
+                    ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
             }
             b"cs" | b"CS" => {
                 if let Some(o) = a.first() {
@@ -372,12 +478,22 @@ impl<'d> Interpreter<'d> {
             }
             b"sc" | b"scn" | b"SC" | b"SCN" => {
                 let fill = op[0] == b's';
-                let cs = if fill { &self.gs.fill_cs } else { &self.gs.stroke_cs };
-                let rgb = if matches!(cs, ColorSpace::Pattern) || a.last().is_some_and(|o| o.as_name().is_some()) {
+                let cs = if fill {
+                    &self.gs.fill_cs
+                } else {
+                    &self.gs.stroke_cs
+                };
+                let rgb = if matches!(cs, ColorSpace::Pattern)
+                    || a.last().is_some_and(|o| o.as_name().is_some())
+                {
                     self.warn("patrones y degradados (de momento en gris)");
                     [160, 160, 160]
                 } else {
-                    let comps: Vec<f32> = a.iter().filter_map(|o| o.as_f64()).map(|v| v as f32).collect();
+                    let comps: Vec<f32> = a
+                        .iter()
+                        .filter_map(|o| o.as_f64())
+                        .map(|v| v as f32)
+                        .collect();
                     cs.to_rgb8(&comps)
                 };
                 if fill {
@@ -489,23 +605,27 @@ impl<'d> Interpreter<'d> {
     }
 
     fn paint(&mut self, fill: bool, stroke: bool, even_odd: bool) {
-        let path = std::mem::take(&mut self.path);
         self.current = None;
         let clip = self.pending_clip.take();
-        if path.is_empty() {
+        if self.path.is_empty() {
             return;
         }
-        let bbox = path.bbox();
-        let clip_path = clip.map(|_| path.clone());
-        if fill && stroke {
-            self.emit_fill(path.clone(), even_odd, bbox);
-            self.emit_stroke(path, bbox);
-        } else if fill {
+        let bbox = self.path.bbox();
+        // Una sola copia a la arena, compartida por relleno, trazo y recorte.
+        let path = if fill || stroke || clip.is_some() {
+            self.list.push_path(&self.path.segs)
+        } else {
+            PathRef { verb: 0, nverbs: 0, pt: 0, npts: 0 }
+        };
+        // Se vacía conservando la memoria reservada para el siguiente trazado.
+        self.path.segs.clear();
+        if fill {
             self.emit_fill(path, even_odd, bbox);
-        } else if stroke {
+        }
+        if stroke {
             self.emit_stroke(path, bbox);
         }
-        if let (Some(eo), Some(path)) = (clip, clip_path) {
+        if let Some(eo) = clip {
             self.list.items.push(Item::PushClip {
                 path,
                 even_odd: eo,
@@ -515,7 +635,7 @@ impl<'d> Interpreter<'d> {
         }
     }
 
-    fn emit_fill(&mut self, path: Path, even_odd: bool, bbox: BBox) {
+    fn emit_fill(&mut self, path: PathRef, even_odd: bool, bbox: BBox) {
         self.list.items.push(Item::Fill {
             path,
             even_odd,
@@ -525,7 +645,7 @@ impl<'d> Interpreter<'d> {
         });
     }
 
-    fn emit_stroke(&mut self, path: Path, bbox: BBox) {
+    fn emit_stroke(&mut self, path: PathRef, bbox: BBox) {
         let ex = self.gs.ctm.expansion();
         let width = (self.gs.line_width * ex) as f32;
         let style = StrokeStyle {
@@ -536,10 +656,25 @@ impl<'d> Interpreter<'d> {
             dash: self.gs.dash.iter().map(|d| (d * ex) as f32).collect(),
             dash_phase: (self.gs.dash_phase * ex) as f32,
         };
-        let grow = width * 0.5 * if self.gs.join == Join::Miter { style.miter_limit.min(4.0) } else { 1.0 };
+        let grow = width
+            * 0.5
+            * if self.gs.join == Join::Miter {
+                style.miter_limit.min(4.0)
+            } else {
+                1.0
+            };
+        // Miles de líneas seguidas comparten estilo: se reutiliza el mismo.
+        let style = match &self.last_style {
+            Some(s) if **s == style => s.clone(),
+            _ => {
+                let s = Arc::new(style);
+                self.last_style = Some(s.clone());
+                s
+            }
+        };
         self.list.items.push(Item::Stroke {
             path,
-            style: Arc::new(style),
+            style,
             color: self.gs.stroke,
             alpha: self.gs.stroke_alpha,
             bbox: bbox.expand(grow),
@@ -557,7 +692,9 @@ impl<'d> Interpreter<'d> {
     }
 
     fn ext_gstate(&mut self, name: &[u8], res: &Dict) {
-        let Some((_, gso)) = self.lookup(res, b"ExtGState", name) else { return };
+        let Some((_, gso)) = self.lookup(res, b"ExtGState", name) else {
+            return;
+        };
         let Some(d) = gso.as_dict() else { return };
         for (k, v) in d.iter() {
             let v = match self.doc.resolve(v) {
@@ -612,11 +749,13 @@ impl<'d> Interpreter<'d> {
     }
 
     fn xobject(&mut self, name: &[u8], res: &Dict) {
-        let Some((num, obj)) = self.lookup(res, b"XObject", name) else { return };
+        let Some((num, obj)) = self.lookup(res, b"XObject", name) else {
+            return;
+        };
         let Some(s) = obj.as_stream() else { return };
         match s.dict.get_name(b"Subtype") {
             Some(b"Form") => self.form(num, s, res),
-            Some(b"Image") => self.image(s, res),
+            Some(b"Image") => self.image(num, s, res),
             _ => {}
         }
     }
@@ -661,8 +800,9 @@ impl<'d> Interpreter<'d> {
                 p.line_to(self.user(v[0], v[3]));
                 p.close();
                 let bbox = p.bbox();
+                let path = self.list.push_path(&p.segs);
                 self.list.items.push(Item::PushClip {
-                    path: p,
+                    path,
                     even_odd: false,
                     bbox,
                 });
@@ -694,36 +834,8 @@ impl<'d> Interpreter<'d> {
         }
     }
 
-    fn image(&mut self, s: &Stream, res: &Dict) {
-        match image::decode(self.doc, s, Some(res), self.gs.fill) {
-            Ok(img) => self.push_image(img),
-            Err(e) => {
-                let msg = format!("{e}");
-                self.warn(&msg);
-                // Marcador gris donde iría la imagen.
-                let mut p = Path::new();
-                for (i, (x, y)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
-                    let q = self.user(x, y);
-                    if i == 0 {
-                        p.move_to(q)
-                    } else {
-                        p.line_to(q)
-                    }
-                }
-                p.close();
-                let bbox = p.bbox();
-                self.list.items.push(Item::Fill {
-                    path: p,
-                    even_odd: false,
-                    color: [225, 225, 225],
-                    alpha: self.gs.fill_alpha,
-                    bbox,
-                });
-            }
-        }
-    }
-
-    fn push_image(&mut self, img: Arc<image::Image>) {
+    /// Apunta la imagen; se decodifica después, en paralelo con las demás.
+    fn image(&mut self, num: Option<usize>, s: &Stream, res: &Dict) {
         let m = self.gs.ctm;
         let bbox = BBox {
             x0: 0.0,
@@ -732,12 +844,104 @@ impl<'d> Interpreter<'d> {
             y1: 1.0,
         }
         .transform(&m);
+        // Solo hace falta /ColorSpace de los recursos para decodificar.
+        let mut cs_res = Dict::new();
+        if let Some(cs) = res.get(b"ColorSpace") {
+            cs_res.insert(b"ColorSpace".to_vec(), cs.clone());
+        }
+        self.pending.push(PendingImage {
+            num: num.map(|n| n as u32),
+            stream: s.clone(),
+            res: cs_res,
+            fill: self.gs.fill,
+            item: self.list.items.len(),
+        });
         self.list.items.push(Item::Image {
-            image: img,
+            image: Arc::new(image::Image {
+                width: 0,
+                height: 0,
+                rgba: Vec::new(),
+            }),
             matrix: m,
             alpha: self.gs.fill_alpha,
             bbox,
         });
+    }
+
+    /// Decodifica todas las imágenes apuntadas repartiéndolas entre hilos.
+    /// Una imagen usada varias veces se decodifica una sola vez.
+    fn decode_images(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            return;
+        }
+        // Agrupa usos de la misma imagen (las máscaras dependen además del color).
+        let mut jobs: Vec<(usize, Vec<usize>)> = Vec::new();
+        let mut seen: HashMap<(u32, [u8; 3]), usize> = HashMap::new();
+        for (i, p) in pending.iter().enumerate() {
+            match p.num.map(|n| (n, p.fill)) {
+                Some(k) => match seen.get(&k) {
+                    Some(&j) => jobs[j].1.push(i),
+                    None => {
+                        seen.insert(k, jobs.len());
+                        jobs.push((i, vec![i]));
+                    }
+                },
+                None => jobs.push((i, vec![i])),
+            }
+        }
+        let doc = self.doc;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(jobs.len());
+        let results: Vec<std::sync::Mutex<Option<Result<Arc<image::Image>>>>> =
+            jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..threads {
+                sc.spawn(|| loop {
+                    let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((first, _)) = jobs.get(j) else { break };
+                    let p = &pending[*first];
+                    let r = image::decode(doc, &p.stream, Some(&p.res), p.fill);
+                    *results[j].lock().unwrap() = Some(r);
+                });
+            }
+        });
+        for ((_, uses), r) in jobs.iter().zip(results) {
+            let r = r.into_inner().unwrap().unwrap_or_else(|| Err(crate::error::Error::invalid("imagen")));
+            match r {
+                Ok(img) => {
+                    for &u in uses {
+                        if let Item::Image { image, .. } = &mut self.list.items[pending[u].item] {
+                            *image = img.clone();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.warn(&e.to_string());
+                    for &u in uses {
+                        // Marcador gris donde iría la imagen.
+                        let idx = pending[u].item;
+                        let (m, alpha, bbox) = match &self.list.items[idx] {
+                            Item::Image { matrix, alpha, bbox, .. } => (*matrix, *alpha, *bbox),
+                            _ => continue,
+                        };
+                        let path = self
+                            .list
+                            .push_path_transformed(&Path::rect(0.0, 0.0, 1.0, 1.0).segs, &m);
+                        self.list.items[idx] = Item::Fill {
+                            path,
+                            even_odd: false,
+                            color: [225, 225, 225],
+                            alpha,
+                            bbox,
+                        };
+                    }
+                }
+            }
+        }
     }
 
     /// `BI <dict> ID <datos> EI`.
@@ -760,7 +964,7 @@ impl<'d> Interpreter<'d> {
             }
         }
         let start = lex.pos() + 1; // un espacio tras ID
-        // Fin: "EI" rodeado de espacios.
+                                   // Fin: "EI" rodeado de espacios.
         let mut end = None;
         let mut from = start.min(data.len());
         while let Some(rel) = memmem::find(&data[from..], b"EI") {
@@ -787,7 +991,7 @@ impl<'d> Interpreter<'d> {
             dict: image::expand_inline_dict(&dict),
             data: StreamData::Owned(bytes),
         };
-        self.image(&stream, res);
+        self.image(None, &stream, res);
     }
 
     // ------------------------------------------------------------------
@@ -817,7 +1021,9 @@ impl<'d> Interpreter<'d> {
     }
 
     fn show(&mut self, s: &[u8]) {
-        let Some(font) = self.gs.text.font.clone() else { return };
+        let Some(font) = self.gs.text.font.clone() else {
+            return;
+        };
         let ts = self.gs.text.clone();
         let mut pos = 0;
         while pos < s.len() {
@@ -830,13 +1036,13 @@ impl<'d> Interpreter<'d> {
                     let trm = Matrix::new(ts.size * ts.hscale, 0.0, 0.0, ts.size, 0.0, ts.rise)
                         .then(&self.tm)
                         .then(&self.gs.ctm);
-                    let path = glyph.transform(&trm);
-                    if !path.is_empty() {
-                        let bbox = path.bbox();
+                    if !glyph.is_empty() {
+                        let path = self.list.push_path_transformed(&glyph.segs, &trm);
+                        let bbox = self.list.path(path).bbox();
                         let fill = matches!(ts.mode, 0 | 2 | 4 | 6);
                         let stroke = matches!(ts.mode, 1 | 2 | 5 | 6);
                         if fill {
-                            self.emit_fill(path.clone(), false, bbox);
+                            self.emit_fill(path, false, bbox);
                         }
                         if stroke {
                             // El grosor de línea del texto vive en espacio de texto.
@@ -848,7 +1054,11 @@ impl<'d> Interpreter<'d> {
                     }
                 }
             }
-            let space = if len == 1 && code == 32 { ts.word_spacing } else { 0.0 };
+            let space = if len == 1 && code == 32 {
+                ts.word_spacing
+            } else {
+                0.0
+            };
             let tx = (w0 * ts.size + ts.char_spacing + space) * ts.hscale;
             self.tm = Matrix::translate(tx, 0.0).then(&self.tm);
         }

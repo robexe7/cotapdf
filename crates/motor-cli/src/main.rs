@@ -80,7 +80,11 @@ fn render_cmd(args: &[String]) -> Result<(), String> {
         "Página {n}: {}x{} px a {dpi} ppp → {out}",
         pix.width, pix.height
     );
-    println!("Elementos: {f} rellenos, {s} trazos, {i} imágenes, {c} recortes");
+    println!(
+        "Elementos: {f} rellenos, {s} trazos, {i} imágenes, {c} recortes ({:.1} MB en memoria, {} segmentos)",
+        list.memory_bytes() as f64 / 1e6,
+        list.verbs.len()
+    );
     println!("Abrir:            {}", ms(t_open));
     println!("Localizar página: {}", ms(t_page));
     println!("Interpretar:      {}", ms(t_list));

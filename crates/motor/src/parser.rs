@@ -177,9 +177,7 @@ impl<'a> Parser<'a> {
             _ => None,
         };
         let len = match declared {
-            Some(n) if n >= 0 && endstream_at(data, start.saturating_add(n as usize)) => {
-                n as usize
-            }
+            Some(n) if n >= 0 && endstream_at(data, start.saturating_add(n as usize)) => n as usize,
             // /Length ausente o incorrecto: buscamos "endstream".
             _ => find_endstream(data, start)?,
         };
@@ -211,8 +209,8 @@ fn find_endstream(data: &[u8], start: usize) -> Result<usize> {
     let hay = data
         .get(start..)
         .ok_or_else(|| Error::syntax("stream fuera del fichero"))?;
-    let rel = memmem::find(hay, b"endstream")
-        .ok_or_else(|| Error::syntax("stream sin 'endstream'"))?;
+    let rel =
+        memmem::find(hay, b"endstream").ok_or_else(|| Error::syntax("stream sin 'endstream'"))?;
     let mut end = start + rel;
     if end > start && data[end - 1] == b'\n' {
         end -= 1;

@@ -41,17 +41,60 @@ fn bit_sample(row: &[u8], idx: usize, bpc: u32) -> u32 {
     }
 }
 
-/// Muestras crudas decodificadas (sin filtros de imagen todavía soportados).
-fn samples(doc: &Document, s: &Stream) -> Result<Vec<u8>> {
-    if let Some(f) = last_filter(&s.dict) {
-        if filter::is_image_filter(&f) {
-            return Err(Error::Unsupported(format!(
-                "imagen {}",
-                String::from_utf8_lossy(&f)
-            )));
+/// Muestras decodificadas. Si venían de un JPEG, también (ancho, alto, componentes)
+/// reales del JPEG, que mandan sobre lo que diga el diccionario.
+fn samples(doc: &Document, s: &Stream) -> Result<(Vec<u8>, Option<(usize, usize, usize)>)> {
+    match last_filter(&s.dict) {
+        Some(f) if f == b"DCTDecode" || f == b"DCT" => {
+            let raw = doc.decode_stream(s)?;
+            let (data, w, h, n) = decode_jpeg(&raw)?;
+            Ok((data, Some((w, h, n))))
+        }
+        Some(f) if filter::is_image_filter(&f) => Err(Error::Unsupported(format!(
+            "imagen {}",
+            String::from_utf8_lossy(&f)
+        ))),
+        _ => Ok((doc.decode_stream(s)?, None)),
+    }
+}
+
+/// ¿Lleva el JPEG la marca APP14 de Adobe? (sus CMYK van invertidos)
+fn has_adobe_marker(raw: &[u8]) -> bool {
+    raw.windows(9)
+        .take(64 * 1024)
+        .any(|w| w[0] == 0xFF && w[1] == 0xEE && &w[4..9] == b"Adobe")
+}
+
+/// Decodifica un JPEG a muestras de 8 bits: (datos, ancho, alto, componentes).
+fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
+    use zune_jpeg::zune_core::colorspace::ColorSpace as ZCs;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    use zune_jpeg::JpegDecoder;
+
+    let err = |e: zune_jpeg::errors::DecodeErrors| Error::invalid(format!("JPEG: {e:?}"));
+    let mut probe = JpegDecoder::new(raw);
+    probe.decode_headers().map_err(err)?;
+    let input = probe.get_input_colorspace().unwrap_or(ZCs::YCbCr);
+    let (out, n) = match input {
+        ZCs::Luma => (ZCs::Luma, 1),
+        ZCs::CMYK => (ZCs::CMYK, 4),
+        // YCCK (CMYK de Adobe con transformada): zune lo convierte bien a RGB.
+        _ => (ZCs::RGB, 3),
+    };
+    let opts = DecoderOptions::default()
+        .jpeg_set_out_colorspace(out)
+        .set_max_width(1 << 16)
+        .set_max_height(1 << 16)
+        .set_strict_mode(false);
+    let mut dec = JpegDecoder::new_with_options(raw, opts);
+    let mut data = dec.decode().map_err(err)?;
+    let info = dec.info().ok_or_else(|| Error::invalid("JPEG sin cabecera"))?;
+    if n == 4 && has_adobe_marker(raw) {
+        for v in data.iter_mut() {
+            *v = 255 - *v;
         }
     }
-    doc.decode_stream(s)
+    Ok((data, info.width as usize, info.height as usize, n))
 }
 
 /// Decodifica una imagen. `fill` es el color actual (para máscaras /ImageMask).
@@ -62,22 +105,31 @@ pub fn decode(
     fill: [u8; 3],
 ) -> Result<Arc<Image>> {
     let d = &s.dict;
-    let int = |k: &[u8]| d.get(k).and_then(|o| doc.resolve(o).ok()).and_then(|o| o.as_int());
-    let w = int(b"Width").unwrap_or(0).max(0) as usize;
-    let h = int(b"Height").unwrap_or(0).max(0) as usize;
-    if w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 {
-        return Err(Error::invalid("imagen con tamaño inválido"));
-    }
+    let int = |k: &[u8]| {
+        d.get(k)
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_int())
+    };
+    let mut w = int(b"Width").unwrap_or(0).max(0) as usize;
+    let mut h = int(b"Height").unwrap_or(0).max(0) as usize;
     let is_mask = d
         .get(b"ImageMask")
         .and_then(|o| o.as_bool())
         .unwrap_or(false);
-    let bpc = if is_mask {
+    let mut bpc = if is_mask {
         1
     } else {
         int(b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32
     };
-    let data = samples(doc, s)?;
+    let (data, jpeg) = samples(doc, s)?;
+    if let Some((jw, jh, _)) = jpeg {
+        w = jw;
+        h = jh;
+        bpc = 8;
+    }
+    if w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 {
+        return Err(Error::invalid("imagen con tamaño inválido"));
+    }
 
     // Submuestreo si es enorme.
     let step = {
@@ -91,10 +143,11 @@ pub fn decode(
     let mut rgba = vec![0u8; ow * oh * 4];
 
     let decode_arr: Option<Vec<f32>> = d.get(b"Decode").and_then(|o| {
-        doc.resolve(o)
-            .ok()?
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_f64().map(|f| f as f32)).collect())
+        doc.resolve(o).ok()?.as_array().map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_f64().map(|f| f as f32))
+                .collect()
+        })
     });
 
     if is_mask {
@@ -118,10 +171,21 @@ pub fn decode(
         }));
     }
 
-    let cs = match d.get(b"ColorSpace").or_else(|| d.get(b"CS")) {
+    let mut cs = match d.get(b"ColorSpace").or_else(|| d.get(b"CS")) {
         Some(o) => ColorSpace::parse(doc, o, resources).unwrap_or(ColorSpace::Gray),
         None => ColorSpace::Gray,
     };
+    // Un JPEG manda sobre el espacio de color declarado si no coinciden
+    // (p. ej. YCCK ya convertido a RGB).
+    if let Some((_, _, jn)) = jpeg {
+        if cs.ncomps() != jn {
+            cs = match jn {
+                1 => ColorSpace::Gray,
+                4 => ColorSpace::Cmyk,
+                _ => ColorSpace::Rgb,
+            };
+        }
+    }
     let n = cs.ncomps();
     let ranges: Vec<(f32, f32)> = match &decode_arr {
         Some(v) if v.len() >= 2 * n => v.chunks(2).map(|c| (c[0], c[1])).collect(),
@@ -212,14 +276,28 @@ pub fn decode(
 /// Decodifica una imagen de un canal (máscaras) como (ancho, alto, valores 0..255).
 fn decode_gray(doc: &Document, s: &Stream) -> Result<(usize, usize, Vec<u8>)> {
     let d = &s.dict;
-    let w = d.get_int(b"Width").unwrap_or(0).max(0) as usize;
-    let h = d.get_int(b"Height").unwrap_or(0).max(0) as usize;
+    let mut w = d.get_int(b"Width").unwrap_or(0).max(0) as usize;
+    let mut h = d.get_int(b"Height").unwrap_or(0).max(0) as usize;
+    let is_mask = d
+        .get(b"ImageMask")
+        .and_then(|o| o.as_bool())
+        .unwrap_or(false);
+    let mut bpc = if is_mask {
+        1
+    } else {
+        d.get_int(b"BitsPerComponent").unwrap_or(1).clamp(1, 16) as u32
+    };
+    let (mut data, jpeg) = samples(doc, s)?;
+    if let Some((jw, jh, n)) = jpeg {
+        (w, h, bpc) = (jw, jh, 8);
+        if n > 1 {
+            // Máscara JPEG en color (raro): nos quedamos con el primer canal.
+            data = data.chunks(n).map(|c| c[0]).collect();
+        }
+    }
     if w == 0 || h == 0 || w * h > MAX_PIXELS * 4 {
         return Err(Error::invalid("máscara con tamaño inválido"));
     }
-    let is_mask = d.get(b"ImageMask").and_then(|o| o.as_bool()).unwrap_or(false);
-    let bpc = if is_mask { 1 } else { d.get_int(b"BitsPerComponent").unwrap_or(1).clamp(1, 16) as u32 };
-    let data = samples(doc, s)?;
     let invert = d
         .get(b"Decode")
         .and_then(|o| o.as_array())

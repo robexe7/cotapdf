@@ -118,7 +118,9 @@ pub struct Dict {
 
 impl Dict {
     pub fn new() -> Self {
-        Dict { entries: Vec::new() }
+        Dict {
+            entries: Vec::new(),
+        }
     }
     pub fn get(&self, key: &[u8]) -> Option<&Object> {
         self.entries

@@ -119,7 +119,9 @@ impl TrueType {
     }
 
     pub fn has_subtable(&self, platform: u16, encoding: u16) -> bool {
-        self.subtables.iter().any(|&(p, e, _)| p == platform && e == encoding)
+        self.subtables
+            .iter()
+            .any(|&(p, e, _)| p == platform && e == encoding)
     }
 
     /// Busca `code` en la subtabla (plataforma, codificación).
@@ -265,7 +267,9 @@ impl TrueType {
         if depth > 8 {
             return;
         }
-        let Some((off, len)) = self.glyph_range(gid) else { return };
+        let Some((off, len)) = self.glyph_range(gid) else {
+            return;
+        };
         let g = &self.data[off..off + len];
         let nc = i16_at(g, 0);
         if nc >= 0 {
@@ -405,7 +409,10 @@ fn contour(pts: &[(Pt, bool)], path: &mut Path) {
     let mut cur = start;
     let mut ctrl: Option<Pt> = None;
     let quad = |c: Pt, p: Pt, cur: &mut Pt, path: &mut Path| {
-        let c1 = Pt::new(cur.x + (c.x - cur.x) * 2.0 / 3.0, cur.y + (c.y - cur.y) * 2.0 / 3.0);
+        let c1 = Pt::new(
+            cur.x + (c.x - cur.x) * 2.0 / 3.0,
+            cur.y + (c.y - cur.y) * 2.0 / 3.0,
+        );
         let c2 = Pt::new(p.x + (c.x - p.x) * 2.0 / 3.0, p.y + (c.y - p.y) * 2.0 / 3.0);
         path.cubic_to(c1, c2, p);
         *cur = p;

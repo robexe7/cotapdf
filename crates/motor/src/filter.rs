@@ -370,7 +370,10 @@ mod tests {
 
     #[test]
     fn run_length_basico() {
-        assert_eq!(run_length(&[2, b'a', b'b', b'c', 254, b'x', 128]), b"abcxxx");
+        assert_eq!(
+            run_length(&[2, b'a', b'b', b'c', 254, b'x', 128]),
+            b"abcxxx"
+        );
     }
 
     #[test]

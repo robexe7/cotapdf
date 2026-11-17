@@ -17,8 +17,15 @@ use crate::lexer::{Lexer, Token};
 use crate::object::{Dict, Object};
 
 enum Widths {
-    Simple { first: u32, w: Vec<f32>, missing: f32 },
-    Cid { default: f32, map: HashMap<u32, f32> },
+    Simple {
+        first: u32,
+        w: Vec<f32>,
+        missing: f32,
+    },
+    Cid {
+        default: f32,
+        map: HashMap<u32, f32>,
+    },
 }
 
 /// CMap de codificación (códigos de varios bytes → CID).
@@ -119,12 +126,18 @@ impl Font {
             .map(|data| parse_to_unicode(&data))
             .unwrap_or_default();
 
-        let base_font = d.get_name(b"BaseFont").map(strip_subset).unwrap_or(b"").to_vec();
+        let base_font = d
+            .get_name(b"BaseFont")
+            .map(strip_subset)
+            .unwrap_or(b"")
+            .to_vec();
 
         if subtype == b"Type0" {
             let enc_obj = get(d, b"Encoding");
             let encoding = match enc_obj.as_deref() {
-                Some(Object::Name(n)) if n == b"Identity-H" || n == b"Identity-V" => Encoding::Identity,
+                Some(Object::Name(n)) if n == b"Identity-H" || n == b"Identity-V" => {
+                    Encoding::Identity
+                }
                 Some(Object::Stream(s)) => match doc.decode_stream(s) {
                     Ok(data) => Encoding::Map(parse_code_map(&data)),
                     Err(_) => Encoding::Identity,
@@ -153,10 +166,13 @@ impl Font {
                 warnings.push(format!("fuente {kind} (sustituida)"));
             }
             let cid_to_gid = match get(&desc_font, b"CIDToGIDMap").as_deref() {
-                Some(Object::Stream(s)) => doc
-                    .decode_stream(s)
-                    .ok()
-                    .map(|b| b.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect()),
+                Some(Object::Stream(s)) => doc.decode_stream(s).ok().map(|b| {
+                    b.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect()
+                }),
                 _ => None,
             };
             let flags = fd.as_ref().and_then(|f| f.get_int(b"Flags")).unwrap_or(0);
@@ -246,7 +262,9 @@ impl Font {
             let cp = names[code as usize]
                 .as_deref()
                 .and_then(name_to_unicode)
-                .or_else(|| (base_table[code as usize] != 0).then_some(base_table[code as usize] as u32));
+                .or_else(|| {
+                    (base_table[code as usize] != 0).then_some(base_table[code as usize] as u32)
+                });
             if let Some(ch) = cp.and_then(char::from_u32) {
                 uni.insert(code, ch.to_string());
             }
@@ -316,7 +334,10 @@ impl Font {
                         break;
                     }
                     v = (v << 8) | s[pos + len - 1] as u32;
-                    if m.space.iter().any(|&(l, lo, hi)| l == len && v >= lo && v <= hi) {
+                    if m.space
+                        .iter()
+                        .any(|&(l, lo, hi)| l == len && v >= lo && v <= hi)
+                    {
                         return (v, len);
                     }
                 }
@@ -408,7 +429,9 @@ impl Font {
 
 /// Carga el programa de fuente incrustado (solo TrueType por ahora).
 fn load_program(doc: &Document, fd: Option<&Dict>) -> (Option<Arc<TrueType>>, &'static str) {
-    let Some(fd) = fd else { return (None, "ninguno") };
+    let Some(fd) = fd else {
+        return (None, "ninguno");
+    };
     if let Some(ff2) = fd.get(b"FontFile2").and_then(|o| doc.resolve(o).ok()) {
         if let Some(s) = ff2.as_stream() {
             if let Ok(data) = doc.decode_stream(s) {
@@ -469,7 +492,10 @@ fn hex_to_u32(b: &[u8]) -> u32 {
 }
 
 fn utf16be(b: &[u8]) -> String {
-    let units: Vec<u16> = b.chunks(2).map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+    let units: Vec<u16> = b
+        .chunks(2)
+        .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))
+        .collect();
     String::from_utf16_lossy(&units)
 }
 
@@ -581,7 +607,8 @@ fn parse_code_map(data: &[u8]) -> CodeMap {
         ops.push(tok);
         match (mode, ops.as_slice()) {
             (1, [Token::String(lo), Token::String(hi)]) => {
-                m.space.push((lo.len().clamp(1, 4), hex_to_u32(lo), hex_to_u32(hi)));
+                m.space
+                    .push((lo.len().clamp(1, 4), hex_to_u32(lo), hex_to_u32(hi)));
                 ops.clear();
             }
             (2, [Token::String(c), Token::Int(cid)]) => {
@@ -632,18 +659,79 @@ fn font_dirs() -> Vec<PathBuf> {
 fn candidates(family: &str, bold: bool, italic: bool) -> Vec<&'static str> {
     let style = (bold as u8) << 1 | italic as u8;
     match (family, style) {
-        ("serif", 0) => vec!["times.ttf", "Times New Roman.ttf", "LiberationSerif-Regular.ttf", "NotoSerif-Regular.ttf", "DejaVuSerif.ttf"],
-        ("serif", 1) => vec!["timesi.ttf", "Times New Roman Italic.ttf", "LiberationSerif-Italic.ttf", "NotoSerif-Italic.ttf"],
-        ("serif", 2) => vec!["timesbd.ttf", "Times New Roman Bold.ttf", "LiberationSerif-Bold.ttf", "NotoSerif-Bold.ttf"],
-        ("serif", _) => vec!["timesbi.ttf", "Times New Roman Bold Italic.ttf", "LiberationSerif-BoldItalic.ttf", "NotoSerif-BoldItalic.ttf"],
-        ("mono", 0) => vec!["cour.ttf", "Courier New.ttf", "LiberationMono-Regular.ttf", "DroidSansMono.ttf", "DejaVuSansMono.ttf"],
-        ("mono", 1) => vec!["couri.ttf", "Courier New Italic.ttf", "LiberationMono-Italic.ttf"],
-        ("mono", 2) => vec!["courbd.ttf", "Courier New Bold.ttf", "LiberationMono-Bold.ttf"],
-        ("mono", _) => vec!["courbi.ttf", "Courier New Bold Italic.ttf", "LiberationMono-BoldItalic.ttf"],
-        (_, 0) => vec!["arial.ttf", "Arial.ttf", "LiberationSans-Regular.ttf", "Roboto-Regular.ttf", "DejaVuSans.ttf"],
-        (_, 1) => vec!["ariali.ttf", "Arial Italic.ttf", "LiberationSans-Italic.ttf", "Roboto-Italic.ttf"],
-        (_, 2) => vec!["arialbd.ttf", "Arial Bold.ttf", "LiberationSans-Bold.ttf", "Roboto-Bold.ttf", "DejaVuSans-Bold.ttf"],
-        (_, _) => vec!["arialbi.ttf", "Arial Bold Italic.ttf", "LiberationSans-BoldItalic.ttf", "Roboto-BoldItalic.ttf"],
+        ("serif", 0) => vec![
+            "times.ttf",
+            "Times New Roman.ttf",
+            "LiberationSerif-Regular.ttf",
+            "NotoSerif-Regular.ttf",
+            "DejaVuSerif.ttf",
+        ],
+        ("serif", 1) => vec![
+            "timesi.ttf",
+            "Times New Roman Italic.ttf",
+            "LiberationSerif-Italic.ttf",
+            "NotoSerif-Italic.ttf",
+        ],
+        ("serif", 2) => vec![
+            "timesbd.ttf",
+            "Times New Roman Bold.ttf",
+            "LiberationSerif-Bold.ttf",
+            "NotoSerif-Bold.ttf",
+        ],
+        ("serif", _) => vec![
+            "timesbi.ttf",
+            "Times New Roman Bold Italic.ttf",
+            "LiberationSerif-BoldItalic.ttf",
+            "NotoSerif-BoldItalic.ttf",
+        ],
+        ("mono", 0) => vec![
+            "cour.ttf",
+            "Courier New.ttf",
+            "LiberationMono-Regular.ttf",
+            "DroidSansMono.ttf",
+            "DejaVuSansMono.ttf",
+        ],
+        ("mono", 1) => vec![
+            "couri.ttf",
+            "Courier New Italic.ttf",
+            "LiberationMono-Italic.ttf",
+        ],
+        ("mono", 2) => vec![
+            "courbd.ttf",
+            "Courier New Bold.ttf",
+            "LiberationMono-Bold.ttf",
+        ],
+        ("mono", _) => vec![
+            "courbi.ttf",
+            "Courier New Bold Italic.ttf",
+            "LiberationMono-BoldItalic.ttf",
+        ],
+        (_, 0) => vec![
+            "arial.ttf",
+            "Arial.ttf",
+            "LiberationSans-Regular.ttf",
+            "Roboto-Regular.ttf",
+            "DejaVuSans.ttf",
+        ],
+        (_, 1) => vec![
+            "ariali.ttf",
+            "Arial Italic.ttf",
+            "LiberationSans-Italic.ttf",
+            "Roboto-Italic.ttf",
+        ],
+        (_, 2) => vec![
+            "arialbd.ttf",
+            "Arial Bold.ttf",
+            "LiberationSans-Bold.ttf",
+            "Roboto-Bold.ttf",
+            "DejaVuSans-Bold.ttf",
+        ],
+        (_, _) => vec![
+            "arialbi.ttf",
+            "Arial Bold Italic.ttf",
+            "LiberationSans-BoldItalic.ttf",
+            "Roboto-BoldItalic.ttf",
+        ],
     }
 }
 
@@ -658,11 +746,24 @@ fn system_font(base: &[u8], flags: i64) -> Option<Arc<TrueType>> {
     }
     let mono = flags & 1 != 0 || name.contains("courier") || name.contains("mono");
     let serif = !mono
-        && (flags & 2 != 0 || name.contains("times") || name.contains("serif") && !name.contains("sans")
-            || name.contains("georgia") || name.contains("garamond") || name.contains("roman"));
-    let bold = flags & (1 << 18) != 0 || name.contains("bold") || name.contains("black") || name.contains("heavy");
+        && (flags & 2 != 0
+            || name.contains("times")
+            || name.contains("serif") && !name.contains("sans")
+            || name.contains("georgia")
+            || name.contains("garamond")
+            || name.contains("roman"));
+    let bold = flags & (1 << 18) != 0
+        || name.contains("bold")
+        || name.contains("black")
+        || name.contains("heavy");
     let italic = flags & 64 != 0 || name.contains("italic") || name.contains("oblique");
-    let family = if mono { "mono" } else if serif { "serif" } else { "sans" };
+    let family = if mono {
+        "mono"
+    } else if serif {
+        "serif"
+    } else {
+        "sans"
+    };
     let key = format!("{family}-{bold}-{italic}");
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));

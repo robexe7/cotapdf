@@ -210,73 +210,84 @@ impl Path {
 
     /// Caja envolvente (de los puntos de control: suficiente para descartar).
     pub fn bbox(&self) -> BBox {
-        let mut b = BBox::EMPTY;
-        for s in &self.segs {
-            match *s {
-                Seg::Move(p) | Seg::Line(p) => b.add(p),
-                Seg::Cubic(c1, c2, p) => {
-                    b.add(c1);
-                    b.add(c2);
-                    b.add(p);
-                }
-                Seg::Close => {}
-            }
-        }
-        b
+        bbox_of(&self.segs)
     }
 
     pub fn transform(&self, m: &Matrix) -> Path {
         Path {
-            segs: self
-                .segs
-                .iter()
-                .map(|s| match *s {
-                    Seg::Move(p) => Seg::Move(m.apply_f32(p)),
-                    Seg::Line(p) => Seg::Line(m.apply_f32(p)),
-                    Seg::Cubic(a, b, c) => {
-                        Seg::Cubic(m.apply_f32(a), m.apply_f32(b), m.apply_f32(c))
-                    }
-                    Seg::Close => Seg::Close,
-                })
-                .collect(),
+            segs: self.segs.iter().map(|s| s.transform(m)).collect(),
         }
     }
 
     /// Si el trazado es un rectángulo alineado con los ejes tras `m`, lo devuelve.
     pub fn as_axis_rect(&self, m: &Matrix) -> Option<BBox> {
-        let mut pts = Vec::with_capacity(5);
-        for s in &self.segs {
-            match *s {
-                Seg::Move(p) if pts.is_empty() => pts.push(m.apply_f32(p)),
-                Seg::Line(p) => pts.push(m.apply_f32(p)),
-                Seg::Close => {}
-                _ => return None,
-            }
-        }
-        if pts.len() == 5 && pts[4] == pts[0] {
-            pts.pop();
-        }
-        if pts.len() != 4 {
-            return None;
-        }
-        let eq = |a: f32, b: f32| (a - b).abs() < 0.01;
-        let horizontal_first = eq(pts[0].y, pts[1].y)
-            && eq(pts[1].x, pts[2].x)
-            && eq(pts[2].y, pts[3].y)
-            && eq(pts[3].x, pts[0].x);
-        let vertical_first = eq(pts[0].x, pts[1].x)
-            && eq(pts[1].y, pts[2].y)
-            && eq(pts[2].x, pts[3].x)
-            && eq(pts[3].y, pts[0].y);
-        if !(horizontal_first || vertical_first) {
-            return None;
-        }
-        let mut b = BBox::EMPTY;
-        for p in pts {
-            b.add(p);
-        }
-        Some(b)
+        axis_rect(self.segs.iter().copied(), m)
     }
+}
+
+impl Seg {
+    #[inline]
+    pub fn transform(&self, m: &Matrix) -> Seg {
+        match *self {
+            Seg::Move(p) => Seg::Move(m.apply_f32(p)),
+            Seg::Line(p) => Seg::Line(m.apply_f32(p)),
+            Seg::Cubic(a, b, c) => Seg::Cubic(m.apply_f32(a), m.apply_f32(b), m.apply_f32(c)),
+            Seg::Close => Seg::Close,
+        }
+    }
+}
+
+/// Caja envolvente de unos segmentos (puntos de control incluidos).
+pub fn bbox_of(segs: &[Seg]) -> BBox {
+    let mut b = BBox::EMPTY;
+    for s in segs {
+        match *s {
+            Seg::Move(p) | Seg::Line(p) => b.add(p),
+            Seg::Cubic(c1, c2, p) => {
+                b.add(c1);
+                b.add(c2);
+                b.add(p);
+            }
+            Seg::Close => {}
+        }
+    }
+    b
+}
+
+/// Si los segmentos forman un rectángulo alineado con los ejes tras `m`, lo devuelve.
+pub fn axis_rect(segs: impl IntoIterator<Item = Seg>, m: &Matrix) -> Option<BBox> {
+    let mut pts = Vec::with_capacity(5);
+    for s in segs {
+        match s {
+            Seg::Move(p) if pts.is_empty() => pts.push(m.apply_f32(p)),
+            Seg::Line(p) => pts.push(m.apply_f32(p)),
+            Seg::Close => {}
+            _ => return None,
+        }
+    }
+    if pts.len() == 5 && pts[4] == pts[0] {
+        pts.pop();
+    }
+    if pts.len() != 4 {
+        return None;
+    }
+    let eq = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let horizontal_first = eq(pts[0].y, pts[1].y)
+        && eq(pts[1].x, pts[2].x)
+        && eq(pts[2].y, pts[3].y)
+        && eq(pts[3].x, pts[0].x);
+    let vertical_first = eq(pts[0].x, pts[1].x)
+        && eq(pts[1].y, pts[2].y)
+        && eq(pts[2].x, pts[3].x)
+        && eq(pts[3].y, pts[0].y);
+    if !(horizontal_first || vertical_first) {
+        return None;
+    }
+    let mut b = BBox::EMPTY;
+    for p in pts {
+        b.add(p);
+    }
+    Some(b)
 }
 
 /// Polilínea en coordenadas de dispositivo (píxeles).
@@ -290,7 +301,7 @@ pub struct Polyline {
 pub const FLATTEN_TOLERANCE: f32 = 0.2;
 
 /// Transforma a dispositivo y aplana las curvas en polilíneas.
-pub fn flatten(path: &Path, m: &Matrix, out: &mut Vec<Polyline>) {
+pub fn flatten(segs: impl IntoIterator<Item = Seg>, m: &Matrix, out: &mut Vec<Polyline>) {
     let mut cur = Polyline::default();
     let mut last = Pt::default();
     let mut start = Pt::default();
@@ -305,8 +316,8 @@ pub fn flatten(path: &Path, m: &Matrix, out: &mut Vec<Polyline>) {
             cur.closed = false;
         }
     };
-    for s in &path.segs {
-        match *s {
+    for s in segs {
+        match s {
             Seg::Move(p) => {
                 flush(&mut cur, out);
                 let p = m.apply_f32(p);
@@ -344,8 +355,12 @@ pub fn flatten(path: &Path, m: &Matrix, out: &mut Vec<Polyline>) {
 
 /// Aplana una cúbica con el número de segmentos justo (fórmula de Wang).
 pub fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, out: &mut Vec<Pt>) {
-    let ddx = (p0.x - 2.0 * p1.x + p2.x).abs().max((p1.x - 2.0 * p2.x + p3.x).abs());
-    let ddy = (p0.y - 2.0 * p1.y + p2.y).abs().max((p1.y - 2.0 * p2.y + p3.y).abs());
+    let ddx = (p0.x - 2.0 * p1.x + p2.x)
+        .abs()
+        .max((p1.x - 2.0 * p2.x + p3.x).abs());
+    let ddy = (p0.y - 2.0 * p1.y + p2.y)
+        .abs()
+        .max((p1.y - 2.0 * p2.y + p3.y).abs());
     let dd = (ddx * ddx + ddy * ddy).sqrt();
     let n = ((0.75 * dd / FLATTEN_TOLERANCE).sqrt().ceil() as usize).clamp(1, 512);
     if !dd.is_finite() {

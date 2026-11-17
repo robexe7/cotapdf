@@ -49,7 +49,10 @@ cargo test
       sin comprimir/Flate con máscaras, fuentes TrueType incrustadas y
       sustitución por fuentes del sistema, render por mosaicos multihilo,
       salida PNG, escala de grises y e-ink (difuminado a N niveles).
-- [ ] **Fase 1b (resto):** JPEG/JPEG2000/JBIG2/CCITT, fuentes CFF y Type1,
+- [x] **Rendimiento con planos reales:** contenido descomprimido en paralelo
+      (zlib-rs), imágenes decodificadas en paralelo y sin duplicados, JPEG,
+      display list en arena compacta (9 bytes por línea).
+- [ ] **Fase 1b (resto):** JPEG2000/JBIG2/CCITT, fuentes CFF y Type1,
       Type3, degradados y patrones, máscaras suaves, modos de fusión, capas
       (contenido opcional), cifrado RC4/AES.
 - [ ] **Fase 1c. Visor:** índice espacial de la display list, caché de

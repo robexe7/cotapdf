@@ -13,7 +13,10 @@ pub enum Error {
     Invalid(String),
     /// Funcionalidad del formato PDF todavía no implementada.
     Unsupported(String),
-    PageOutOfRange { index: usize, count: usize },
+    PageOutOfRange {
+        index: usize,
+        count: usize,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -36,7 +39,11 @@ impl fmt::Display for Error {
             Error::Invalid(m) => write!(f, "PDF inválido: {m}"),
             Error::Unsupported(m) => write!(f, "no soportado todavía: {m}"),
             Error::PageOutOfRange { index, count } => {
-                write!(f, "página {} fuera de rango (el documento tiene {count})", index + 1)
+                write!(
+                    f,
+                    "página {} fuera de rango (el documento tiene {count})",
+                    index + 1
+                )
             }
         }
     }

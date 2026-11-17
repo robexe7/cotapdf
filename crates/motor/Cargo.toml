@@ -7,5 +7,8 @@ license.workspace = true
 
 [dependencies]
 memmap2 = "0.9"
-flate2 = "1"
+# Backend zlib-rs: Rust puro y bastante más rápido que el predeterminado.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Decodificador JPEG (Rust puro, MIT/Apache/Zlib, SIMD en ARM y x86).
+zune-jpeg = "0.4"
 memchr = "2"

@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use super::display::{DisplayList, Item};
-use super::geom::{flatten, BBox, Matrix, Polyline};
+use super::geom::{axis_rect, flatten, BBox, Matrix, Polyline};
 use super::pixmap::{Mask, Pixmap};
 use super::raster::Rasterizer;
 use super::stroke::{self, StrokeParams};
@@ -72,14 +72,16 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     continue;
                 }
                 lines.clear();
-                flatten(path, m, &mut lines);
+                flatten(list.path(*path).iter(), m, &mut lines);
                 for l in &lines {
                     if l.pts.len() > 1 {
                         ras.add_polygon(&l.pts);
                     }
                 }
                 let a = (alpha * 255.0) as u32;
-                ras.render(*even_odd, |y, x, c| pix.blend_span(y, x, c, *color, a, mask));
+                ras.render(*even_odd, |y, x, c| {
+                    pix.blend_span(y, x, c, *color, a, mask)
+                });
             }
             Item::Stroke {
                 path,
@@ -96,7 +98,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     continue;
                 }
                 lines.clear();
-                flatten(path, m, &mut lines);
+                flatten(list.path(*path).iter(), m, &mut lines);
                 if !style.dash.is_empty() {
                     let pat: Vec<f32> = style.dash.iter().map(|d| d * scale).collect();
                     lines = stroke::dash(&lines, &pat, style.dash_phase * scale);
@@ -109,7 +111,11 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                 };
                 stroke::stroke(&lines, &params, &mut ras);
                 // Línea más fina que un píxel: se atenúa en vez de engordarla.
-                let thin = if dev_w > 0.0 && dev_w < 1.0 { dev_w.max(0.35) } else { 1.0 };
+                let thin = if dev_w > 0.0 && dev_w < 1.0 {
+                    dev_w.max(0.35)
+                } else {
+                    1.0
+                };
                 let a = (alpha * thin * 255.0) as u32;
                 ras.render(false, |y, x, c| pix.blend_span(y, x, c, *color, a, mask));
             }
@@ -135,7 +141,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                     continue;
                 }
                 // Rectángulo que cubre el mosaico entero: no recorta nada.
-                if let Some(r) = path.as_axis_rect(m) {
+                if let Some(r) = axis_rect(list.path(*path).iter(), m) {
                     if r.x0 <= 0.0 && r.y0 <= 0.0 && r.x1 >= w as f32 && r.y1 >= h as f32 {
                         clips.push(clips.last().cloned().flatten());
                         continue;
@@ -143,7 +149,7 @@ pub fn paint(list: &DisplayList, m: &Matrix, pix: &mut Pixmap) {
                 }
                 let mut new = Mask::new(w, h, 0);
                 lines.clear();
-                flatten(path, m, &mut lines);
+                flatten(list.path(*path).iter(), m, &mut lines);
                 for l in &lines {
                     if l.pts.len() > 1 {
                         ras.add_polygon(&l.pts);
@@ -219,7 +225,15 @@ fn draw_image(
 
 /// Renderiza un rectángulo `(x, y, w, h)` (en píxeles de la página completa a
 /// `zoom`) en un lienzo nuevo. Es la unidad de trabajo del visor: un mosaico.
-pub fn render_tile(list: &DisplayList, page: &Page, zoom: f64, x: u32, y: u32, w: u32, h: u32) -> Pixmap {
+pub fn render_tile(
+    list: &DisplayList,
+    page: &Page,
+    zoom: f64,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) -> Pixmap {
     let (m, _, _) = page_matrix(page, zoom);
     let m = m.then(&Matrix::translate(-(x as f64), -(y as f64)));
     let mut pix = Pixmap::new(w, h);
@@ -229,7 +243,13 @@ pub fn render_tile(list: &DisplayList, page: &Page, zoom: f64, x: u32, y: u32, w
 
 /// Renderiza la página completa dividiéndola en mosaicos repartidos entre
 /// `threads` hilos.
-pub fn render_page_parallel(list: &DisplayList, page: &Page, zoom: f64, tile: u32, threads: usize) -> Pixmap {
+pub fn render_page_parallel(
+    list: &DisplayList,
+    page: &Page,
+    zoom: f64,
+    tile: u32,
+    threads: usize,
+) -> Pixmap {
     let (_, pw, ph) = page_matrix(page, zoom);
     let mut tiles = Vec::new();
     for ty in (0..ph).step_by(tile as usize) {
@@ -243,7 +263,9 @@ pub fn render_page_parallel(list: &DisplayList, page: &Page, zoom: f64, tile: u3
         for _ in 0..threads.max(1) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(&(x, y, w, h)) = tiles.get(i) else { break };
+                let Some(&(x, y, w, h)) = tiles.get(i) else {
+                    break;
+                };
                 let p = render_tile(list, page, zoom, x, y, w, h);
                 results.lock().unwrap().push((x, y, p));
             });

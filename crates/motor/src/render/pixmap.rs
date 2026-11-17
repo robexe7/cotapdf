@@ -88,7 +88,9 @@ impl Pixmap {
     /// Luminancia 0..255 de cada píxel (Rec. 709).
     pub fn to_gray(&self) -> Vec<u8> {
         self.data
-            .as_chunks::<4>().0.iter()
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|p| ((p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8) as u8)
             .collect()
     }
@@ -154,7 +156,11 @@ fn crc32_table() -> [u32; 256] {
     for (i, v) in t.iter_mut().enumerate() {
         let mut c = i as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *v = c;
     }
