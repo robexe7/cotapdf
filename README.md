@@ -21,6 +21,10 @@ target/release/motor bench samples/moderno_100000.pdf
 target/release/motor page  samples/moderno_100000.pdf 1004
 target/release/motor info  fichero.pdf
 target/release/motor obj   fichero.pdf 12
+target/release/motor render fichero.pdf 1 salida.png --dpi 150
+target/release/motor render fichero.pdf 1 zoom.png --dpi 1200 --crop 26000,13000,1600,1000
+target/release/motor render fichero.pdf 1 eink.png --eink 16
+python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
 cargo test
 ```
 
@@ -38,10 +42,18 @@ cargo test
 - [x] **Fase 1a. Lector:** lexer, parser, xref (clásica, streams, híbrida,
       incremental), object streams, filtros (Flate, LZW, ASCII85, ASCIIHex,
       RunLength, predictores PNG/TIFF), árbol de páginas, reparación.
-- [ ] **Fase 1b. Render:** intérprete de contenido, rasterizador propio con
-      antialiasing, colores, imágenes (JPEG...), fuentes (TrueType, CFF, Type1).
-- [ ] **Fase 1c. Visor:** mosaicos (tiles), caché por zoom, hilos con
-      prioridades/cancelación, composición en GPU.
+- [x] **Fase 1b. Render (base):** intérprete de contenido → display list,
+      rasterizador propio con antialiasing exacto (nonzero/even-odd), trazos
+      (grosor, uniones, remates, discontinuas), recortes, transparencia simple,
+      colores (gris, RGB, CMYK, ICC, Lab, indexado, tintas planas), imágenes
+      sin comprimir/Flate con máscaras, fuentes TrueType incrustadas y
+      sustitución por fuentes del sistema, render por mosaicos multihilo,
+      salida PNG, escala de grises y e-ink (difuminado a N niveles).
+- [ ] **Fase 1b (resto):** JPEG/JPEG2000/JBIG2/CCITT, fuentes CFF y Type1,
+      Type3, degradados y patrones, máscaras suaves, modos de fusión, capas
+      (contenido opcional), cifrado RC4/AES.
+- [ ] **Fase 1c. Visor:** índice espacial de la display list, caché de
+      mosaicos por zoom, prioridades/cancelación, composición en GPU.
 - [ ] **Fase 2:** texto (extracción, selección, búsqueda), cifrado (RC4/AES).
 - [ ] **Fase 3:** edición de texto y guardado incremental.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.

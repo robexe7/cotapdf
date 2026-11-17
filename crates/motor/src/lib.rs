@@ -9,6 +9,8 @@
 //! - [`document`]: documento con carga perezosa: el fichero se mapea en memoria y
 //!   solo se lee lo que se pide. Abrir un PDF de miles de páginas cuesta lo mismo
 //!   que abrir uno de una página.
+//! - [`render`]: intérprete de contenido, rasterizador propio con antialiasing,
+//!   trazos, colores, imágenes y fuentes; pinta por mosaicos en paralelo.
 
 pub mod document;
 pub mod error;
@@ -17,6 +19,7 @@ pub mod lexer;
 pub mod object;
 pub mod objstm;
 pub mod parser;
+pub mod render;
 pub mod xref;
 
 pub use document::{Document, Page, Rect};

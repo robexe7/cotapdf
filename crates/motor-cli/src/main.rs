@@ -4,11 +4,97 @@
 //!   motor page  <fichero.pdf> <n>        (n empieza en 1)
 //!   motor obj   <fichero.pdf> <num>
 //!   motor bench <fichero.pdf>
+//!   motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16]
+//!                [--threads N] [--tile 256] [--crop x,y,w,h]
 
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
+use motor::render::{self, pixmap::encode_png};
 use motor::{Document, ObjRef};
+
+fn render_cmd(args: &[String]) -> Result<(), String> {
+    let [path, n, out, rest @ ..] = args else {
+        return Err("uso: motor render <fichero.pdf> <n> <salida.png> [opciones]".into());
+    };
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let mut dpi = 150.0f64;
+    let mut gray = false;
+    let mut eink: Option<u32> = None;
+    let mut threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    let mut tile = 256u32;
+    let mut crop: Option<[u32; 4]> = None;
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        let mut val = || it.next().cloned().ok_or(format!("falta el valor de {a}"));
+        match a.as_str() {
+            "--dpi" => dpi = val()?.parse().map_err(|_| "dpi inválido")?,
+            "--gray" => gray = true,
+            "--eink" => eink = Some(val()?.parse().map_err(|_| "niveles inválidos")?),
+            "--threads" => threads = val()?.parse().map_err(|_| "hilos inválidos")?,
+            "--tile" => tile = val()?.parse().map_err(|_| "tamaño de mosaico inválido")?,
+            "--crop" => {
+                let v: Vec<u32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
+                if v.len() != 4 {
+                    return Err("--crop necesita x,y,ancho,alto (en píxeles)".into());
+                }
+                crop = Some([v[0], v[1], v[2], v[3]]);
+            }
+            other => return Err(format!("opción desconocida {other}")),
+        }
+    }
+    if n == 0 {
+        return Err("las páginas empiezan en 1".into());
+    }
+
+    let (doc, t_open) = open(path)?;
+    let t = Instant::now();
+    let page = doc.page(n - 1).map_err(|e| e.to_string())?;
+    let t_page = t.elapsed();
+
+    let t = Instant::now();
+    let list = render::build_display_list(&doc, &page).map_err(|e| e.to_string())?;
+    let t_list = t.elapsed();
+
+    let zoom = dpi / 72.0;
+    let t = Instant::now();
+    let pix = match crop {
+        Some([x, y, w, h]) => render::render_tile(&list, &page, zoom, x, y, w, h),
+        None => render::render_page_parallel(&list, &page, zoom, tile, threads),
+    };
+    let t_paint = t.elapsed();
+
+    let t = Instant::now();
+    let png = if let Some(levels) = eink {
+        encode_png(pix.width, pix.height, 0, &pix.to_eink(levels))
+    } else if gray {
+        encode_png(pix.width, pix.height, 0, &pix.to_gray())
+    } else {
+        pix.encode_png()
+    };
+    std::fs::write(out, &png).map_err(|e| format!("no se pudo escribir {out}: {e}"))?;
+    let t_png = t.elapsed();
+
+    let (f, s, i, c) = list.stats();
+    println!(
+        "Página {n}: {}x{} px a {dpi} ppp → {out}",
+        pix.width, pix.height
+    );
+    println!("Elementos: {f} rellenos, {s} trazos, {i} imágenes, {c} recortes");
+    println!("Abrir:            {}", ms(t_open));
+    println!("Localizar página: {}", ms(t_page));
+    println!("Interpretar:      {}", ms(t_list));
+    println!(
+        "Pintar:           {}{}",
+        ms(t_paint),
+        if crop.is_some() { " (1 mosaico)".to_string() } else { format!(" ({threads} hilos)") }
+    );
+    println!("Guardar PNG:      {}", ms(t_png));
+    if !list.warnings.is_empty() {
+        println!("Aún no soportado en esta página: {}", list.warnings.join("; "));
+    }
+    Ok(())
+}
 
 fn ms(d: Duration) -> String {
     let us = d.as_secs_f64() * 1e6;
@@ -135,7 +221,7 @@ fn bench(path: &str) -> Result<(), String> {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Uso:\n  motor info  <fichero.pdf>\n  motor page  <fichero.pdf> <n>\n  motor obj   <fichero.pdf> <num>\n  motor bench <fichero.pdf>"
+        "Uso:\n  motor info  <fichero.pdf>\n  motor page  <fichero.pdf> <n>\n  motor obj   <fichero.pdf> <num>\n  motor bench <fichero.pdf>\n  motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16] [--threads N] [--tile 256] [--crop x,y,w,h]"
     );
     ExitCode::from(2)
 }
@@ -143,6 +229,15 @@ fn usage() -> ExitCode {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let a = |i: usize| args.get(i).map(String::as_str);
+    if a(1) == Some("render") {
+        return match render_cmd(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let r = match (a(1), a(2), a(3)) {
         (Some("info"), Some(f), _) => info(f),
         (Some("page"), Some(f), Some(n)) => page(f, n),

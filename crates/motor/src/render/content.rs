@@ -1,0 +1,860 @@
+//! Intérprete de content streams: ejecuta los operadores de dibujo y produce
+//! una [`DisplayList`].
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use memchr::memmem;
+
+use super::color::ColorSpace;
+use super::display::{DisplayList, Item, StrokeStyle};
+use super::font::Font;
+use super::geom::{BBox, Matrix, Path, Pt};
+use super::image;
+use super::stroke::{Cap, Join};
+use crate::document::{Document, Page};
+use crate::error::Result;
+use crate::lexer::{is_whitespace, Lexer, Token};
+use crate::object::{Dict, Object, Stream, StreamData};
+use crate::parser::Parser;
+
+const MAX_FORM_DEPTH: u32 = 24;
+const MAX_STACK: usize = 512;
+
+#[derive(Clone)]
+struct TextState {
+    font: Option<Arc<Font>>,
+    size: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+    hscale: f64,
+    leading: f64,
+    rise: f64,
+    mode: i64,
+}
+
+#[derive(Clone)]
+struct GState {
+    ctm: Matrix,
+    fill_cs: ColorSpace,
+    stroke_cs: ColorSpace,
+    fill: [u8; 3],
+    stroke: [u8; 3],
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    line_width: f64,
+    cap: Cap,
+    join: Join,
+    miter_limit: f64,
+    dash: Vec<f64>,
+    dash_phase: f64,
+    /// Número total de recortes activos (para deshacerlos en `Q`).
+    clips: usize,
+    text: TextState,
+}
+
+impl GState {
+    fn new(ctm: Matrix) -> GState {
+        GState {
+            ctm,
+            fill_cs: ColorSpace::Gray,
+            stroke_cs: ColorSpace::Gray,
+            fill: [0, 0, 0],
+            stroke: [0, 0, 0],
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            line_width: 1.0,
+            cap: Cap::Butt,
+            join: Join::Miter,
+            miter_limit: 10.0,
+            dash: Vec::new(),
+            dash_phase: 0.0,
+            clips: 0,
+            text: TextState {
+                font: None,
+                size: 0.0,
+                char_spacing: 0.0,
+                word_spacing: 0.0,
+                hscale: 1.0,
+                leading: 0.0,
+                rise: 0.0,
+                mode: 0,
+            },
+        }
+    }
+}
+
+pub struct Interpreter<'d> {
+    doc: &'d Document,
+    list: DisplayList,
+    warned: HashSet<String>,
+    gs: GState,
+    stack: Vec<GState>,
+    path: Path,
+    current: Option<Pt>,
+    subpath_start: Pt,
+    pending_clip: Option<bool>,
+    tm: Matrix,
+    tlm: Matrix,
+    depth: u32,
+    forms: Vec<u32>,
+    fonts: HashMap<usize, Arc<Font>>,
+}
+
+/// Interpreta una página completa.
+pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
+    let mut it = Interpreter::new(doc);
+    let resources = match &page.resources {
+        Some(r) => doc.resolve(r).ok().and_then(|r| r.as_dict().cloned()),
+        None => None,
+    }
+    .unwrap_or_default();
+    let data = page_contents(doc, page);
+    it.run(&data, &resources);
+    // Recortes que quedaron abiertos (contenido mal balanceado).
+    let open = it.gs.clips;
+    for _ in 0..open {
+        it.list.items.push(Item::PopClip);
+    }
+    Ok(it.list)
+}
+
+/// Concatena el contenido de la página (puede ser un stream o un array de streams).
+fn page_contents(doc: &Document, page: &Page) -> Vec<u8> {
+    let mut out = Vec::new();
+    let Some(c) = page.dict.get(b"Contents") else { return out };
+    let Ok(c) = doc.resolve(c) else { return out };
+    let mut push = |s: &Stream| {
+        if let Ok(d) = doc.decode_stream(s) {
+            out.extend_from_slice(&d);
+            out.push(b'\n');
+        }
+    };
+    match &*c {
+        Object::Stream(s) => push(s),
+        Object::Array(a) => {
+            for o in a {
+                if let Ok(r) = doc.resolve(o) {
+                    if let Some(s) = r.as_stream() {
+                        push(s);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn num(o: &Object) -> f64 {
+    o.as_f64().unwrap_or(0.0)
+}
+
+impl<'d> Interpreter<'d> {
+    pub fn new(doc: &'d Document) -> Self {
+        Interpreter {
+            doc,
+            list: DisplayList::default(),
+            warned: HashSet::new(),
+            gs: GState::new(Matrix::IDENTITY),
+            stack: Vec::new(),
+            path: Path::new(),
+            current: None,
+            subpath_start: Pt::default(),
+            pending_clip: None,
+            tm: Matrix::IDENTITY,
+            tlm: Matrix::IDENTITY,
+            depth: 0,
+            forms: Vec::new(),
+            fonts: HashMap::new(),
+        }
+    }
+
+    fn warn(&mut self, w: &str) {
+        if self.warned.insert(w.to_string()) {
+            self.list.warnings.push(w.to_string());
+        }
+    }
+
+    /// Ejecuta un content stream con sus recursos.
+    pub fn run(&mut self, data: &[u8], res: &Dict) {
+        let mut lex = Lexer::new(data);
+        let mut ops: Vec<Object> = Vec::with_capacity(16);
+        loop {
+            let tok = match lex.next() {
+                Ok(Some(t)) => t,
+                Ok(None) => break,
+                Err(_) => continue,
+            };
+            match tok {
+                Token::Int(i) => ops.push(Object::Int(i)),
+                Token::Real(r) => ops.push(Object::Real(r)),
+                Token::Name(n) => ops.push(Object::Name(n)),
+                Token::String(s) => ops.push(Object::String(s)),
+                t @ (Token::ArrayStart | Token::DictStart) => {
+                    let mut p = Parser::new(data, lex.pos());
+                    match p.from_token(t, 0) {
+                        Ok(o) => ops.push(o),
+                        Err(_) => ops.clear(),
+                    }
+                    lex.set_pos(p.lex.pos());
+                }
+                Token::Keyword(k) => match k {
+                    b"true" => ops.push(Object::Bool(true)),
+                    b"false" => ops.push(Object::Bool(false)),
+                    b"null" => ops.push(Object::Null),
+                    b"BI" => {
+                        self.inline_image(&mut lex, res);
+                        ops.clear();
+                    }
+                    _ => {
+                        self.op(k, &ops, res);
+                        ops.clear();
+                    }
+                },
+                _ => ops.clear(),
+            }
+        }
+    }
+
+    fn op(&mut self, op: &[u8], a: &[Object], res: &Dict) {
+        let n = |i: usize| a.get(i).map(num).unwrap_or(0.0);
+        match op {
+            // --- Estado gráfico ---
+            b"q" => {
+                if self.stack.len() < MAX_STACK {
+                    self.stack.push(self.gs.clone());
+                }
+            }
+            b"Q" => self.restore(),
+            b"cm" if a.len() >= 6 => {
+                let m = Matrix::new(n(0), n(1), n(2), n(3), n(4), n(5));
+                self.gs.ctm = m.then(&self.gs.ctm);
+            }
+            b"w" => self.gs.line_width = n(0).abs(),
+            b"J" => {
+                self.gs.cap = match n(0) as i64 {
+                    1 => Cap::Round,
+                    2 => Cap::Square,
+                    _ => Cap::Butt,
+                }
+            }
+            b"j" => {
+                self.gs.join = match n(0) as i64 {
+                    1 => Join::Round,
+                    2 => Join::Bevel,
+                    _ => Join::Miter,
+                }
+            }
+            b"M" => self.gs.miter_limit = n(0).max(1.0),
+            b"d" => {
+                if let Some(arr) = a.first().and_then(|o| o.as_array()) {
+                    self.gs.dash = arr.iter().map(num).collect();
+                    self.gs.dash_phase = n(1);
+                }
+            }
+            b"gs" => {
+                if let Some(name) = a.first().and_then(|o| o.as_name()) {
+                    self.ext_gstate(name, res);
+                }
+            }
+            b"ri" | b"i" => {}
+
+            // --- Construcción de trazados ---
+            b"m" if a.len() >= 2 => {
+                let p = self.user(n(0), n(1));
+                self.path.move_to(p);
+                self.current = Some(p);
+                self.subpath_start = p;
+            }
+            b"l" if a.len() >= 2 => {
+                let p = self.user(n(0), n(1));
+                self.ensure_current(p);
+                self.path.line_to(p);
+                self.current = Some(p);
+            }
+            b"c" if a.len() >= 6 => {
+                let (c1, c2, p) = (self.user(n(0), n(1)), self.user(n(2), n(3)), self.user(n(4), n(5)));
+                self.ensure_current(c1);
+                self.path.cubic_to(c1, c2, p);
+                self.current = Some(p);
+            }
+            b"v" if a.len() >= 4 => {
+                let (c2, p) = (self.user(n(0), n(1)), self.user(n(2), n(3)));
+                let c1 = self.current.unwrap_or(c2);
+                self.ensure_current(c1);
+                self.path.cubic_to(c1, c2, p);
+                self.current = Some(p);
+            }
+            b"y" if a.len() >= 4 => {
+                let (c1, p) = (self.user(n(0), n(1)), self.user(n(2), n(3)));
+                self.ensure_current(c1);
+                self.path.cubic_to(c1, p, p);
+                self.current = Some(p);
+            }
+            b"h" => {
+                if self.current.is_some() {
+                    self.path.close();
+                    self.current = Some(self.subpath_start);
+                }
+            }
+            b"re" if a.len() >= 4 => {
+                let (x, y, w, h) = (n(0), n(1), n(2), n(3));
+                let p0 = self.user(x, y);
+                self.path.move_to(p0);
+                self.path.line_to(self.user(x + w, y));
+                self.path.line_to(self.user(x + w, y + h));
+                self.path.line_to(self.user(x, y + h));
+                self.path.close();
+                self.current = Some(p0);
+                self.subpath_start = p0;
+            }
+
+            // --- Pintado ---
+            b"S" => self.paint(false, true, false),
+            b"s" => {
+                self.path.close();
+                self.paint(false, true, false)
+            }
+            b"f" | b"F" => self.paint(true, false, false),
+            b"f*" => self.paint(true, false, true),
+            b"B" => self.paint(true, true, false),
+            b"B*" => self.paint(true, true, true),
+            b"b" => {
+                self.path.close();
+                self.paint(true, true, false)
+            }
+            b"b*" => {
+                self.path.close();
+                self.paint(true, true, true)
+            }
+            b"n" => self.paint(false, false, false),
+            b"W" => self.pending_clip = Some(false),
+            b"W*" => self.pending_clip = Some(true),
+
+            // --- Color ---
+            b"g" => {
+                self.gs.fill_cs = ColorSpace::Gray;
+                self.gs.fill = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
+            }
+            b"G" => {
+                self.gs.stroke_cs = ColorSpace::Gray;
+                self.gs.stroke = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
+            }
+            b"rg" => {
+                self.gs.fill_cs = ColorSpace::Rgb;
+                self.gs.fill = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
+            }
+            b"RG" => {
+                self.gs.stroke_cs = ColorSpace::Rgb;
+                self.gs.stroke = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
+            }
+            b"k" => {
+                self.gs.fill_cs = ColorSpace::Cmyk;
+                self.gs.fill = ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+            }
+            b"K" => {
+                self.gs.stroke_cs = ColorSpace::Cmyk;
+                self.gs.stroke = ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+            }
+            b"cs" | b"CS" => {
+                if let Some(o) = a.first() {
+                    let cs = ColorSpace::parse(self.doc, o, Some(res)).unwrap_or(ColorSpace::Gray);
+                    let rgb = cs.to_rgb8(&cs.initial());
+                    if op == b"cs" {
+                        self.gs.fill_cs = cs;
+                        self.gs.fill = rgb;
+                    } else {
+                        self.gs.stroke_cs = cs;
+                        self.gs.stroke = rgb;
+                    }
+                }
+            }
+            b"sc" | b"scn" | b"SC" | b"SCN" => {
+                let fill = op[0] == b's';
+                let cs = if fill { &self.gs.fill_cs } else { &self.gs.stroke_cs };
+                let rgb = if matches!(cs, ColorSpace::Pattern) || a.last().is_some_and(|o| o.as_name().is_some()) {
+                    self.warn("patrones y degradados (de momento en gris)");
+                    [160, 160, 160]
+                } else {
+                    let comps: Vec<f32> = a.iter().filter_map(|o| o.as_f64()).map(|v| v as f32).collect();
+                    cs.to_rgb8(&comps)
+                };
+                if fill {
+                    self.gs.fill = rgb;
+                } else {
+                    self.gs.stroke = rgb;
+                }
+            }
+            b"sh" => self.warn("degradados (sh)"),
+
+            // --- XObjects ---
+            b"Do" => {
+                if let Some(name) = a.first().and_then(|o| o.as_name()) {
+                    self.xobject(name, res);
+                }
+            }
+
+            // --- Texto ---
+            b"BT" => {
+                self.tm = Matrix::IDENTITY;
+                self.tlm = Matrix::IDENTITY;
+            }
+            b"ET" => {}
+            b"Tc" => self.gs.text.char_spacing = n(0),
+            b"Tw" => self.gs.text.word_spacing = n(0),
+            b"Tz" => self.gs.text.hscale = n(0) / 100.0,
+            b"TL" => self.gs.text.leading = n(0),
+            b"Ts" => self.gs.text.rise = n(0),
+            b"Tr" => self.gs.text.mode = n(0) as i64,
+            b"Tf" if a.len() >= 2 => {
+                self.gs.text.size = n(1);
+                if let Some(name) = a[0].as_name() {
+                    self.gs.text.font = self.load_font(name, res);
+                }
+            }
+            b"Td" => self.td(n(0), n(1)),
+            b"TD" => {
+                self.gs.text.leading = -n(1);
+                self.td(n(0), n(1));
+            }
+            b"Tm" if a.len() >= 6 => {
+                self.tlm = Matrix::new(n(0), n(1), n(2), n(3), n(4), n(5));
+                self.tm = self.tlm;
+            }
+            b"T*" => self.td(0.0, -self.gs.text.leading),
+            b"Tj" => {
+                if let Some(s) = a.first().and_then(|o| o.as_string()) {
+                    self.show(s);
+                }
+            }
+            b"'" => {
+                self.td(0.0, -self.gs.text.leading);
+                if let Some(s) = a.first().and_then(|o| o.as_string()) {
+                    self.show(s);
+                }
+            }
+            b"\"" if a.len() >= 3 => {
+                self.gs.text.word_spacing = n(0);
+                self.gs.text.char_spacing = n(1);
+                self.td(0.0, -self.gs.text.leading);
+                if let Some(s) = a[2].as_string() {
+                    self.show(s);
+                }
+            }
+            b"TJ" => {
+                if let Some(arr) = a.first().and_then(|o| o.as_array()) {
+                    for item in arr {
+                        match item {
+                            Object::String(s) => self.show(s),
+                            o => {
+                                let adj = num(o);
+                                let ts = &self.gs.text;
+                                let tx = -adj / 1000.0 * ts.size * ts.hscale;
+                                self.tm = Matrix::translate(tx, 0.0).then(&self.tm);
+                            }
+                        }
+                    }
+                }
+            }
+            b"d0" | b"d1" => {}
+
+            // Contenido marcado, compatibilidad: sin efecto visual (de momento).
+            b"BMC" | b"BDC" | b"EMC" | b"MP" | b"DP" | b"BX" | b"EX" => {}
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn user(&self, x: f64, y: f64) -> Pt {
+        let (x, y) = self.gs.ctm.apply(x, y);
+        Pt::new(x as f32, y as f32)
+    }
+
+    fn ensure_current(&mut self, p: Pt) {
+        if self.current.is_none() {
+            self.path.move_to(p);
+            self.subpath_start = p;
+        }
+    }
+
+    fn restore(&mut self) {
+        if let Some(saved) = self.stack.pop() {
+            let extra = self.gs.clips.saturating_sub(saved.clips);
+            for _ in 0..extra {
+                self.list.items.push(Item::PopClip);
+            }
+            self.gs = saved;
+        }
+    }
+
+    fn paint(&mut self, fill: bool, stroke: bool, even_odd: bool) {
+        let path = std::mem::take(&mut self.path);
+        self.current = None;
+        let clip = self.pending_clip.take();
+        if path.is_empty() {
+            return;
+        }
+        let bbox = path.bbox();
+        let clip_path = clip.map(|_| path.clone());
+        if fill && stroke {
+            self.emit_fill(path.clone(), even_odd, bbox);
+            self.emit_stroke(path, bbox);
+        } else if fill {
+            self.emit_fill(path, even_odd, bbox);
+        } else if stroke {
+            self.emit_stroke(path, bbox);
+        }
+        if let (Some(eo), Some(path)) = (clip, clip_path) {
+            self.list.items.push(Item::PushClip {
+                path,
+                even_odd: eo,
+                bbox,
+            });
+            self.gs.clips += 1;
+        }
+    }
+
+    fn emit_fill(&mut self, path: Path, even_odd: bool, bbox: BBox) {
+        self.list.items.push(Item::Fill {
+            path,
+            even_odd,
+            color: self.gs.fill,
+            alpha: self.gs.fill_alpha,
+            bbox,
+        });
+    }
+
+    fn emit_stroke(&mut self, path: Path, bbox: BBox) {
+        let ex = self.gs.ctm.expansion();
+        let width = (self.gs.line_width * ex) as f32;
+        let style = StrokeStyle {
+            width,
+            cap: self.gs.cap,
+            join: self.gs.join,
+            miter_limit: self.gs.miter_limit as f32,
+            dash: self.gs.dash.iter().map(|d| (d * ex) as f32).collect(),
+            dash_phase: (self.gs.dash_phase * ex) as f32,
+        };
+        let grow = width * 0.5 * if self.gs.join == Join::Miter { style.miter_limit.min(4.0) } else { 1.0 };
+        self.list.items.push(Item::Stroke {
+            path,
+            style: Arc::new(style),
+            color: self.gs.stroke,
+            alpha: self.gs.stroke_alpha,
+            bbox: bbox.expand(grow),
+        });
+    }
+
+    /// Busca `name` en la categoría `cat` de los recursos.
+    fn lookup(&self, res: &Dict, cat: &[u8], name: &[u8]) -> Option<(Option<usize>, Arc<Object>)> {
+        let c = self.doc.resolve(res.get(cat)?).ok()?;
+        let v = c.as_dict()?.get(name)?;
+        match v {
+            Object::Ref(r) => Some((Some(r.num as usize), self.doc.get(*r).ok()?)),
+            other => Some((None, Arc::new(other.clone()))),
+        }
+    }
+
+    fn ext_gstate(&mut self, name: &[u8], res: &Dict) {
+        let Some((_, gso)) = self.lookup(res, b"ExtGState", name) else { return };
+        let Some(d) = gso.as_dict() else { return };
+        for (k, v) in d.iter() {
+            let v = match self.doc.resolve(v) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            match k {
+                b"LW" => self.gs.line_width = v.as_f64().unwrap_or(1.0).abs(),
+                b"LC" => {
+                    self.gs.cap = match v.as_int() {
+                        Some(1) => Cap::Round,
+                        Some(2) => Cap::Square,
+                        _ => Cap::Butt,
+                    }
+                }
+                b"LJ" => {
+                    self.gs.join = match v.as_int() {
+                        Some(1) => Join::Round,
+                        Some(2) => Join::Bevel,
+                        _ => Join::Miter,
+                    }
+                }
+                b"ML" => self.gs.miter_limit = v.as_f64().unwrap_or(10.0).max(1.0),
+                b"D" => {
+                    if let Some(arr) = v.as_array() {
+                        if let Some(d) = arr.first().and_then(|o| o.as_array()) {
+                            self.gs.dash = d.iter().map(num).collect();
+                        }
+                        self.gs.dash_phase = arr.get(1).map(num).unwrap_or(0.0);
+                    }
+                }
+                b"CA" => self.gs.stroke_alpha = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                b"ca" => self.gs.fill_alpha = v.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+                b"SMask" => {
+                    if v.as_name() != Some(b"None") {
+                        self.warn("máscaras suaves (SMask)");
+                    }
+                }
+                b"BM" => {
+                    let normal = match &*v {
+                        Object::Name(n) => n == b"Normal" || n == b"Compatible",
+                        Object::Array(a) => a.first().and_then(|o| o.as_name()) == Some(b"Normal"),
+                        _ => true,
+                    };
+                    if !normal {
+                        self.warn("modos de fusión");
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn xobject(&mut self, name: &[u8], res: &Dict) {
+        let Some((num, obj)) = self.lookup(res, b"XObject", name) else { return };
+        let Some(s) = obj.as_stream() else { return };
+        match s.dict.get_name(b"Subtype") {
+            Some(b"Form") => self.form(num, s, res),
+            Some(b"Image") => self.image(s, res),
+            _ => {}
+        }
+    }
+
+    fn form(&mut self, num: Option<usize>, s: &Stream, parent_res: &Dict) {
+        if self.depth >= MAX_FORM_DEPTH {
+            return;
+        }
+        if let Some(n) = num {
+            if self.forms.contains(&(n as u32)) {
+                return; // ciclo
+            }
+            self.forms.push(n as u32);
+        }
+        let Ok(data) = self.doc.decode_stream(s) else {
+            if num.is_some() {
+                self.forms.pop();
+            }
+            return;
+        };
+        let d = &s.dict;
+        let m = d
+            .get(b"Matrix")
+            .and_then(|o| o.as_array())
+            .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
+            .and_then(|v| Matrix::from_slice(&v))
+            .unwrap_or(Matrix::IDENTITY);
+
+        let base = self.stack.len();
+        self.stack.push(self.gs.clone());
+        let saved_path = std::mem::take(&mut self.path);
+        let saved_cur = self.current.take();
+        self.gs.ctm = m.then(&self.gs.ctm);
+
+        if let Some(bb) = d.get(b"BBox").and_then(|o| o.as_array()) {
+            let v: Vec<f64> = bb.iter().map(num_of).collect();
+            if v.len() >= 4 {
+                let mut p = Path::new();
+                p.move_to(self.user(v[0], v[1]));
+                p.line_to(self.user(v[2], v[1]));
+                p.line_to(self.user(v[2], v[3]));
+                p.line_to(self.user(v[0], v[3]));
+                p.close();
+                let bbox = p.bbox();
+                self.list.items.push(Item::PushClip {
+                    path: p,
+                    even_odd: false,
+                    bbox,
+                });
+                self.gs.clips += 1;
+            }
+        }
+        // Los grupos de transparencia (/Group) se pintan sin aislar: aproximación
+        // correcta para la mayoría de PDFs; el aislamiento real llegará después.
+
+        let own_res = d
+            .get(b"Resources")
+            .and_then(|r| self.doc.resolve(r).ok())
+            .and_then(|r| r.as_dict().cloned());
+        self.depth += 1;
+        match own_res {
+            Some(r) => self.run(&data, &r),
+            None => self.run(&data, parent_res),
+        }
+        self.depth -= 1;
+
+        // Equilibra los q/Q internos que quedaran abiertos.
+        while self.stack.len() > base {
+            self.restore();
+        }
+        self.path = saved_path;
+        self.current = saved_cur;
+        if num.is_some() {
+            self.forms.pop();
+        }
+    }
+
+    fn image(&mut self, s: &Stream, res: &Dict) {
+        match image::decode(self.doc, s, Some(res), self.gs.fill) {
+            Ok(img) => self.push_image(img),
+            Err(e) => {
+                let msg = format!("{e}");
+                self.warn(&msg);
+                // Marcador gris donde iría la imagen.
+                let mut p = Path::new();
+                for (i, (x, y)) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+                    let q = self.user(x, y);
+                    if i == 0 {
+                        p.move_to(q)
+                    } else {
+                        p.line_to(q)
+                    }
+                }
+                p.close();
+                let bbox = p.bbox();
+                self.list.items.push(Item::Fill {
+                    path: p,
+                    even_odd: false,
+                    color: [225, 225, 225],
+                    alpha: self.gs.fill_alpha,
+                    bbox,
+                });
+            }
+        }
+    }
+
+    fn push_image(&mut self, img: Arc<image::Image>) {
+        let m = self.gs.ctm;
+        let bbox = BBox {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+        }
+        .transform(&m);
+        self.list.items.push(Item::Image {
+            image: img,
+            matrix: m,
+            alpha: self.gs.fill_alpha,
+            bbox,
+        });
+    }
+
+    /// `BI <dict> ID <datos> EI`.
+    fn inline_image(&mut self, lex: &mut Lexer<'_>, res: &Dict) {
+        let data = lex.data();
+        let mut dict = Dict::new();
+        loop {
+            match lex.next() {
+                Ok(Some(Token::Keyword(k))) if k == b"ID" => break,
+                Ok(Some(Token::Name(key))) => {
+                    let mut p = Parser::new(data, lex.pos());
+                    match p.parse_object() {
+                        Ok(v) => dict.insert(key, v),
+                        Err(_) => return,
+                    }
+                    lex.set_pos(p.lex.pos());
+                }
+                Ok(None) => return,
+                _ => {}
+            }
+        }
+        let start = lex.pos() + 1; // un espacio tras ID
+        // Fin: "EI" rodeado de espacios.
+        let mut end = None;
+        let mut from = start.min(data.len());
+        while let Some(rel) = memmem::find(&data[from..], b"EI") {
+            let p = from + rel;
+            let before = p == 0 || is_whitespace(data[p - 1]);
+            let after = data.get(p + 2).is_none_or(|&c| is_whitespace(c));
+            if before && after {
+                end = Some(p);
+                break;
+            }
+            from = p + 2;
+        }
+        let Some(end) = end else {
+            lex.set_pos(data.len());
+            return;
+        };
+        lex.set_pos(end + 2);
+        let mut raw_end = end;
+        while raw_end > start && is_whitespace(data[raw_end - 1]) {
+            raw_end -= 1;
+        }
+        let bytes: Arc<[u8]> = Arc::from(&data[start.min(raw_end)..raw_end]);
+        let stream = Stream {
+            dict: image::expand_inline_dict(&dict),
+            data: StreamData::Owned(bytes),
+        };
+        self.image(&stream, res);
+    }
+
+    // ------------------------------------------------------------------
+    // Texto
+    // ------------------------------------------------------------------
+
+    fn td(&mut self, tx: f64, ty: f64) {
+        self.tlm = Matrix::translate(tx, ty).then(&self.tlm);
+        self.tm = self.tlm;
+    }
+
+    fn load_font(&mut self, name: &[u8], res: &Dict) -> Option<Arc<Font>> {
+        let (num, obj) = self.lookup(res, b"Font", name)?;
+        if let Some(n) = num {
+            if let Some(f) = self.fonts.get(&n) {
+                return Some(f.clone());
+            }
+        }
+        let f = Arc::new(Font::load(self.doc, &obj));
+        for w in f.warnings() {
+            self.warn(w);
+        }
+        if let Some(n) = num {
+            self.fonts.insert(n, f.clone());
+        }
+        Some(f)
+    }
+
+    fn show(&mut self, s: &[u8]) {
+        let Some(font) = self.gs.text.font.clone() else { return };
+        let ts = self.gs.text.clone();
+        let mut pos = 0;
+        while pos < s.len() {
+            let (code, len) = font.next_code(s, pos);
+            pos += len;
+            let w0 = font.width(code) as f64 / 1000.0;
+            let visible = ts.mode != 3 && ts.mode != 7;
+            if visible {
+                if let Some(glyph) = font.glyph(code) {
+                    let trm = Matrix::new(ts.size * ts.hscale, 0.0, 0.0, ts.size, 0.0, ts.rise)
+                        .then(&self.tm)
+                        .then(&self.gs.ctm);
+                    let path = glyph.transform(&trm);
+                    if !path.is_empty() {
+                        let bbox = path.bbox();
+                        let fill = matches!(ts.mode, 0 | 2 | 4 | 6);
+                        let stroke = matches!(ts.mode, 1 | 2 | 5 | 6);
+                        if fill {
+                            self.emit_fill(path.clone(), false, bbox);
+                        }
+                        if stroke {
+                            // El grosor de línea del texto vive en espacio de texto.
+                            let saved = self.gs.ctm;
+                            self.gs.ctm = self.tm.then(&saved);
+                            self.emit_stroke(path, bbox);
+                            self.gs.ctm = saved;
+                        }
+                    }
+                }
+            }
+            let space = if len == 1 && code == 32 { ts.word_spacing } else { 0.0 };
+            let tx = (w0 * ts.size + ts.char_spacing + space) * ts.hscale;
+            self.tm = Matrix::translate(tx, 0.0).then(&self.tm);
+        }
+    }
+}
+
+fn num_of(o: &Object) -> f64 {
+    num(o)
+}
