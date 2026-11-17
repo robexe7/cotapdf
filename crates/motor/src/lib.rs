@@ -15,6 +15,7 @@
 pub mod codec;
 pub mod crypt;
 pub mod document;
+pub mod edit;
 pub mod error;
 pub mod filter;
 pub mod lexer;

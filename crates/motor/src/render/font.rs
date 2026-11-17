@@ -79,6 +79,11 @@ pub struct Font {
     /// de cada letra al seleccionar texto).
     pub ascent: f32,
     pub descent: f32,
+    /// Unicode → códigos (para escribir texto nuevo con esta fuente).
+    reverse: OnceLock<HashMap<char, Vec<u32>>>,
+    /// Nombre de la fuente (sin el prefijo de subconjunto) y /Flags.
+    pub name: String,
+    pub flags: i64,
 }
 
 /// Ascendente y descendente de /FontDescriptor (con valores razonables si faltan
@@ -198,6 +203,9 @@ impl Font {
             };
             let (ascent, descent) = vertical_metrics(fd.as_ref());
             return Font {
+                name: String::from_utf8_lossy(&base_font).into_owned(),
+                flags,
+                reverse: OnceLock::new(),
                 ascent,
                 descent,
                 encoding,
@@ -351,6 +359,9 @@ impl Font {
 
         let (ascent, descent) = vertical_metrics(fd.as_ref());
         Font {
+            name: String::from_utf8_lossy(&base_font).into_owned(),
+            flags,
+            reverse: OnceLock::new(),
             ascent,
             descent,
             encoding: Encoding::Simple,
@@ -433,6 +444,43 @@ impl Font {
             }
             Widths::Cid { default, map } => *map.get(&self.cid(code)).unwrap_or(default),
         }
+    }
+
+    /// Código y bytes para escribir `ch` con esta fuente, si la fuente tiene
+    /// esa letra (en los PDF las fuentes suelen llevar solo las letras usadas).
+    pub fn encode(&self, ch: char) -> Option<(u32, Vec<u8>)> {
+        let rev = self.reverse.get_or_init(|| {
+            let mut m: HashMap<char, Vec<u32>> = HashMap::new();
+            for (code, s) in &self.unicode {
+                let mut it = s.chars();
+                if let (Some(c), None) = (it.next(), it.next()) {
+                    m.entry(c).or_default().push(*code);
+                }
+            }
+            for v in m.values_mut() {
+                v.sort_unstable();
+            }
+            m
+        });
+        let code = rev
+            .get(&ch)?
+            .iter()
+            .copied()
+            .find(|&c| ch == ' ' || self.glyph(c).is_some_and(|g| !g.is_empty()))?;
+        let bytes = match &self.encoding {
+            Encoding::Simple => vec![code as u8],
+            Encoding::Identity => vec![(code >> 8) as u8, code as u8],
+            Encoding::Map(m) => {
+                let len = m
+                    .space
+                    .iter()
+                    .find(|&&(l, lo, hi)| code >= lo && code <= hi && (l >= 4 || code < 1u32 << (8 * l)))
+                    .map(|x| x.0)
+                    .unwrap_or(1);
+                (0..len).rev().map(|i| (code >> (8 * i)) as u8).collect()
+            }
+        };
+        Some((code, bytes))
     }
 
     pub fn unicode(&self, code: u32) -> Option<&str> {

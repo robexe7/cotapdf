@@ -267,6 +267,33 @@ fn rewrite_cmd(path: &str, out: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Cambia la primera aparición de un texto en una página y guarda el resultado.
+fn edit_cmd(path: &str, n: &str, old: &str, new: &str, out: &str) -> Result<(), String> {
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    let (doc, _) = open(path)?;
+    let page = doc.page(n.saturating_sub(1)).map_err(|e| e.to_string())?;
+    let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+    let m = text
+        .search(old)
+        .into_iter()
+        .next()
+        .ok_or(format!("no se encontró \"{old}\" en la página {n}"))?;
+    let t = Instant::now();
+    let r = motor::edit::replace_text(&doc, n - 1, m.start, m.end, new).map_err(|e| e.to_string())?;
+    std::fs::write(out, &r.bytes).map_err(|e| e.to_string())?;
+    println!(
+        "Cambiado \"{}\" → \"{new}\" ({}) en {}; +{} bytes",
+        text.range_text(m.start, m.end),
+        match r.kind {
+            motor::edit::EditKind::SameFont => "con la fuente original",
+            motor::edit::EditKind::Fallback => "con fuente de respaldo: la original no tiene esas letras",
+        },
+        ms(t.elapsed()),
+        r.bytes.len() - doc.data().len()
+    );
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -402,6 +429,17 @@ fn main() -> ExitCode {
     let a = |i: usize| args.get(i).map(String::as_str);
     if a(1) == Some("render") {
         return match render_cmd(&args[2..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let (Some("editar"), Some(f), Some(n), Some(old), Some(new), Some(out)) =
+        (a(1), a(2), a(3), a(4), a(5), a(6))
+    {
+        return match edit_cmd(f, n, old, new, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("Error: {e}");

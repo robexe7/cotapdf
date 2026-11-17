@@ -12,7 +12,8 @@ use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt};
 use super::image;
-use super::text::{RawGlyph, TextPage};
+use super::text::{GlyphSrc, RawGlyph, TextPage};
+use crate::object::ObjRef;
 use super::shading::{Shading, Tiling};
 use super::transparency::{Blend, SoftMask};
 use super::color::Function;
@@ -29,6 +30,7 @@ const MAX_STACK: usize = 512;
 #[derive(Clone)]
 struct TextState {
     font: Option<Arc<Font>>,
+    font_name: Vec<u8>,
     size: f64,
     char_spacing: f64,
     word_spacing: f64,
@@ -110,6 +112,7 @@ impl GState {
             clips: 0,
             text: TextState {
                 font: None,
+                font_name: Vec::new(),
                 size: 0.0,
                 char_spacing: 0.0,
                 word_spacing: 0.0,
@@ -161,7 +164,17 @@ pub struct Interpreter<'d> {
     text: Option<Vec<RawGlyph>>,
     /// Extraer texto sin pintar nada (ni trazados, ni imágenes, ni degradados).
     text_only: bool,
+    /// Trozos del contenido que se está ejecutando: (stream, inicio, largo).
+    src: Vec<(Option<ObjRef>, usize, usize)>,
+    /// Posición en bytes de los operandos y del operador actuales.
+    spans: Vec<(usize, usize)>,
+    cur_op: (usize, usize),
+    /// Operación de texto en curso: (operando, operador, tipo, nº de cadena).
+    show_ctx: Option<((usize, usize), (usize, usize), u8, usize)>,
 }
+
+/// Trozo de contenido: stream de origen, inicio y largo en los datos unidos.
+type SrcSeg = (Option<ObjRef>, usize, usize);
 
 /// Interpreta una página completa.
 pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
@@ -173,7 +186,7 @@ pub fn build_display_list(doc: &Document, page: &Page) -> Result<DisplayList> {
     .unwrap_or_default();
     let timing = std::env::var_os("MOTOR_TIMING").is_some();
     let t = std::time::Instant::now();
-    let data = page_contents(doc, page);
+    let (data, _) = page_contents(doc, page);
     let t_decode = t.elapsed();
     let t = std::time::Instant::now();
     it.run(&data, &resources);
@@ -207,7 +220,8 @@ pub fn extract_text(doc: &Document, page: &Page) -> Result<TextPage> {
         None => None,
     }
     .unwrap_or_default();
-    let data = page_contents(doc, page);
+    let (data, segs) = page_contents(doc, page);
+    it.src = segs;
     it.run(&data, &resources);
     // Fuera de la página no se ve (notas del orador, restos de plantillas...).
     let cb = page.crop_box;
@@ -224,12 +238,12 @@ pub fn extract_text(doc: &Document, page: &Page) -> Result<TextPage> {
 }
 
 /// Concatena el contenido de la página (puede ser un stream o un array de streams).
-fn page_contents(doc: &Document, page: &Page) -> Vec<u8> {
+fn page_contents(doc: &Document, page: &Page) -> (Vec<u8>, Vec<SrcSeg>) {
     let Some(c) = page.dict.get(b"Contents") else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(c) = doc.resolve(c) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let streams: Vec<Arc<Object>> = match &*c {
         Object::Stream(s) => vec![Arc::new(Object::Stream(s.clone()))],
@@ -271,11 +285,14 @@ fn page_contents(doc: &Document, page: &Page) -> Vec<u8> {
             .collect()
     };
     let mut out = Vec::with_capacity(decoded.iter().map(|d| d.len() + 1).sum());
-    for d in decoded {
-        out.extend_from_slice(&d);
+    let mut segs = Vec::with_capacity(decoded.len());
+    for (d, o) in decoded.iter().zip(&streams) {
+        let owner = o.as_stream().and_then(|s| s.owner);
+        segs.push((owner, out.len(), d.len()));
+        out.extend_from_slice(d);
         out.push(b'\n');
     }
-    out
+    (out, segs)
 }
 
 fn num(o: &Object) -> f64 {
@@ -308,6 +325,10 @@ impl<'d> Interpreter<'d> {
             smasks: HashMap::new(),
             text: None,
             text_only: false,
+            src: Vec::new(),
+            spans: Vec::new(),
+            cur_op: (0, 0),
+            show_ctx: None,
         }
     }
 
@@ -321,7 +342,16 @@ impl<'d> Interpreter<'d> {
     pub fn run(&mut self, data: &[u8], res: &Dict) {
         let mut lex = Lexer::new(data);
         let mut ops: Vec<Object> = Vec::with_capacity(16);
+        // Solo al extraer texto: dónde está cada operando (para poder editarlo).
+        let track = self.text.is_some();
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         loop {
+            let start = if track {
+                lex.skip_ws();
+                lex.pos()
+            } else {
+                0
+            };
             let tok = match lex.next() {
                 Ok(Some(t)) => t,
                 Ok(None) => break,
@@ -347,13 +377,28 @@ impl<'d> Interpreter<'d> {
                     b"BI" => {
                         self.inline_image(&mut lex, res);
                         ops.clear();
+                        spans.clear();
                     }
                     _ => {
-                        self.op(k, &ops, res);
+                        if track {
+                            self.cur_op = (start, lex.pos());
+                            std::mem::swap(&mut self.spans, &mut spans);
+                            self.op(k, &ops, res);
+                            std::mem::swap(&mut self.spans, &mut spans);
+                            spans.clear();
+                        } else {
+                            self.op(k, &ops, res);
+                        }
                         ops.clear();
                     }
                 },
-                _ => ops.clear(),
+                _ => {
+                    ops.clear();
+                    spans.clear();
+                }
+            }
+            if track && spans.len() < ops.len() {
+                spans.push((start, lex.pos()));
             }
         }
     }
@@ -640,6 +685,7 @@ impl<'d> Interpreter<'d> {
                 self.gs.text.size = n(1);
                 if let Some(name) = a[0].as_name() {
                     self.gs.text.font = self.load_font(name, res);
+                    self.gs.text.font_name = name.to_vec();
                 }
             }
             b"Td" => self.td(n(0), n(1)),
@@ -654,12 +700,14 @@ impl<'d> Interpreter<'d> {
             b"T*" => self.td(0.0, -self.gs.text.leading),
             b"Tj" => {
                 if let Some(s) = a.first().and_then(|o| o.as_string()) {
+                    self.set_show_ctx(0, b'j', 0);
                     self.show(s);
                 }
             }
             b"'" => {
                 self.td(0.0, -self.gs.text.leading);
                 if let Some(s) = a.first().and_then(|o| o.as_string()) {
+                    self.set_show_ctx(0, b'\'', 0);
                     self.show(s);
                 }
             }
@@ -668,14 +716,20 @@ impl<'d> Interpreter<'d> {
                 self.gs.text.char_spacing = n(1);
                 self.td(0.0, -self.gs.text.leading);
                 if let Some(s) = a[2].as_string() {
+                    self.set_show_ctx(2, b'"', 0);
                     self.show(s);
                 }
             }
             b"TJ" => {
                 if let Some(arr) = a.first().and_then(|o| o.as_array()) {
+                    let mut elem = 0usize;
                     for item in arr {
                         match item {
-                            Object::String(s) => self.show(s),
+                            Object::String(s) => {
+                                self.set_show_ctx(0, b'J', elem);
+                                elem += 1;
+                                self.show(s)
+                            }
                             o => {
                                 let adj = num(o);
                                 let ts = &self.gs.text;
@@ -1093,10 +1147,12 @@ impl<'d> Interpreter<'d> {
             .and_then(|r| r.as_dict().cloned());
         self.depth += 1;
         let marked = self.marked.len();
+        let saved_src = std::mem::replace(&mut self.src, vec![(s.owner, 0, data.len())]);
         match own_res {
             Some(r) => self.run(&data, &r),
             None => self.run(&data, parent_res),
         }
+        self.src = saved_src;
         // El contenido marcado no puede cruzar streams: se equilibra.
         self.marked.truncate(marked);
         self.depth -= 1;
@@ -1529,8 +1585,42 @@ impl<'d> Interpreter<'d> {
         Some(f)
     }
 
+    /// Recuerda qué operando y operador están mostrando texto (solo al extraer).
+    fn set_show_ctx(&mut self, operand: usize, kind: u8, elem: usize) {
+        if self.text.is_none() {
+            return;
+        }
+        self.show_ctx = self
+            .spans
+            .get(operand)
+            .map(|&tok| (tok, self.cur_op, kind, elem));
+    }
+
+    /// Origen de una letra: stream y posiciones locales en él.
+    fn glyph_src(&self, font: &Arc<Font>, code: u32, at: (usize, usize), trm: &Matrix) -> Option<GlyphSrc> {
+        let (tok, op, kind, elem) = self.show_ctx?;
+        let seg = self
+            .src
+            .iter()
+            .find(|(_, s, l)| tok.0 >= *s && tok.0 < s + l)?;
+        let base = seg.1;
+        Some(GlyphSrc {
+            stream: seg.0,
+            token: (tok.0 - base, tok.1 - base),
+            op: (op.0.saturating_sub(base), op.1.saturating_sub(base)),
+            kind,
+            elem,
+            code: at,
+            code_value: code,
+            font: font.clone(),
+            font_res: self.gs.text.font_name.clone(),
+            fill: self.gs.fill,
+            trm: *trm,
+        })
+    }
+
     /// Apunta una letra para la extracción de texto.
-    fn record_glyph(&mut self, font: &Font, code: u32, w0: f64, trm: &Matrix) {
+    fn record_glyph(&mut self, font: &Font, code: u32, w0: f64, trm: &Matrix, src: Option<GlyphSrc>) {
         if self.hidden() {
             return;
         }
@@ -1559,6 +1649,7 @@ impl<'d> Interpreter<'d> {
                 origin,
                 dir,
                 size,
+                src,
             });
         }
     }
@@ -1578,7 +1669,8 @@ impl<'d> Interpreter<'d> {
                 .then(&self.gs.ctm);
             if self.text.is_some() {
                 // También el texto invisible (modo 3): es la capa de OCR de los escaneos.
-                self.record_glyph(&font, code, w0, &trm);
+                let src = self.glyph_src(&font, code, (pos - len, pos), &trm);
+                self.record_glyph(&font, code, w0, &trm, src);
             }
             let visible = ts.mode != 3 && ts.mode != 7 && !self.text_only;
             if visible {

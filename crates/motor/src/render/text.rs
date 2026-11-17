@@ -5,7 +5,45 @@
 //! aquí se reconstruyen las palabras (espacios que el PDF no trae) y las
 //! líneas a partir de la geometría.
 
-use super::geom::{BBox, Pt};
+use std::sync::Arc;
+
+use super::font::Font;
+use super::geom::{BBox, Matrix, Pt};
+use crate::object::ObjRef;
+
+/// De dónde sale una letra en el PDF: lo necesario para editarla.
+#[derive(Clone)]
+pub struct GlyphSrc {
+    /// Content stream (de la página o de un formulario).
+    pub stream: Option<ObjRef>,
+    /// Bytes del operando (la cadena, o el array de TJ) en el stream decodificado.
+    pub token: (usize, usize),
+    /// Bytes del operador.
+    pub op: (usize, usize),
+    /// b'j' = Tj, b'J' = TJ, b'\'' = ', b'"' = ".
+    pub kind: u8,
+    /// Número de cadena dentro del array de TJ (0 en los demás).
+    pub elem: usize,
+    /// Bytes del código de la letra dentro de la cadena.
+    pub code: (usize, usize),
+    pub code_value: u32,
+    pub font: Arc<Font>,
+    /// Nombre de la fuente en los recursos (/F1...).
+    pub font_res: Vec<u8>,
+    pub fill: [u8; 3],
+    /// Glifo → página (tamaño, escala horizontal y subida incluidos).
+    pub trm: Matrix,
+}
+
+impl std::fmt::Debug for GlyphSrc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "GlyphSrc({:?} token {:?} elem {} code {:?})",
+            self.stream, self.token, self.elem, self.code
+        )
+    }
+}
 
 /// Una letra tal y como la coloca el PDF.
 #[derive(Clone, Debug)]
@@ -19,6 +57,8 @@ pub struct RawGlyph {
     pub dir: (f32, f32),
     /// Tamaño de la letra en puntos de página.
     pub size: f32,
+    /// Origen en el contenido (solo al extraer para editar).
+    pub src: Option<GlyphSrc>,
 }
 
 /// Un carácter de la página (o un espacio / salto de línea deducido).
@@ -29,11 +69,15 @@ pub struct TextChar {
     /// Deducido de la geometría (no estaba en el PDF).
     pub synthetic: bool,
     pub line: u32,
+    /// Índice en `TextPage::glyphs` (u32::MAX si es deducido).
+    pub glyph: u32,
 }
 
 #[derive(Default, Debug)]
 pub struct TextPage {
     pub chars: Vec<TextChar>,
+    /// Origen de cada letra en el contenido (puede faltar).
+    pub glyphs: Vec<Option<GlyphSrc>>,
 }
 
 /// Coincidencia de una búsqueda: caracteres [start, end) y sus rectángulos
@@ -71,6 +115,7 @@ impl TextPage {
     /// lectura) y solo se corta la línea cuando la geometría lo indica.
     pub fn build(glyphs: &[RawGlyph]) -> TextPage {
         let mut chars: Vec<TextChar> = Vec::with_capacity(glyphs.len() + glyphs.len() / 4);
+        let mut srcs: Vec<Option<GlyphSrc>> = Vec::with_capacity(glyphs.len());
         let mut line = 0u32;
         let mut prev: Option<&RawGlyph> = None;
         // Final (a lo largo de la escritura) de la letra anterior.
@@ -98,6 +143,7 @@ impl TextPage {
                         quad: [q[1], q[1], q[2], q[2]],
                         synthetic: true,
                         line: line - 1,
+                        glyph: u32::MAX,
                     });
                 } else if gap > size * 0.18 && !last_space && !g.text.starts_with(' ') {
                     // Hueco entre letras: el PDF no puso el espacio pero lo hay.
@@ -107,22 +153,29 @@ impl TextPage {
                         quad: [q[1], g.quad[0], g.quad[3], q[2]],
                         synthetic: true,
                         line,
+                        glyph: u32::MAX,
                     });
                 }
             }
             let n = g.text.chars().count();
+            let gi = srcs.len() as u32;
+            srcs.push(g.src.clone());
             for (i, c) in g.text.chars().enumerate() {
                 chars.push(TextChar {
                     c,
                     quad: if n == 1 { g.quad } else { split_quad(&g.quad, i, n) },
                     synthetic: false,
                     line,
+                    glyph: gi,
                 });
             }
             prev = Some(g);
             prev_end = end;
         }
-        TextPage { chars }
+        TextPage {
+            chars,
+            glyphs: srcs,
+        }
     }
 
     /// Todo el texto, con saltos de línea.
@@ -292,6 +345,7 @@ mod tests {
             origin: Pt::new(x, y),
             dir: (1.0, 0.0),
             size: 10.0,
+            src: None,
         }
     }
 
