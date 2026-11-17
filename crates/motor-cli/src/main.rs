@@ -149,8 +149,20 @@ fn layers(path: &str) -> Result<(), String> {
     if ls.is_empty() {
         println!("El documento no tiene capas.");
     }
-    for l in ls {
+    for l in &ls {
         println!("[{}] {}", if l.default_visible { "x" } else { " " }, l.name);
+    }
+    if !ls.is_empty() {
+        let pages: Vec<String> = (0..doc.page_count())
+            .filter(|&i| doc.page_uses_layers(i))
+            .map(|i| (i + 1).to_string())
+            .collect();
+        println!(
+            "Páginas que usan capas: {} de {} ({})",
+            pages.len(),
+            doc.page_count(),
+            pages.join(", ")
+        );
     }
     Ok(())
 }

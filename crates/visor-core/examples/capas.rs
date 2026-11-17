@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use motor::render::pixmap::encode_png;
-use visor_core::ui::{Canvas, LayerPanel};
+use visor_core::ui::{group_layers, Canvas, LayerPanel};
 use visor_core::Viewer;
 
 const W: u32 = 1600;
@@ -22,7 +22,7 @@ fn frame(v: &mut Viewer, panel: &mut LayerPanel, fb: &mut [u32], view: &mut [u32
         fb[row * W as usize..row * W as usize + vw as usize]
             .copy_from_slice(&view[row * vw as usize..(row + 1) * vw as usize]);
     }
-    let layers = v.layers();
+    let layers = group_layers(&v.layers());
     let mut cv = Canvas {
         px: fb,
         w: W as usize,
@@ -65,6 +65,8 @@ fn main() {
 
     // Dibujar el panel solo (con 200+ capas) debe ser instantáneo.
     let layers = v.layers();
+    let rows = group_layers(&layers);
+    println!("{} capas, {} nombres distintos", layers.len(), rows.len());
     let t = Instant::now();
     for _ in 0..20 {
         let mut cv = Canvas {
@@ -72,11 +74,11 @@ fn main() {
             w: W as usize,
             h: H as usize,
         };
-        panel.draw(&mut cv, (W - panel.width(SCALE)) as i32, &layers, None, SCALE);
+        panel.draw(&mut cv, (W - panel.width(SCALE)) as i32, &rows, None, SCALE);
     }
     println!(
-        "Dibujar el panel ({} capas): {:.2} ms",
-        layers.len(),
+        "Dibujar el panel ({} filas): {:.2} ms",
+        rows.len(),
         t.elapsed().as_secs_f64() * 1e3 / 20.0
     );
 

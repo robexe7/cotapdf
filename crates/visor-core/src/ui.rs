@@ -10,6 +10,46 @@ use motor::render::raster::Rasterizer;
 use motor::render::truetype::TrueType;
 use motor::{Layer, ObjRef};
 
+/// Una fila del panel: todas las capas del documento con el mismo nombre.
+/// (Los planos de AutoCAD repiten cada capa en cada hoja: en uno de 24
+/// hojas hay 219 capas pero solo 45 nombres distintos.)
+#[derive(Clone, Debug)]
+pub struct LayerRow {
+    pub name: String,
+    pub ids: Vec<ObjRef>,
+    /// Alguna de sus capas está visible.
+    pub visible: bool,
+    /// Unas visibles y otras no.
+    pub mixed: bool,
+}
+
+/// Agrupa las capas por nombre, en el orden en que aparecen.
+pub fn group_layers(layers: &[Layer]) -> Vec<LayerRow> {
+    let mut rows: Vec<LayerRow> = Vec::new();
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut on: Vec<(usize, usize)> = Vec::new();
+    for l in layers {
+        let i = *index.entry(l.name.as_str()).or_insert_with(|| {
+            rows.push(LayerRow {
+                name: l.name.clone(),
+                ids: Vec::new(),
+                visible: false,
+                mixed: false,
+            });
+            on.push((0, 0));
+            rows.len() - 1
+        });
+        rows[i].ids.push(l.id);
+        on[i].0 += l.visible as usize;
+        on[i].1 += 1;
+    }
+    for (r, (v, n)) in rows.iter_mut().zip(on) {
+        r.visible = v > 0;
+        r.mixed = v > 0 && v < n;
+    }
+    rows
+}
+
 /// Búfer de pantalla 0RGB.
 pub struct Canvas<'a> {
     pub px: &'a mut [u32],
@@ -207,12 +247,15 @@ const BUTTON: u32 = 0x3A3D43;
 
 /// Qué hacer tras un clic en el panel.
 pub enum PanelAction {
-    Toggle(ObjRef, bool),
+    /// Encender o apagar todas las capas de una fila.
+    Toggle(Vec<ObjRef>, bool),
     All(bool),
 }
 
 pub struct LayerPanel {
     pub open: bool,
+    /// Aviso en la cabecera (p. ej. "Esta hoja no usa capas").
+    pub note: Option<String>,
     /// Desplazamiento de la lista, en píxeles.
     scroll: f32,
     text: Option<Text>,
@@ -229,6 +272,7 @@ impl LayerPanel {
     pub fn new() -> LayerPanel {
         LayerPanel {
             open: false,
+            note: None,
             scroll: 0.0,
             text: Text::new(false),
             bold: Text::new(true),
@@ -261,7 +305,7 @@ impl LayerPanel {
     }
 
     /// Clic en (x, y) relativo a la esquina del panel.
-    pub fn click(&self, x: f32, y: f32, layers: &[Layer], w: f32, scale: f32) -> Option<PanelAction> {
+    pub fn click(&self, x: f32, y: f32, layers: &[LayerRow], w: f32, scale: f32) -> Option<PanelAction> {
         let (head, row, _) = Self::metrics(scale);
         if y < head {
             let (by0, by1) = (44.0 * scale, 66.0 * scale);
@@ -273,12 +317,13 @@ impl LayerPanel {
         }
         let i = ((y - head + self.scroll) / row) as usize;
         let l = layers.get(i)?;
-        Some(PanelAction::Toggle(l.id, !l.visible))
+        // Una fila a medias se enciende entera.
+        Some(PanelAction::Toggle(l.ids.clone(), !l.visible || l.mixed))
     }
 
     /// Dibuja el panel ocupando las columnas [x0, x0 + ancho) de `cv`.
     /// `mouse` es la posición del ratón relativa al panel, si está encima.
-    pub fn draw(&mut self, cv: &mut Canvas, x0: i32, layers: &[Layer], mouse: Option<(f32, f32)>, scale: f32) {
+    pub fn draw(&mut self, cv: &mut Canvas, x0: i32, layers: &[LayerRow], mouse: Option<(f32, f32)>, scale: f32) {
         let pw = self.width(scale) as i32;
         let h = cv.h as i32;
         let (head, row, size) = Self::metrics(scale);
@@ -307,7 +352,18 @@ impl LayerPanel {
                 let bs = 14.0 * scale;
                 let bx = fx + pad;
                 let by = ry + (row - bs) / 2.0;
-                if l.visible {
+                if l.mixed {
+                    // A medias: casilla con un guion.
+                    cv.fill(bx as i32, by as i32, (bx + bs) as i32, (by + bs) as i32, ACCENT);
+                    let s = bs / 14.0;
+                    cv.fill(
+                        (bx + 3.5 * s) as i32,
+                        (by + 6.0 * s) as i32,
+                        (bx + 10.5 * s) as i32,
+                        (by + 8.2 * s) as i32,
+                        0xFFFFFF,
+                    );
+                } else if l.visible {
                     cv.fill(bx as i32, by as i32, (bx + bs) as i32, (by + bs) as i32, ACCENT);
                     let s = bs / 14.0;
                     cv.poly(
@@ -362,9 +418,12 @@ impl LayerPanel {
             b.draw(cv, fx + pad, 26.0 * scale, "Capas", 15.0 * scale, TEXT);
         }
         if let Some(t) = self.text.as_mut() {
-            let info = format!("{shown} de {} visibles", layers.len());
+            let (info, color) = match &self.note {
+                Some(n) => (n.clone(), 0xE0A84A),
+                None => (format!("{shown} de {} visibles", layers.len()), DIM),
+            };
             let iw = t.width(&info, 12.0 * scale);
-            t.draw(cv, fx + pw as f32 - pad - iw, 26.0 * scale, &info, 12.0 * scale, DIM);
+            t.draw(cv, fx + pw as f32 - pad - iw, 26.0 * scale, &info, 12.0 * scale, color);
             // Botones "Mostrar todas" / "Ocultar todas".
             let (by0, by1) = (44.0 * scale, 66.0 * scale);
             let half = pw as f32 / 2.0;

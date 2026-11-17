@@ -367,6 +367,62 @@ impl Document {
             .collect()
     }
 
+    /// ¿Usa la página `index` alguna capa? (contenido marcado con /Properties
+    /// o XObjects con /OC, buscando dentro de los formularios). Solo mira
+    /// diccionarios, no el contenido: es instantáneo aunque la página pese MB.
+    pub fn page_uses_layers(&self, index: usize) -> bool {
+        let Ok(page) = self.page(index) else {
+            return false;
+        };
+        let Some(res) = &page.resources else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.resources_use_layers(res, 0, &mut seen)
+    }
+
+    fn resources_use_layers(
+        &self,
+        res: &Object,
+        depth: u32,
+        seen: &mut std::collections::HashSet<u32>,
+    ) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        let Ok(res) = self.resolve(res) else {
+            return false;
+        };
+        let Some(d) = res.as_dict() else { return false };
+        if let Some(p) = d.get(b"Properties").and_then(|p| self.resolve(p).ok()) {
+            if p.as_dict().is_some_and(|p| !p.is_empty()) {
+                return true;
+            }
+        }
+        let Some(xo) = d.get(b"XObject").and_then(|x| self.resolve(x).ok()) else {
+            return false;
+        };
+        let Some(xo) = xo.as_dict() else { return false };
+        for (_, v) in xo.iter() {
+            if let Object::Ref(r) = v {
+                if !seen.insert(r.num) {
+                    continue;
+                }
+            }
+            let Ok(x) = self.resolve(v) else { continue };
+            let Some(s) = x.as_stream() else { continue };
+            if s.dict.get(b"OC").is_some() {
+                return true;
+            }
+            if let Some(r) = s.dict.get(b"Resources") {
+                if self.resources_use_layers(r, depth + 1, seen) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Enciende o apaga una capa. Las páginas ya interpretadas hay que volver a
     /// interpretarlas para que el cambio se vea.
     pub fn set_layer_visible(&self, id: ObjRef, visible: bool) {

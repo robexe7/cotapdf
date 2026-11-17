@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
-use visor_core::ui::{Canvas, LayerPanel, PanelAction};
+use visor_core::ui::{group_layers, Canvas, LayerPanel, LayerRow, PanelAction};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -45,7 +45,7 @@ struct App {
     error: Option<String>,
     /// Panel de capas y la lista de capas del documento (con su estado).
     panel: LayerPanel,
-    layers: Vec<visor_core::motor::Layer>,
+    layers: Vec<LayerRow>,
     /// Búfer donde se pinta el documento cuando el panel ocupa parte de la ventana.
     view_buf: Vec<u32>,
     /// El arrastre empezó sobre el documento (no sobre el panel).
@@ -68,7 +68,7 @@ impl App {
         });
         match Viewer::open_with_password(&path, password.as_bytes(), notify) {
             Ok(v) => {
-                self.layers = v.layers();
+                self.layers = group_layers(&v.layers());
                 // Los documentos con capas (planos) abren con el panel a la vista.
                 self.panel.open = !self.layers.is_empty();
                 self.panel.reset_scroll();
@@ -147,10 +147,13 @@ impl App {
         };
         let Some(v) = &mut self.viewer else { return };
         match action {
-            PanelAction::Toggle(id, on) => v.set_layer_visible(id, on),
+            PanelAction::Toggle(ids, on) => {
+                let changes: Vec<_> = ids.into_iter().map(|id| (id, on)).collect();
+                v.set_layers(&changes);
+            }
             PanelAction::All(on) => {
-                let changes: Vec<_> = self
-                    .layers
+                let changes: Vec<_> = v
+                    .layers()
                     .iter()
                     .filter(|l| l.visible != on)
                     .map(|l| (l.id, on))
@@ -158,7 +161,7 @@ impl App {
                 v.set_layers(&changes);
             }
         }
-        self.layers = v.layers();
+        self.layers = group_layers(&v.layers());
         self.redraw();
     }
 
@@ -332,6 +335,8 @@ impl ApplicationHandler<Wake> for App {
                 let (fw, fh) = (w.get() as usize, h.get() as usize);
                 let wake = match &mut self.viewer {
                     Some(v) if pw > 0 => {
+                        self.panel.note = (!v.current_page_uses_layers())
+                            .then(|| "Esta hoja no usa capas".to_string());
                         // El documento se pinta aparte y se copia a la izquierda del panel.
                         let vw = fw - pw as usize;
                         self.view_buf.resize(vw * fh, 0);

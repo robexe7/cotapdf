@@ -52,6 +52,8 @@ pub struct Viewer {
     /// Versión de capas anterior: sus imágenes se muestran mientras llegan
     /// las nuevas tras encender o apagar una capa.
     old_gen: Option<u32>,
+    /// Qué páginas usan capas (se calcula al pedirlo y se guarda).
+    page_layers: std::collections::HashMap<usize, bool>,
 }
 
 impl Viewer {
@@ -110,6 +112,7 @@ impl Viewer {
             touched: false,
             sharp: false,
             old_gen: None,
+            page_layers: std::collections::HashMap::new(),
         })
     }
 
@@ -121,6 +124,17 @@ impl Viewer {
     /// Capas del documento con su visibilidad actual.
     pub fn layers(&self) -> Vec<motor::Layer> {
         self.engine.shared.doc.layers()
+    }
+
+    /// ¿Usa capas la página que se está viendo? (en muchos planos solo
+    /// algunas hojas conservan las capas de AutoCAD).
+    pub fn current_page_uses_layers(&mut self) -> bool {
+        let p = self.current_page();
+        let doc = &self.engine.shared.doc;
+        *self
+            .page_layers
+            .entry(p)
+            .or_insert_with(|| doc.page_uses_layers(p))
     }
 
     /// Enciende o apaga una capa.
