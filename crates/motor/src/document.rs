@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use memchr::memmem;
 use memmap2::Mmap;
 
+use crate::crypt::Crypt;
 use crate::error::{Error, Result};
 use crate::filter;
 use crate::object::{Dict, ObjRef, Object, Stream};
@@ -168,25 +169,38 @@ pub struct Document {
     pages: Vec<OnceLock<Arc<Page>>>,
     /// Lista completa de páginas, solo si el árbol tiene /Count incorrectos.
     flat_pages: OnceLock<Vec<(ObjRef, Inherited)>>,
+    /// Descifrado (si el PDF está cifrado).
+    crypt: Option<Crypt>,
+    /// Número del diccionario /Encrypt (nunca se descifra).
+    encrypt_num: Option<u32>,
 }
 
 impl Document {
     /// Abre un PDF desde disco (mapeado en memoria, sin leerlo entero).
     pub fn open(path: impl AsRef<Path>) -> Result<Document> {
+        Self::open_with_password(path, b"")
+    }
+
+    /// Abre un PDF protegido. Sirve la contraseña de usuario o la de propietario.
+    pub fn open_with_password(path: impl AsRef<Path>, password: &[u8]) -> Result<Document> {
         let file = File::open(path)?;
         // SAFETY: el fichero se trata como solo lectura. Si otro programa lo
         // modifica mientras está abierto, el contenido puede cambiar (igual que en
         // cualquier visor que mapee ficheros); nunca escribimos en él.
         let map = unsafe { Mmap::map(&file)? };
-        Self::from_source(Source::Mmap(map))
+        Self::from_source(Source::Mmap(map), password)
     }
 
     /// Abre un PDF que ya está en memoria.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Document> {
-        Self::from_source(Source::Bytes(bytes))
+        Self::from_bytes_with_password(bytes, b"")
     }
 
-    fn from_source(src: Source) -> Result<Document> {
+    pub fn from_bytes_with_password(bytes: Vec<u8>, password: &[u8]) -> Result<Document> {
+        Self::from_source(Source::Bytes(bytes), password)
+    }
+
+    fn from_source(src: Source, password: &[u8]) -> Result<Document> {
         let data = src.bytes();
         if data.is_empty() {
             return Err(Error::invalid("fichero vacío"));
@@ -207,7 +221,32 @@ impl Document {
             nodes: Mutex::new(HashMap::new()),
             pages: Vec::new(),
             flat_pages: OnceLock::new(),
+            crypt: None,
+            encrypt_num: None,
         };
+
+        // Cifrado: se prepara antes de leer nada más, para que todo lo que se
+        // cargue después llegue ya descifrado.
+        if let Some(e) = doc.xref.trailer.get(b"Encrypt").cloned() {
+            doc.encrypt_num = e.as_objref().map(|r| r.num);
+            let enc = match doc.resolve_deep(&e, 0) {
+                Object::Dict(d) => d,
+                _ => return Err(Error::invalid("/Encrypt no es un diccionario")),
+            };
+            let id0 = doc
+                .xref
+                .trailer
+                .get(b"ID")
+                .map(|o| doc.resolve_deep(o, 0))
+                .and_then(|o| {
+                    o.as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.as_string())
+                        .map(|s| s.to_vec())
+                })
+                .unwrap_or_default();
+            doc.crypt = Some(Crypt::new(&enc, &id0, password)?);
+        }
 
         let catalog = doc.catalog()?;
         let pages_root = catalog
@@ -260,6 +299,11 @@ impl Document {
 
     pub fn is_encrypted(&self) -> bool {
         self.xref.trailer.get(b"Encrypt").is_some()
+    }
+
+    /// Información del cifrado, si lo hay.
+    pub fn crypt(&self) -> Option<&Crypt> {
+        self.crypt.as_ref()
     }
 
     /// true si la tabla xref estaba rota y se reconstruyó.
@@ -333,11 +377,19 @@ impl Document {
                     return Err(Error::MissingObject(r));
                 }
                 let mut p = Parser::new(data, off);
-                let (id, obj) = p.parse_indirect(|lr| {
+                let (id, mut obj) = p.parse_indirect(|lr| {
                     self.get_depth(lr, depth + 1).ok().and_then(|o| o.as_int())
                 })?;
                 if id.num != r.num {
                     return Err(Error::MissingObject(r));
+                }
+                if let Object::Stream(s) = &mut obj {
+                    s.owner = Some(id);
+                }
+                if let Some(c) = &self.crypt {
+                    if self.encrypt_num != Some(id.num) {
+                        c.decrypt_strings(id, &mut obj);
+                    }
                 }
                 Ok(obj)
             }
@@ -408,10 +460,15 @@ impl Document {
 
     /// Bytes decodificados de un stream (se detiene antes de filtros de imagen).
     pub fn decode_stream(&self, s: &Stream) -> Result<Vec<u8>> {
-        if self.is_encrypted() {
-            return Err(Error::Unsupported("PDF cifrado".into()));
-        }
         let raw = s.raw(self.data())?;
+        let decrypted;
+        let raw = match (&self.crypt, s.owner) {
+            (Some(c), Some(id)) if self.stream_is_encrypted(c, s) => {
+                decrypted = c.decrypt_stream(id, raw);
+                &decrypted[..]
+            }
+            _ => raw,
+        };
         let mut params = Dict::new();
         for key in [&b"Filter"[..], b"DecodeParms", b"DP"] {
             if let Some(v) = s.dict.get(key) {
@@ -419,6 +476,37 @@ impl Document {
             }
         }
         filter::decode(raw, &params)
+    }
+
+    /// ¿Hay que descifrar este stream? (los xref streams, los metadatos con
+    /// /EncryptMetadata false y el filtro /Crypt /Identity van en claro).
+    fn stream_is_encrypted(&self, c: &Crypt, s: &Stream) -> bool {
+        match s.dict.get_name(b"Type") {
+            Some(b"XRef") => return false,
+            Some(b"Metadata") if !c.encrypt_metadata => return false,
+            _ => {}
+        }
+        // Filtro /Crypt explícito: manda su /Name (por defecto Identity = en claro).
+        let named = |p: Option<&Object>| {
+            p.and_then(|p| p.as_dict())
+                .and_then(|d| d.get_name(b"Name"))
+                .is_some_and(|n| n != b"Identity")
+        };
+        match s.dict.get(b"Filter") {
+            Some(Object::Name(n)) if n == b"Crypt" => named(s.dict.get(b"DecodeParms")),
+            Some(Object::Array(fs)) => {
+                match fs.iter().position(|f| f.as_name() == Some(b"Crypt")) {
+                    Some(i) => named(
+                        s.dict
+                            .get(b"DecodeParms")
+                            .and_then(|p| p.as_array())
+                            .and_then(|a| a.get(i)),
+                    ),
+                    None => true,
+                }
+            }
+            _ => true,
+        }
     }
 
     // ------------------------------------------------------------------

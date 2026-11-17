@@ -13,6 +13,8 @@ pub enum Error {
     Invalid(String),
     /// Funcionalidad del formato PDF todavía no implementada.
     Unsupported(String),
+    /// El PDF está protegido y la contraseña dada no sirve (o no se dio).
+    Password,
     PageOutOfRange {
         index: usize,
         count: usize,
@@ -38,6 +40,7 @@ impl fmt::Display for Error {
             Error::MissingObject(r) => write!(f, "objeto {} {} no encontrado", r.num, r.gen),
             Error::Invalid(m) => write!(f, "PDF inválido: {m}"),
             Error::Unsupported(m) => write!(f, "no soportado todavía: {m}"),
+            Error::Password => write!(f, "el PDF está protegido con contraseña"),
             Error::PageOutOfRange { index, count } => {
                 write!(
                     f,

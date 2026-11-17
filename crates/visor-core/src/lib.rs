@@ -9,4 +9,5 @@ pub mod engine;
 pub mod layout;
 pub mod viewer;
 
+pub use motor;
 pub use viewer::Viewer;

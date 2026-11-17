@@ -9,6 +9,10 @@ license.workspace = true
 memmap2 = "0.9"
 # Backend zlib-rs: Rust puro y bastante más rápido que el predeterminado.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# Criptografía para PDFs cifrados (RustCrypto, MIT/Apache, auditadas).
+aes = "0.8"
+md-5 = "0.10"
+sha2 = "0.10"
 # Decodificador JPEG (Rust puro, MIT/Apache/Zlib, SIMD en ARM y x86).
 zune-jpeg = "0.4"
 memchr = "2"

@@ -37,11 +37,18 @@ struct App {
     mods: ModifiersState,
     /// Número de página que se está tecleando.
     goto: String,
+    /// PDF protegido esperando contraseña, y lo tecleado hasta ahora.
+    locked: Option<PathBuf>,
+    password: String,
     error: Option<String>,
 }
 
 impl App {
     fn open(&mut self, path: PathBuf) {
+        self.open_with(path, "");
+    }
+
+    fn open_with(&mut self, path: PathBuf, password: &str) {
         let proxy = self.proxy.clone();
         let pending = self.wake_pending.clone();
         let notify = Box::new(move || {
@@ -50,10 +57,18 @@ impl App {
                 let _ = proxy.send_event(Wake);
             }
         });
-        match Viewer::open(&path, notify) {
+        match Viewer::open_with_password(&path, password.as_bytes(), notify) {
             Ok(v) => {
                 self.viewer = Some(v);
                 self.error = None;
+            }
+            Err(visor_core::motor::Error::Password) => {
+                self.error = Some(if password.is_empty() {
+                    "PDF protegido: escribe la contraseña y pulsa Intro (Esc cancela)".into()
+                } else {
+                    "Contraseña incorrecta: vuelve a intentarlo (Esc cancela)".into()
+                });
+                self.locked = Some(path);
             }
             Err(e) => self.error = Some(format!("No se pudo abrir {}: {e}", path.display())),
         }
@@ -69,6 +84,12 @@ impl App {
     fn update_title(&self) {
         let Some(w) = &self.window else { return };
         let t = match (&self.viewer, &self.error) {
+            (_, Some(e)) if self.locked.is_some() => {
+                format!(
+                    "Motor PDF — {e} — {}",
+                    "•".repeat(self.password.chars().count())
+                )
+            }
             (_, Some(e)) => format!("Motor PDF — {e}"),
             (Some(v), None) => {
                 let real = 96.0 / 72.0 * w.scale_factor();
@@ -98,6 +119,28 @@ impl App {
     }
 
     fn key(&mut self, key: Key, el: &ActiveEventLoop) {
+        // Tecleando la contraseña de un PDF protegido.
+        if let Some(path) = self.locked.clone() {
+            match key.as_ref() {
+                Key::Named(NamedKey::Enter) => {
+                    let pw = std::mem::take(&mut self.password);
+                    self.locked = None;
+                    self.open_with(path, &pw);
+                }
+                Key::Named(NamedKey::Escape) => {
+                    self.locked = None;
+                    self.password.clear();
+                    self.error = None;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    self.password.pop();
+                }
+                Key::Named(NamedKey::Space) => self.password.push(' '),
+                Key::Character(c) => self.password.push_str(c),
+                _ => {}
+            }
+            return;
+        }
         let ctrl = self.mods.control_key() || self.mods.super_key();
         let height = self
             .window
@@ -299,6 +342,8 @@ fn main() {
         dragging: false,
         mods: ModifiersState::empty(),
         goto: String::new(),
+        locked: None,
+        password: String::new(),
         error: None,
     };
     let _ = event_loop.run_app(&mut app);

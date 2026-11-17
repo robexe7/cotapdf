@@ -190,6 +190,7 @@ impl<'a> Parser<'a> {
         Ok(Stream {
             dict,
             data: StreamData::File { start, len },
+            owner: None,
         })
     }
 }

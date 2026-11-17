@@ -55,7 +55,16 @@ impl Viewer {
     /// Abre un PDF. `notify` se llama (desde otros hilos) cuando hay algo nuevo
     /// que mostrar; la interfaz debe pedir un repintado.
     pub fn open(path: &Path, notify: Box<dyn Fn() + Send + Sync>) -> motor::Result<Viewer> {
-        let doc = Document::open(path)?;
+        Self::open_with_password(path, b"", notify)
+    }
+
+    /// Abre un PDF protegido (contraseña de usuario o de propietario).
+    pub fn open_with_password(
+        path: &Path,
+        password: &[u8],
+        notify: Box<dyn Fn() + Send + Sync>,
+    ) -> motor::Result<Viewer> {
+        let doc = Document::open_with_password(path, password)?;
         let n = doc.page_count();
         let first = if n > 0 {
             doc.page(0)?.size()

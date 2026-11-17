@@ -122,7 +122,10 @@ fn ms(d: Duration) -> String {
 
 fn open(path: &str) -> Result<(Document, Duration), String> {
     let t = Instant::now();
-    let doc = Document::open(path).map_err(|e| format!("no se pudo abrir '{path}': {e}"))?;
+    // Contraseña opcional para PDFs protegidos: variable MOTOR_PASSWORD.
+    let pw = std::env::var("MOTOR_PASSWORD").unwrap_or_default();
+    let doc = Document::open_with_password(path, pw.as_bytes())
+        .map_err(|e| format!("no se pudo abrir '{path}': {e}"))?;
     Ok((doc, t.elapsed()))
 }
 

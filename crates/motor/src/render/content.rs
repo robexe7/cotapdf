@@ -1003,6 +1003,7 @@ impl<'d> Interpreter<'d> {
         let stream = Stream {
             dict: image::expand_inline_dict(&dict),
             data: StreamData::Owned(bytes),
+            owner: None,
         };
         self.image(None, &stream, res);
     }

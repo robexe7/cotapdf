@@ -145,6 +145,10 @@ impl Dict {
         let i = self.entries.iter().position(|(k, _)| k.as_slice() == key)?;
         Some(self.entries.remove(i).1)
     }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&[u8], &mut Object)> {
+        self.entries.iter_mut().map(|(k, v)| (k.as_slice(), v))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Object)> {
         self.entries.iter().map(|(k, v)| (k.as_slice(), v))
     }
@@ -169,6 +173,8 @@ pub enum StreamData {
 pub struct Stream {
     pub dict: Dict,
     pub data: StreamData,
+    /// Objeto indirecto al que pertenece (para descifrarlo en PDFs cifrados).
+    pub owner: Option<ObjRef>,
 }
 
 impl Stream {
