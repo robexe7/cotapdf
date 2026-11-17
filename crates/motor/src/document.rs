@@ -1,0 +1,627 @@
+//! Documento PDF con carga perezosa.
+//!
+//! - El fichero se mapea en memoria (`mmap`): abrir no lee el fichero entero, así que
+//!   un PDF de 2 GB abre igual de rápido que uno de 20 KB.
+//! - Cada objeto se interpreta la primera vez que se pide y se guarda en una caché
+//!   sin bloqueos (`OnceLock` por objeto). Varios hilos pueden leer a la vez.
+//! - Ir a la página N baja por el árbol de páginas usando `/Count` y búsqueda
+//!   binaria: no se recorren las páginas anteriores.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::ops::Deref;
+use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use memchr::memmem;
+use memmap2::Mmap;
+
+use crate::error::{Error, Result};
+use crate::filter;
+use crate::object::{Dict, ObjRef, Object, Stream};
+use crate::objstm::ObjStm;
+use crate::parser::Parser;
+use crate::xref::{self, Xref, XrefEntry};
+
+/// Profundidad máxima de resolución de referencias anidadas.
+const MAX_RESOLVE_DEPTH: u32 = 32;
+
+enum Source {
+    Mmap(Mmap),
+    Bytes(Vec<u8>),
+}
+
+impl Source {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Source::Mmap(m) => m,
+            Source::Bytes(b) => b,
+        }
+    }
+}
+
+/// Objeto que puede ser prestado (directo) o compartido (cargado de la caché).
+pub enum Resolved<'a> {
+    Borrowed(&'a Object),
+    Shared(Arc<Object>),
+}
+
+impl Deref for Resolved<'_> {
+    type Target = Object;
+    fn deref(&self) -> &Object {
+        match self {
+            Resolved::Borrowed(o) => o,
+            Resolved::Shared(a) => a,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+impl Rect {
+    pub fn new(a: f64, b: f64, c: f64, d: f64) -> Rect {
+        Rect {
+            x0: a.min(c),
+            y0: b.min(d),
+            x1: a.max(c),
+            y1: b.max(d),
+        }
+    }
+    pub fn width(&self) -> f64 {
+        self.x1 - self.x0
+    }
+    pub fn height(&self) -> f64 {
+        self.y1 - self.y0
+    }
+    pub fn intersect(&self, o: &Rect) -> Rect {
+        let r = Rect {
+            x0: self.x0.max(o.x0),
+            y0: self.y0.max(o.y0),
+            x1: self.x1.min(o.x1),
+            y1: self.y1.min(o.y1),
+        };
+        if r.x1 <= r.x0 || r.y1 <= r.y0 {
+            *self
+        } else {
+            r
+        }
+    }
+}
+
+/// Página ya localizada, con los atributos heredados del árbol resueltos.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub index: usize,
+    pub id: ObjRef,
+    pub dict: Dict,
+    pub media_box: Rect,
+    pub crop_box: Rect,
+    /// 0, 90, 180 o 270.
+    pub rotate: i32,
+    /// `/Resources` (puede ser una referencia).
+    pub resources: Option<Object>,
+}
+
+impl Page {
+    /// Tamaño visible en puntos (1/72 de pulgada), ya con la rotación aplicada.
+    pub fn size(&self) -> (f64, f64) {
+        let (w, h) = (self.crop_box.width(), self.crop_box.height());
+        if self.rotate % 180 == 0 {
+            (w, h)
+        } else {
+            (h, w)
+        }
+    }
+}
+
+/// Atributos que las páginas heredan de sus nodos padre.
+#[derive(Clone, Default)]
+struct Inherited {
+    resources: Option<Object>,
+    media_box: Option<Object>,
+    crop_box: Option<Object>,
+    rotate: Option<Object>,
+}
+
+impl Inherited {
+    fn absorb(&mut self, d: &Dict) {
+        if let Some(v) = d.get(b"Resources") {
+            self.resources = Some(v.clone());
+        }
+        if let Some(v) = d.get(b"MediaBox") {
+            self.media_box = Some(v.clone());
+        }
+        if let Some(v) = d.get(b"CropBox") {
+            self.crop_box = Some(v.clone());
+        }
+        if let Some(v) = d.get(b"Rotate") {
+            self.rotate = Some(v.clone());
+        }
+    }
+}
+
+/// Hijo de un nodo del árbol de páginas, con el rango de páginas que contiene.
+struct Kid {
+    id: ObjRef,
+    start: usize,
+    count: usize,
+    is_node: bool,
+}
+
+pub struct Document {
+    src: Source,
+    xref: Xref,
+    version: String,
+    cache: Vec<OnceLock<Arc<Object>>>,
+    objstms: Mutex<HashMap<u32, Arc<ObjStm>>>,
+    /// Tabla reconstruida, solo si alguna entrada de la normal resulta ser incorrecta.
+    recovered: OnceLock<Vec<Option<XrefEntry>>>,
+    pages_root: ObjRef,
+    page_count: usize,
+    nodes: Mutex<HashMap<u32, Arc<Vec<Kid>>>>,
+    pages: Vec<OnceLock<Arc<Page>>>,
+    /// Lista completa de páginas, solo si el árbol tiene /Count incorrectos.
+    flat_pages: OnceLock<Vec<(ObjRef, Inherited)>>,
+}
+
+impl Document {
+    /// Abre un PDF desde disco (mapeado en memoria, sin leerlo entero).
+    pub fn open(path: impl AsRef<Path>) -> Result<Document> {
+        let file = File::open(path)?;
+        // SAFETY: el fichero se trata como solo lectura. Si otro programa lo
+        // modifica mientras está abierto, el contenido puede cambiar (igual que en
+        // cualquier visor que mapee ficheros); nunca escribimos en él.
+        let map = unsafe { Mmap::map(&file)? };
+        Self::from_source(Source::Mmap(map))
+    }
+
+    /// Abre un PDF que ya está en memoria.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Document> {
+        Self::from_source(Source::Bytes(bytes))
+    }
+
+    fn from_source(src: Source) -> Result<Document> {
+        let data = src.bytes();
+        if data.is_empty() {
+            return Err(Error::invalid("fichero vacío"));
+        }
+        let version = parse_version(data);
+        let xref = xref::load(data)?;
+        let cache = (0..xref.entries.len()).map(|_| OnceLock::new()).collect();
+
+        let mut doc = Document {
+            src,
+            xref,
+            version,
+            cache,
+            objstms: Mutex::new(HashMap::new()),
+            recovered: OnceLock::new(),
+            pages_root: ObjRef::new(0, 0),
+            page_count: 0,
+            nodes: Mutex::new(HashMap::new()),
+            pages: Vec::new(),
+            flat_pages: OnceLock::new(),
+        };
+
+        let catalog = doc.catalog()?;
+        let pages_root = catalog
+            .as_dict()
+            .and_then(|d| d.get(b"Pages"))
+            .and_then(|o| o.as_objref())
+            .ok_or_else(|| Error::invalid("el catálogo no tiene /Pages"))?;
+        doc.pages_root = pages_root;
+
+        let declared = {
+            let root = doc.get(pages_root)?;
+            match root.as_dict().and_then(|d| d.get(b"Count")) {
+                Some(c) => doc.resolve(c)?.as_int().unwrap_or(0),
+                None => 0,
+            }
+        };
+        // Un /Count absurdo no puede obligarnos a reservar memoria sin límite:
+        // cada página necesita al menos un objeto.
+        let max_plausible = doc.xref.entries.len().max(1) as i64;
+        let count = if declared <= 0 || declared > max_plausible {
+            doc.flat_pages().len()
+        } else {
+            declared as usize
+        };
+        doc.page_count = count;
+        doc.pages = (0..count).map(|_| OnceLock::new()).collect();
+        Ok(doc)
+    }
+
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        self.src.bytes()
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    pub fn object_count(&self) -> usize {
+        self.xref.entries.len()
+    }
+
+    pub fn trailer(&self) -> &Dict {
+        &self.xref.trailer
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.xref.trailer.get(b"Encrypt").is_some()
+    }
+
+    /// true si la tabla xref estaba rota y se reconstruyó.
+    pub fn was_repaired(&self) -> bool {
+        self.xref.reconstructed || self.recovered.get().is_some()
+    }
+
+    pub fn catalog(&self) -> Result<Arc<Object>> {
+        let r = self
+            .xref
+            .trailer
+            .get(b"Root")
+            .and_then(|o| o.as_objref())
+            .ok_or_else(|| Error::invalid("el trailer no tiene /Root"))?;
+        self.get(r)
+    }
+
+    // ------------------------------------------------------------------
+    // Objetos
+    // ------------------------------------------------------------------
+
+    /// Obtiene un objeto indirecto (cargándolo la primera vez).
+    pub fn get(&self, r: ObjRef) -> Result<Arc<Object>> {
+        self.get_depth(r, 0)
+    }
+
+    fn get_depth(&self, r: ObjRef, depth: u32) -> Result<Arc<Object>> {
+        let n = r.num as usize;
+        let slot = self.cache.get(n);
+        if let Some(o) = slot.and_then(|s| s.get()) {
+            return Ok(o.clone());
+        }
+        if depth > MAX_RESOLVE_DEPTH {
+            return Err(Error::invalid("referencias anidadas demasiado profundas"));
+        }
+        let obj = Arc::new(self.load_object(r, depth)?);
+        if let Some(s) = slot {
+            // Si otro hilo lo cargó a la vez, nos quedamos con el suyo.
+            let _ = s.set(obj.clone());
+            return Ok(s.get().cloned().unwrap_or(obj));
+        }
+        Ok(obj)
+    }
+
+    fn load_object(&self, r: ObjRef, depth: u32) -> Result<Object> {
+        let n = r.num as usize;
+        let entry = self.xref.entries.get(n).copied().flatten();
+        match self.load_entry(r, entry, depth) {
+            Ok(o) => Ok(o),
+            Err(e) => {
+                // La tabla mentía: probamos con una reconstruida escaneando el fichero.
+                let rec = self
+                    .recovered
+                    .get_or_init(|| xref::reconstruct_entries(self.data()));
+                match rec.get(n).copied().flatten() {
+                    Some(re) if Some(re) != entry => self.load_entry(r, Some(re), depth),
+                    _ => Err(e),
+                }
+            }
+        }
+    }
+
+    fn load_entry(&self, r: ObjRef, entry: Option<XrefEntry>, depth: u32) -> Result<Object> {
+        match entry {
+            // Según la especificación, una referencia a un objeto inexistente es null.
+            None | Some(XrefEntry::Free) => Ok(Object::Null),
+            Some(XrefEntry::Offset { offset, .. }) => {
+                let data = self.data();
+                let off = offset as usize;
+                if off >= data.len() {
+                    return Err(Error::MissingObject(r));
+                }
+                let mut p = Parser::new(data, off);
+                let (id, obj) = p.parse_indirect(|lr| {
+                    self.get_depth(lr, depth + 1).ok().and_then(|o| o.as_int())
+                })?;
+                if id.num != r.num {
+                    return Err(Error::MissingObject(r));
+                }
+                Ok(obj)
+            }
+            Some(XrefEntry::Compressed { stream, index }) => {
+                let os = self.objstm(stream, depth)?;
+                let pos = os
+                    .locate(r.num, index as usize)
+                    .ok_or(Error::MissingObject(r))?;
+                Parser::new(&os.data, pos).parse_object()
+            }
+        }
+    }
+
+    fn objstm(&self, num: u32, depth: u32) -> Result<Arc<ObjStm>> {
+        if let Some(o) = self.objstms.lock().unwrap().get(&num) {
+            return Ok(o.clone());
+        }
+        let obj = self.get_depth(ObjRef::new(num, 0), depth + 1)?;
+        let s = obj
+            .as_stream()
+            .ok_or_else(|| Error::invalid("object stream no es un stream"))?;
+        let data = self.decode_stream(s)?;
+        let os = Arc::new(ObjStm::parse(data, &s.dict)?);
+        self.objstms.lock().unwrap().insert(num, os.clone());
+        Ok(os)
+    }
+
+    /// Si `o` es una referencia, la resuelve; si no, lo devuelve tal cual.
+    pub fn resolve<'a>(&self, o: &'a Object) -> Result<Resolved<'a>> {
+        match o {
+            Object::Ref(r) => {
+                let mut cur = self.get(*r)?;
+                // Cadenas de referencias (raras pero válidas).
+                for _ in 0..8 {
+                    let Object::Ref(next) = &*cur else { break };
+                    let next = *next;
+                    cur = self.get(next)?;
+                }
+                Ok(Resolved::Shared(cur))
+            }
+            _ => Ok(Resolved::Borrowed(o)),
+        }
+    }
+
+    /// Copia de `o` con todas las referencias internas resueltas (hasta cierta profundidad).
+    pub fn resolve_deep(&self, o: &Object, depth: u32) -> Object {
+        if depth > 6 {
+            return o.clone();
+        }
+        let r = match self.resolve(o) {
+            Ok(r) => r,
+            Err(_) => return Object::Null,
+        };
+        match &*r {
+            Object::Array(a) => {
+                Object::Array(a.iter().map(|x| self.resolve_deep(x, depth + 1)).collect())
+            }
+            Object::Dict(d) => {
+                let mut out = Dict::new();
+                for (k, v) in d.iter() {
+                    out.insert(k.to_vec(), self.resolve_deep(v, depth + 1));
+                }
+                Object::Dict(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Bytes decodificados de un stream (se detiene antes de filtros de imagen).
+    pub fn decode_stream(&self, s: &Stream) -> Result<Vec<u8>> {
+        if self.is_encrypted() {
+            return Err(Error::Unsupported("PDF cifrado".into()));
+        }
+        let raw = s.raw(self.data())?;
+        let mut params = Dict::new();
+        for key in [&b"Filter"[..], b"DecodeParms", b"DP"] {
+            if let Some(v) = s.dict.get(key) {
+                params.insert(key.to_vec(), self.resolve_deep(v, 0));
+            }
+        }
+        filter::decode(raw, &params)
+    }
+
+    // ------------------------------------------------------------------
+    // Páginas
+    // ------------------------------------------------------------------
+
+    /// Página `index` (empezando en 0). Coste ~O(profundidad del árbol) la
+    /// primera vez y O(1) después.
+    pub fn page(&self, index: usize) -> Result<Arc<Page>> {
+        if index >= self.page_count {
+            return Err(Error::PageOutOfRange {
+                index,
+                count: self.page_count,
+            });
+        }
+        if let Some(p) = self.pages[index].get() {
+            return Ok(p.clone());
+        }
+        let page = match self.locate_page(index) {
+            Ok(p) => p,
+            // Árbol con /Count incorrectos: recorrido completo como respaldo.
+            Err(_) => {
+                let flat = self.flat_pages();
+                let (id, inh) = flat.get(index).ok_or(Error::PageOutOfRange {
+                    index,
+                    count: flat.len(),
+                })?;
+                let obj = self.get(*id)?;
+                let d = obj
+                    .as_dict()
+                    .ok_or_else(|| Error::invalid("la página no es un diccionario"))?;
+                let mut inh = inh.clone();
+                inh.absorb(d);
+                self.build_page(index, *id, d.clone(), &inh)
+            }
+        };
+        let page = Arc::new(page);
+        let _ = self.pages[index].set(page.clone());
+        Ok(page)
+    }
+
+    fn locate_page(&self, index: usize) -> Result<Page> {
+        let mut node = self.pages_root;
+        let mut rel = index;
+        let mut inh = Inherited::default();
+        let mut visited = HashSet::new();
+        loop {
+            if !visited.insert(node.num) {
+                return Err(Error::invalid("ciclo en el árbol de páginas"));
+            }
+            let obj = self.get(node)?;
+            let dict = obj
+                .as_dict()
+                .ok_or_else(|| Error::invalid("nodo de páginas inválido"))?;
+            inh.absorb(dict);
+            let kids = self.node_kids(node, dict)?;
+            let i = kids.partition_point(|k| k.start + k.count <= rel);
+            let kid = kids
+                .get(i)
+                .filter(|k| k.start <= rel)
+                .ok_or_else(|| Error::invalid("/Count incoherente"))?;
+            if kid.is_node {
+                rel -= kid.start;
+                node = kid.id;
+                continue;
+            }
+            let pobj = self.get(kid.id)?;
+            let pd = pobj
+                .as_dict()
+                .ok_or_else(|| Error::invalid("la página no es un diccionario"))?;
+            inh.absorb(pd);
+            return Ok(self.build_page(index, kid.id, pd.clone(), &inh));
+        }
+    }
+
+    /// Hijos de un nodo con sus rangos de páginas acumulados (cacheado por nodo).
+    fn node_kids(&self, node: ObjRef, dict: &Dict) -> Result<Arc<Vec<Kid>>> {
+        if let Some(k) = self.nodes.lock().unwrap().get(&node.num) {
+            return Ok(k.clone());
+        }
+        let kids_obj = dict
+            .get(b"Kids")
+            .ok_or_else(|| Error::invalid("nodo de páginas sin /Kids"))?;
+        let kids_arr = self.resolve(kids_obj)?;
+        let arr = kids_arr
+            .as_array()
+            .ok_or_else(|| Error::invalid("/Kids no es un array"))?;
+        let mut out = Vec::with_capacity(arr.len());
+        let mut start = 0usize;
+        for k in arr {
+            let Some(id) = k.as_objref() else { continue };
+            let Ok(kobj) = self.get(id) else { continue };
+            let Some(kd) = kobj.as_dict() else { continue };
+            let is_node = kd.get(b"Kids").is_some() || kd.get_name(b"Type") == Some(b"Pages");
+            let count = if is_node {
+                match kd.get(b"Count") {
+                    Some(c) => self.resolve(c)?.as_int().unwrap_or(0).max(0) as usize,
+                    None => 0,
+                }
+            } else {
+                1
+            };
+            out.push(Kid {
+                id,
+                start,
+                count,
+                is_node,
+            });
+            start += count;
+        }
+        let out = Arc::new(out);
+        self.nodes.lock().unwrap().insert(node.num, out.clone());
+        Ok(out)
+    }
+
+    /// Recorrido completo del árbol (solo como respaldo para árboles rotos).
+    fn flat_pages(&self) -> &Vec<(ObjRef, Inherited)> {
+        self.flat_pages.get_or_init(|| {
+            let mut out = Vec::new();
+            let mut visited = HashSet::new();
+            let mut stack = vec![(self.pages_root, Inherited::default())];
+            while let Some((id, mut inh)) = stack.pop() {
+                if !visited.insert(id.num) {
+                    continue;
+                }
+                let Ok(obj) = self.get(id) else { continue };
+                let Some(d) = obj.as_dict() else { continue };
+                let kids = match d.get(b"Kids") {
+                    Some(k) => self.resolve(k).ok(),
+                    None => None,
+                };
+                match kids.as_ref().and_then(|k| k.as_array()) {
+                    Some(arr) => {
+                        inh.absorb(d);
+                        for k in arr.iter().rev() {
+                            if let Some(r) = k.as_objref() {
+                                stack.push((r, inh.clone()));
+                            }
+                        }
+                    }
+                    None => {
+                        if d.get_name(b"Type") != Some(b"Pages") {
+                            out.push((id, inh));
+                        }
+                    }
+                }
+            }
+            out
+        })
+    }
+
+    fn rect_of(&self, o: Option<&Object>) -> Option<Rect> {
+        let o = self.resolve(o?).ok()?;
+        let a = o.as_array()?;
+        if a.len() < 4 {
+            return None;
+        }
+        let mut v = [0.0f64; 4];
+        for (i, x) in a.iter().take(4).enumerate() {
+            v[i] = self.resolve(x).ok()?.as_f64()?;
+        }
+        let r = Rect::new(v[0], v[1], v[2], v[3]);
+        (r.width() > 0.0 && r.height() > 0.0).then_some(r)
+    }
+
+    fn build_page(&self, index: usize, id: ObjRef, dict: Dict, inh: &Inherited) -> Page {
+        // Por defecto, tamaño carta (lo que hacen Acrobat y el resto).
+        let media_box = self
+            .rect_of(inh.media_box.as_ref())
+            .unwrap_or(Rect::new(0.0, 0.0, 612.0, 792.0));
+        let crop_box = self
+            .rect_of(inh.crop_box.as_ref())
+            .map(|c| c.intersect(&media_box))
+            .unwrap_or(media_box);
+        let rotate = inh
+            .rotate
+            .as_ref()
+            .and_then(|o| self.resolve(o).ok().and_then(|r| r.as_int()))
+            .unwrap_or(0);
+        let rotate = (((rotate / 90) % 4 + 4) % 4 * 90) as i32;
+        Page {
+            index,
+            id,
+            dict,
+            media_box,
+            crop_box,
+            rotate,
+            resources: inh.resources.clone(),
+        }
+    }
+}
+
+fn parse_version(data: &[u8]) -> String {
+    let head = &data[..data.len().min(1024)];
+    match memmem::find(head, b"%PDF-") {
+        Some(p) => {
+            let v: Vec<u8> = head[p + 5..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit() || **c == b'.')
+                .copied()
+                .collect();
+            String::from_utf8_lossy(&v).into_owned()
+        }
+        None => "?".into(),
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "motor-cli"
+description = "Herramienta de línea de comandos para probar y medir el motor."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "motor"
+path = "src/main.rs"
+
+[dependencies]
+motor = { path = "../motor" }

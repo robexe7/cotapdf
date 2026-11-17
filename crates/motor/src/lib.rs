@@ -1,0 +1,24 @@
+//! Motor PDF propio.
+//!
+//! Capas (de abajo a arriba):
+//! - [`lexer`]: convierte bytes en tokens PDF (sin copias para palabras clave).
+//! - [`parser`]: construye objetos PDF a partir de tokens.
+//! - [`xref`]: tabla de referencias cruzadas (dónde está cada objeto en el fichero),
+//!   con reconstrucción automática si el PDF está roto.
+//! - [`filter`]: descompresión de streams (Flate, LZW, ASCII85...).
+//! - [`document`]: documento con carga perezosa: el fichero se mapea en memoria y
+//!   solo se lee lo que se pide. Abrir un PDF de miles de páginas cuesta lo mismo
+//!   que abrir uno de una página.
+
+pub mod document;
+pub mod error;
+pub mod filter;
+pub mod lexer;
+pub mod object;
+pub mod objstm;
+pub mod parser;
+pub mod xref;
+
+pub use document::{Document, Page, Rect};
+pub use error::{Error, Result};
+pub use object::{Dict, ObjRef, Object, Stream, StreamData};

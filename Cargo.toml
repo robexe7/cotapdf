@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/motor", "crates/motor-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Propietaria"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+
+# Perfil para medir rendimiento con símbolos (profilers).
+[profile.profiling]
+inherits = "release"
+debug = true
