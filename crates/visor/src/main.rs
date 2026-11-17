@@ -7,7 +7,8 @@
 //! Ctrl+1 tamaño real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
 //! L: panel de capas (clic en una capa la enciende o apaga) ·
 //! Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
-//! arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento.
+//! arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento ·
+//! Intro o F2 con texto seleccionado: editarlo · Ctrl+Z deshacer · Ctrl+S guardar.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -17,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
-use visor_core::ui::{draw_search_bar, group_layers, Canvas, LayerPanel, LayerRow, PanelAction, Text};
+use visor_core::ui::{
+    draw_input_bar, draw_search_bar, group_layers, Canvas, LayerPanel, LayerRow, PanelAction, Text,
+};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -61,6 +64,10 @@ struct App {
     cursor_text: bool,
     /// Aviso pasajero en la barra de título (p. ej. "Copiado: …").
     status: Arc<std::sync::Mutex<Option<String>>>,
+    /// Fichero abierto (para guardar).
+    path: Option<PathBuf>,
+    /// Editando el texto seleccionado: lo que se va escribiendo.
+    editing: Option<String>,
 }
 
 impl App {
@@ -77,8 +84,14 @@ impl App {
                 let _ = proxy.send_event(Wake);
             }
         });
+        // Cambios sin guardar en el documento actual: preguntar antes.
+        if !self.confirm_discard() {
+            return;
+        }
         match Viewer::open_with_password(&path, password.as_bytes(), notify) {
             Ok(v) => {
+                self.path = Some(path.clone());
+                self.editing = None;
                 self.layers = group_layers(&v.layers());
                 // Los documentos con capas (planos) abren con el panel a la vista.
                 self.panel.open = !self.layers.is_empty();
@@ -118,7 +131,8 @@ impl App {
             (Some(v), None) => {
                 let real = 96.0 / 72.0 * w.scale_factor();
                 let mut t = format!(
-                    "{} — página {} de {} — {:.0}%",
+                    "{}{} — página {} de {} — {:.0}%",
+                    if v.is_dirty() { "• " } else { "" },
                     v.title(),
                     v.current_page() + 1,
                     v.page_count(),
@@ -212,10 +226,55 @@ impl App {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // Editando el texto seleccionado.
+        if let Some(mut text) = self.editing.take() {
+            if ctrl {
+                self.editing = Some(text);
+            } else {
+                match key.as_ref() {
+                    Key::Named(NamedKey::Enter) => {
+                        let msg = match self.viewer.as_mut().map(|v| v.edit_selection(&text)) {
+                            Some(Ok(visor_core::motor::edit::EditKind::SameFont)) => {
+                                "Texto cambiado (con la fuente original). Ctrl+S guarda, Ctrl+Z deshace".to_string()
+                            }
+                            Some(Ok(_)) => "Texto cambiado con una fuente parecida: la original no tiene esas letras. Ctrl+Z deshace".to_string(),
+                            Some(Err(e)) => format!("No se pudo cambiar: {e}"),
+                            None => String::new(),
+                        };
+                        *self.status.lock().unwrap() = Some(msg);
+                    }
+                    Key::Named(NamedKey::Escape) => {}
+                    Key::Named(NamedKey::Backspace) => {
+                        text.pop();
+                        self.editing = Some(text);
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        text.push(' ');
+                        self.editing = Some(text);
+                    }
+                    Key::Character(c) => {
+                        text.push_str(c);
+                        self.editing = Some(text);
+                    }
+                    _ => self.editing = Some(text),
+                }
+                self.redraw();
+                return;
+            }
+        }
         // Escribiendo en la barra de búsqueda.
         if self.search_open && !ctrl {
             let mut changed = false;
             match key.as_ref() {
+                // F2: cambiar el resultado actual (buscar y reemplazar).
+                Key::Named(NamedKey::F2) => {
+                    if let Some(v) = &mut self.viewer {
+                        if v.select_search_hit() {
+                            self.editing = v.editable_selection();
+                            self.search_open = false;
+                        }
+                    }
+                }
                 Key::Named(NamedKey::Enter) => {
                     let back = self.mods.shift_key();
                     if let Some(v) = &mut self.viewer {
@@ -284,6 +343,16 @@ impl App {
                 "l" | "L" => self.toggle_panel(),
                 "f" | "F" => self.search_open = true,
                 "c" | "C" => self.copy(),
+                "s" | "S" => self.save(),
+                "z" | "Z" => {
+                    if let Some(v) = &mut self.viewer {
+                        let msg = match v.undo() {
+                            Ok(()) => "Deshecho".to_string(),
+                            Err(e) => format!("No se pudo deshacer: {e}"),
+                        };
+                        *self.status.lock().unwrap() = Some(msg);
+                    }
+                }
                 "a" | "A" => {
                     if let Some(v) = &mut self.viewer {
                         v.select_all();
@@ -298,6 +367,17 @@ impl App {
             Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => {
                 if self.goto.len() < 9 {
                     self.goto.push_str(c);
+                }
+            }
+            Key::Named(NamedKey::Enter | NamedKey::F2) if self.goto.is_empty() => {
+                // Con texto seleccionado: editarlo.
+                match self.viewer.as_ref().map(|v| (v.has_selection(), v.editable_selection())) {
+                    Some((_, Some(t))) => self.editing = Some(t),
+                    Some((true, None)) => {
+                        *self.status.lock().unwrap() =
+                            Some("Para editar, selecciona texto de una sola página".into())
+                    }
+                    _ => {}
                 }
             }
             Key::Named(NamedKey::Enter) => {
@@ -336,6 +416,42 @@ impl App {
 }
 
 impl App {
+    /// Guarda los cambios en el mismo fichero.
+    fn save(&mut self) {
+        let (Some(v), Some(path)) = (self.viewer.as_mut(), self.path.clone()) else {
+            return;
+        };
+        if !v.is_dirty() {
+            *self.status.lock().unwrap() = Some("No hay cambios que guardar".into());
+            return;
+        }
+        let msg = match v.save_to(&path) {
+            Ok(()) => format!("Guardado en {}", path.display()),
+            Err(e) => format!("No se pudo guardar: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
+    }
+
+    /// Si hay cambios sin guardar, pregunta. Devuelve false si se cancela.
+    fn confirm_discard(&mut self) -> bool {
+        if !self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
+            return true;
+        }
+        let r = rfd::MessageDialog::new()
+            .set_title("Motor PDF")
+            .set_description("Hay cambios sin guardar. ¿Quieres guardarlos?")
+            .set_buttons(rfd::MessageButtons::YesNoCancel)
+            .show();
+        match r {
+            rfd::MessageDialogResult::Yes => {
+                self.save();
+                !self.viewer.as_ref().is_some_and(|v| v.is_dirty())
+            }
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        }
+    }
+
     /// Copia el texto seleccionado al portapapeles (en segundo plano: con
     /// miles de páginas tarda un poco y la ventana no debe congelarse).
     fn copy(&mut self) {
@@ -404,7 +520,11 @@ impl ApplicationHandler<Wake> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                if self.confirm_discard() {
+                    el.exit();
+                }
+            }
             WindowEvent::Resized(_) => self.redraw(),
             WindowEvent::RedrawRequested => {
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
@@ -453,7 +573,28 @@ impl ApplicationHandler<Wake> for App {
                         None
                     }
                 };
-                if self.search_open {
+                if let Some(edit) = &self.editing {
+                    if self.ui_text.is_none() {
+                        self.ui_text = Text::new(false);
+                    }
+                    let area = (w.get() - self.panel.width(scale).min(w.get() - 1)) as i32;
+                    if let Some(t) = self.ui_text.as_mut() {
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        draw_input_bar(
+                            &mut cv,
+                            t,
+                            area,
+                            edit,
+                            "Texto nuevo",
+                            "Intro aplica · Esc cancela",
+                            scale,
+                        );
+                    }
+                } else if self.search_open {
                     if self.ui_text.is_none() {
                         self.ui_text = Text::new(false);
                     }
@@ -619,6 +760,8 @@ fn main() {
         ui_text: None,
         cursor_text: false,
         status: Arc::new(std::sync::Mutex::new(None)),
+        path: None,
+        editing: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

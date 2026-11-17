@@ -462,6 +462,19 @@ pub fn draw_search_bar(
     status: &str,
     scale: f32,
 ) {
+    draw_input_bar(cv, text, area_w, query, "Buscar en el documento", status, scale);
+}
+
+/// Barra con un campo de texto (búsqueda o edición) arriba a la derecha.
+pub fn draw_input_bar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    area_w: i32,
+    query: &str,
+    placeholder: &str,
+    status: &str,
+    scale: f32,
+) {
     let w = (420.0 * scale) as i32;
     let h = (40.0 * scale) as i32;
     let m = (12.0 * scale) as i32;
@@ -487,7 +500,7 @@ pub fn draw_search_bar(
     let end = match &shown {
         Some(s) => text.draw(cv, x0 as f32 + pad, base, s, size, TEXT),
         None => {
-            text.draw(cv, x0 as f32 + pad, base, "Buscar en el documento", size, DIM);
+            text.draw(cv, x0 as f32 + pad, base, placeholder, size, DIM);
             x0 as f32 + pad
         }
     };

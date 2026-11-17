@@ -62,7 +62,14 @@ pub struct Viewer {
     search: Option<Search>,
     search_cancel: Arc<AtomicU64>,
     selection: Option<Selection>,
+    /// Versiones anteriores del documento (para deshacer ediciones).
+    history: Vec<Arc<Vec<u8>>>,
+    /// Hay cambios sin guardar.
+    dirty: bool,
 }
+
+/// Ediciones que se pueden deshacer.
+const UNDO_LEVELS: usize = 30;
 
 /// Colores de los resaltados (con su opacidad 0..255).
 const HIT: (u32, u32) = (0xFFD400, 110);
@@ -133,6 +140,8 @@ impl Viewer {
             search: None,
             search_cancel: Arc::new(AtomicU64::new(0)),
             selection: None,
+            history: Vec::new(),
+            dirty: false,
         })
     }
 
@@ -425,6 +434,124 @@ impl Viewer {
                 }
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Edición
+    // ------------------------------------------------------------------
+
+    /// Selecciona el resultado actual de la búsqueda (para cambiarlo).
+    pub fn select_search_hit(&mut self) -> bool {
+        let Some(s) = &self.search else { return false };
+        let Some((p, i)) = s.current else { return false };
+        let range = {
+            let h = s.hits.lock().unwrap();
+            h.iter()
+                .find(|(pp, _)| *pp == p)
+                .and_then(|(_, m)| m.get(i))
+                .map(|m| (m.start, m.end))
+        };
+        let Some((a, b)) = range else { return false };
+        // El texto de esa página hace falta para editar.
+        self.texts.load(&self.engine.shared.doc, p);
+        self.selection = Some(Selection {
+            anchor: (p, a),
+            head: (p, b),
+        });
+        true
+    }
+
+    /// Texto seleccionado si está en una sola página (lo que se puede editar).
+    pub fn editable_selection(&self) -> Option<String> {
+        let sel = self.selection.filter(|s| !s.is_empty())?;
+        let (s, e) = sel.ordered();
+        if s.0 != e.0 {
+            return None;
+        }
+        let t = self.texts.get(s.0)?;
+        Some(t.range_text(s.1, e.1.min(t.chars.len())))
+    }
+
+    /// Cambia el texto seleccionado por `new_text`.
+    pub fn edit_selection(&mut self, new_text: &str) -> motor::Result<motor::edit::EditKind> {
+        let sel = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
+        let (s, e) = sel.ordered();
+        if s.0 != e.0 {
+            return Err(motor::Error::Unsupported(
+                "editar texto de varias páginas a la vez".into(),
+            ));
+        }
+        let page = s.0;
+        let len = self.texts.get(page).map(|t| t.chars.len()).unwrap_or(usize::MAX);
+        let doc = &self.engine.shared.doc;
+        let r = motor::edit::replace_text(doc, page, s.1, e.1.min(len), new_text)?;
+        // Para deshacer: el documento tal y como estaba.
+        self.history.push(Arc::new(doc.data().to_vec()));
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.replace_document(r.bytes)?;
+        self.dirty = true;
+        Ok(r.kind)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    /// Deshace la última edición.
+    pub fn undo(&mut self) -> motor::Result<()> {
+        let Some(prev) = self.history.pop() else {
+            return Ok(());
+        };
+        self.replace_document(prev.as_ref().clone())?;
+        self.dirty = !self.history.is_empty();
+        Ok(())
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Guarda el documento (con sus cambios) en `path`, de forma segura:
+    /// primero en un fichero temporal y después se sustituye el original.
+    pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {
+        let data = self.engine.shared.doc.data();
+        let tmp = path.with_extension("pdf.guardando");
+        std::fs::write(&tmp, data)?;
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Cambia el documento por otra versión (tras editar o deshacer) sin
+    /// mover la vista: mismas páginas, mismo zoom y posición, mismas capas.
+    fn replace_document(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
+        let doc = Document::from_bytes(bytes)?;
+        // La visibilidad de las capas que el usuario cambió.
+        let old_layers = self.engine.shared.doc.layers();
+        for l in &old_layers {
+            if l.visible != l.default_visible {
+                doc.set_layer_visible(l.id, l.visible);
+            }
+        }
+        let n2 = self.notify.clone();
+        self.engine = Engine::new(doc, Budgets::default(), Box::new(move || n2()));
+        self.texts = Arc::new(TextCache::new());
+        self.page_layers.clear();
+        self.selection = None;
+        self.old_gen = None;
+        self.sharp = false;
+        if let Some(q) = self.search.as_ref().map(|s| s.query.clone()) {
+            self.search(&q);
+        }
+        Ok(())
     }
 
     /// ¿Usa capas la página que se está viendo? (en muchos planos solo

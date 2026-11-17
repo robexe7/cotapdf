@@ -32,6 +32,7 @@ target/release/motor render fichero.pdf 1 eink.png --eink 16
 target/release/motor capas fichero.pdf
 target/release/motor texto fichero.pdf 12
 target/release/motor buscar fichero.pdf "interest rate swap"
+target/release/motor editar fichero.pdf 11 "texto viejo" "texto nuevo" salida.pdf
 target/release/motor render plano.pdf 1 sin_textos.png --ocultar "A-000-T_TEXT"
 MOTOR_PASSWORD=secreto target/release/motor render protegido.pdf 1 p.png
 python tools/gen_pdf.py --plan 300000 --out samples/plano_A0_300k.pdf
@@ -49,7 +50,10 @@ real · Ctrl+2 ancho · Ctrl+O abrir · arrastrar un PDF a la ventana ·
 L: panel de capas (se abre solo en los planos con capas; clic para encender
 o apagar, «Mostrar todas» / «Ocultar todas», rueda para recorrer la lista) ·
 Ctrl+F buscar (Intro siguiente, Mayús+Intro anterior, Esc cerrar) ·
-arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento.
+arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar · Ctrl+A seleccionar todo el documento ·
+Intro o F2 con texto seleccionado: editarlo (F2 en la búsqueda: cambiar el
+resultado actual) · Ctrl+Z deshacer · Ctrl+S guardar (avisa al cerrar si hay
+cambios sin guardar).
 
 ## Principios de rendimiento
 
@@ -103,5 +107,10 @@ arrastrar sobre texto: seleccionar (también entre páginas) · Ctrl+C copiar ·
       el OCR invisible de los escaneos), búsqueda sin mayúsculas ni acentos
       en segundo plano con resaltado, selección y copiar. Igual que MuPDF en
       el 99,7-100 % de las palabras de los PDF de prueba.
-- [ ] **Fase 3:** edición de texto y guardado incremental.
+- [x] **Fase 3 (base):** guardado incremental (el original queda intacto
+      dentro del fichero; validado con MuPDF y pypdf) y edición de texto:
+      con la fuente original si tiene las letras; si no, con la fuente
+      estándar del mismo estilo en el mismo sitio y color. Deshacer.
+- [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
+      fuentes del sistema, guardar PDFs cifrados, anotaciones.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.
