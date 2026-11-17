@@ -779,6 +779,8 @@ pub enum Tool {
     ZoomIn,
     FitPage,
     FitWidth,
+    AddText,
+    Sign,
     Search,
     Layers,
 }
@@ -797,6 +799,8 @@ impl Tool {
             Tool::ZoomIn => "Acercar (Ctrl + +)",
             Tool::FitPage => "Página entera (Ctrl+0)",
             Tool::FitWidth => "Ancho de página (Ctrl+2)",
+            Tool::AddText => "Escribir texto en la página",
+            Tool::Sign => "Firmar",
             Tool::Search => "Buscar (Ctrl+F)",
             Tool::Layers => "Capas (L)",
         }
@@ -977,6 +981,25 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
                 }
             }
         }
+        Tool::AddText => {
+            // Una "T".
+            cv.fill((cx - s * 0.75) as i32, (cy - s * 0.8) as i32, (cx + s * 0.75) as i32, (cy - s * 0.8 + t * 1.3) as i32, c);
+            cv.fill((cx - t * 0.65) as i32, (cy - s * 0.8) as i32, (cx + t * 0.65).ceil() as i32, (cy + s * 0.85) as i32, c);
+        }
+        Tool::Sign => {
+            // Pluma inclinada sobre una línea.
+            cv.poly(
+                &[
+                    (cx - s * 0.7, cy + s * 0.45),
+                    (cx + s * 0.45, cy - s * 0.7),
+                    (cx + s * 0.75, cy - s * 0.4),
+                    (cx - s * 0.4, cy + s * 0.75),
+                    (cx - s * 0.85, cy + s * 0.85),
+                ],
+                c,
+            );
+            cv.fill((cx - s) as i32, (cy + s * 0.95) as i32, (cx + s) as i32, (cy + s * 0.95 + t) as i32, c);
+        }
         Tool::PageField => {}
     }
 }
@@ -1029,6 +1052,9 @@ pub fn draw_toolbar(
     push(&mut x, Tool::ZoomIn, d, bw);
     push(&mut x, Tool::FitPage, d, bw);
     push(&mut x, Tool::FitWidth, d, bw);
+    sep(&mut x, cv);
+    push(&mut x, Tool::AddText, d, bw);
+    push(&mut x, Tool::Sign, d, bw);
     // A la derecha: buscar y capas.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
@@ -1711,6 +1737,154 @@ impl Menu {
                 cv.fill(x0, iy, x1, iy + self.item_h, 0x34445C);
             }
             text.draw(cv, x0 as f32 + 12.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, TEXT);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Trazos y panel para dibujar la firma
+// ----------------------------------------------------------------------
+
+/// Dibuja una línea quebrada gruesa (con extremos redondeados aproximados).
+pub fn draw_stroke(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32) {
+    let r = (width / 2.0).max(0.6);
+    for w in pts.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.01 {
+            continue;
+        }
+        let (nx, ny) = (-dy / len * r, dx / len * r);
+        cv.poly(&[(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], c);
+    }
+    for &(x, y) in pts {
+        cv.poly(&arc(x, y, r, 0.0, std::f32::consts::TAU, 10), c);
+    }
+}
+
+/// Botones del panel de firma.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadButton {
+    Clear,
+    Cancel,
+    Accept,
+}
+
+/// Panel para dibujar la firma con el ratón (o el dedo).
+pub struct SignPad {
+    /// Trazos en píxeles relativos a la zona de dibujo.
+    pub strokes: Vec<Vec<(f32, f32)>>,
+    area: IRect,
+    rect: IRect,
+    buttons: Vec<(PadButton, &'static str, IRect)>,
+}
+
+impl SignPad {
+    /// Panel centrado en una ventana de `w`×`h`.
+    pub fn new(w: i32, h: i32, scale: f32) -> SignPad {
+        let pw = ((560.0 * scale) as i32).min(w - 20);
+        let ph = (320.0 * scale) as i32;
+        let x0 = (w - pw) / 2;
+        let y0 = ((h - ph) / 2).max(10);
+        let m = (20.0 * scale) as i32;
+        let area = (x0 + m, y0 + (44.0 * scale) as i32, x0 + pw - m, y0 + ph - (64.0 * scale) as i32);
+        let bh = (32.0 * scale) as i32;
+        let by = y0 + ph - m / 2 - bh - (6.0 * scale) as i32;
+        let bw = (110.0 * scale) as i32;
+        let buttons = vec![
+            (PadButton::Clear, "Borrar", (x0 + m, by, x0 + m + bw, by + bh)),
+            (PadButton::Cancel, "Cancelar", (x0 + pw - m - 2 * bw - 10, by, x0 + pw - m - bw - 10, by + bh)),
+            (PadButton::Accept, "Usar firma", (x0 + pw - m - bw, by, x0 + pw - m, by + bh)),
+        ];
+        SignPad {
+            strokes: Vec::new(),
+            area,
+            rect: (x0, y0, x0 + pw, y0 + ph),
+            buttons,
+        }
+    }
+
+    pub fn in_area(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.area.0 && x < self.area.2 && y >= self.area.1 && y < self.area.3
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<PadButton> {
+        let (x, y) = (x as i32, y as i32);
+        self.buttons
+            .iter()
+            .find(|(_, _, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(b, _, _)| *b)
+    }
+
+    /// Añade un punto (al trazo actual o a uno nuevo).
+    pub fn point(&mut self, x: f64, y: f64, new_stroke: bool) {
+        let p = (
+            (x as i32).clamp(self.area.0, self.area.2) as f32 - self.area.0 as f32,
+            (y as i32).clamp(self.area.1, self.area.3) as f32 - self.area.1 as f32,
+        );
+        if new_stroke || self.strokes.is_empty() {
+            self.strokes.push(vec![p]);
+        } else if let Some(s) = self.strokes.last_mut() {
+            if s.last().is_none_or(|q| (q.0 - p.0).abs() + (q.1 - p.1).abs() > 1.0) {
+                s.push(p);
+            }
+        }
+    }
+
+    /// Firma normalizada: ancho 1, y hacia arriba (como en PDF).
+    pub fn normalized(&self) -> Option<Vec<Vec<(f32, f32)>>> {
+        let pts = self.strokes.iter().flatten();
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &(x, y) in pts {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        if x0 > x1 {
+            return None;
+        }
+        let s = 1.0 / (x1 - x0).max(y1 - y0).max(1.0);
+        Some(
+            self.strokes
+                .iter()
+                .map(|st| st.iter().map(|&(x, y)| ((x - x0) * s, (y1 - y) * s)).collect())
+                .collect(),
+        )
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
+        // Oscurece lo de detrás.
+        for p in cv.px.iter_mut() {
+            let (r, g, b) = (*p >> 16 & 0xFF, *p >> 8 & 0xFF, *p & 0xFF);
+            *p = (r * 2 / 5) << 16 | (g * 2 / 5) << 8 | (b * 2 / 5);
+        }
+        let (x0, y0, x1, y1) = self.rect;
+        cv.fill(x0, y0, x1, y1, BG);
+        text.draw(cv, x0 as f32 + 20.0 * scale, y0 as f32 + 28.0 * scale, "Dibuja tu firma", 15.0 * scale, TEXT);
+        let (a0, a1, a2, a3) = self.area;
+        cv.fill(a0, a1, a2, a3, 0xFFFFFF);
+        // Línea de firma.
+        cv.fill(a0 + 20, a3 - (40.0 * scale) as i32, a2 - 20, a3 - (40.0 * scale) as i32 + 1, 0xB0B4BC);
+        for s in &self.strokes {
+            let pts: Vec<(f32, f32)> = s.iter().map(|&(x, y)| (x + a0 as f32, y + a1 as f32)).collect();
+            draw_stroke(cv, &pts, 2.6 * scale, 0x10204A);
+        }
+        let hover = mouse.and_then(|(x, y)| self.hit(x, y));
+        for (b, label, r) in &self.buttons {
+            let accent = *b == PadButton::Accept;
+            let col = match (accent, hover == Some(*b)) {
+                (true, true) => 0x5E9BFF,
+                (true, false) => ACCENT,
+                (false, true) => 0x4A4E55,
+                (false, false) => BUTTON,
+            };
+            cv.fill(r.0, r.1, r.2, r.3, col);
+            let size = 13.0 * scale;
+            let lw = text.width(label, size);
+            text.draw(cv, (r.0 + r.2) as f32 / 2.0 - lw / 2.0, (r.1 + r.3) as f32 / 2.0 + size * 0.36, label, size, 0xFFFFFF);
         }
     }
 }

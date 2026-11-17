@@ -67,4 +67,40 @@ fn main() {
     }
     let rgba: Vec<u8> = fb.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]).collect();
     std::fs::write(&a[2], encode_png(W, H, 6, &rgba)).unwrap();
+    pad_capture(&Path::new(&a[2]).with_extension("firma.png"));
+
+    // Texto libre y firma en la página, como haría la ventana.
+    v.add_text(0, motor::render::geom::Pt::new(380.0, 560.0), "Revisado: OK", 12.0).unwrap();
+    let sig: Vec<motor::render::geom::Pt> = (0..40)
+        .map(|k| motor::render::geom::Pt::new(380.0 + k as f32 * 3.0, 230.0 + 15.0 * ((k as f32) * 0.3).sin().abs()))
+        .collect();
+    v.add_ink(0, &[sig], 1.6).unwrap();
+    let mut fb2 = vec![0u32; (W * H) as usize];
+    settle(&mut v, &mut fb2);
+    let rgba: Vec<u8> = fb2.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]).collect();
+    std::fs::write(Path::new(&a[2]).with_extension("anotado.png"), encode_png(W, H, 6, &rgba)).unwrap();
+}
+
+/// Captura del panel de firma con una firma de ejemplo (para revisarlo).
+#[allow(dead_code)]
+pub fn pad_capture(path: &Path) {
+    use visor_core::ui::SignPad;
+    let mut fb = vec![0x3B3E43u32; (W * H) as usize];
+    let mut t = Text::new(false).unwrap();
+    let mut pad = SignPad::new(W as i32, H as i32, 1.0);
+    // Una firma inventada: una curva tipo "M" y un subrayado.
+    let (ox, oy) = (300.0, 360.0);
+    for (i, k) in (0..60).enumerate() {
+        let x = ox + k as f64 * 4.0;
+        let y = oy - 40.0 * ((k as f64) * 0.2).sin().abs();
+        pad.point(x, y, i == 0);
+    }
+    for (i, k) in (0..50).enumerate() {
+        pad.point(ox - 10.0 + k as f64 * 6.0, oy + 22.0, i == 0);
+    }
+    let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };
+    pad.draw(&mut cv, &mut t, None, 1.0);
+    let rgba: Vec<u8> = fb.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]).collect();
+    std::fs::write(path, encode_png(W, H, 6, &rgba)).unwrap();
+    assert!(pad.normalized().is_some());
 }

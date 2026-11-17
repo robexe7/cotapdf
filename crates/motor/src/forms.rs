@@ -339,7 +339,7 @@ pub fn pdf_text(s: &str) -> Vec<u8> {
 
 /// Codificación WinAnsi (para escribir con Helvetica estándar). Lo que no
 /// cabe se sustituye por "?".
-fn win_ansi(s: &str) -> Vec<u8> {
+pub(crate) fn win_ansi(s: &str) -> Vec<u8> {
     s.chars()
         .map(|c| match c as u32 {
             0x20..=0x7E | 0xA0..=0xFF => c as u8,
@@ -374,7 +374,7 @@ fn parse_da(da: &str) -> (f64, String) {
 }
 
 /// Ancho de un texto en Helvetica (medido con su equivalente del sistema).
-fn text_width(s: &str, size: f64) -> f64 {
+pub(crate) fn text_width(s: &str, size: f64) -> f64 {
     match crate::render::font::helvetica_metrics(false) {
         Some(f) => {
             let upm = f.units_per_em.max(1) as f64;

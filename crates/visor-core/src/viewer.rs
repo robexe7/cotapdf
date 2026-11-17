@@ -740,6 +740,29 @@ impl Viewer {
     // Organizar páginas
     // ------------------------------------------------------------------
 
+    /// Sustituye el documento por una versión modificada (con deshacer).
+    fn apply_bytes(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
+        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.replace_document(bytes)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Escribe texto en la página `page` con la esquina superior izquierda en `at`.
+    pub fn add_text(&mut self, page: usize, at: Pt, text: &str, size: f64) -> motor::Result<()> {
+        let b = motor::annot::add_free_text(&self.engine.shared.doc, page, at, text, size, [0.0, 0.0, 0.0])?;
+        self.apply_bytes(b)
+    }
+
+    /// Añade trazos (una firma) en coordenadas de la página.
+    pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Pt>], width: f64) -> motor::Result<()> {
+        let b = motor::annot::add_ink(&self.engine.shared.doc, page, strokes, width, [0.06, 0.12, 0.35])?;
+        self.apply_bytes(b)
+    }
+
     /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.
     fn apply_pages(&mut self, bytes: Vec<u8>, focus: usize) -> motor::Result<()> {
         self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));

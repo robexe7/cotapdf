@@ -144,3 +144,37 @@ fn resaltar_crea_una_anotacion_que_se_ve() {
     let c = &pix.data[i..i + 3];
     assert!(c[0] > 200 && c[1] > 170 && c[2] < 80, "color {c:?}");
 }
+
+/// Píxel oscuro en (x, y) de la página (coordenadas PDF, página de 792 de alto).
+fn dark_at(bytes: &[u8], x: f32, y: f32) -> bool {
+    use motor::render::{build_display_list, render_page_parallel};
+    let d = Document::from_bytes(bytes.to_vec()).unwrap();
+    let page = d.page(0).unwrap();
+    let list = build_display_list(&d, &page).unwrap();
+    let pix = render_page_parallel(&list, &page, 1.0, 256, 2);
+    let (px, py) = (x as usize, (792.0 - y) as usize);
+    (py.saturating_sub(2)..py + 3).any(|yy| {
+        (px.saturating_sub(2)..px + 3).any(|xx| pix.data[(yy * pix.width as usize + xx) * 4] < 120)
+    })
+}
+
+#[test]
+fn texto_libre_y_firma() {
+    use motor::render::geom::Pt;
+    let doc = Document::from_bytes(helvetica_pdf()).unwrap();
+    // Texto libre arriba a la izquierda en (300, 400).
+    let b = motor::annot::add_free_text(&doc, 0, Pt::new(300.0, 400.0), "Recibido el 17/11/2026", 14.0, [0.0, 0.0, 0.0]).unwrap();
+    let s = String::from_utf8_lossy(&b);
+    assert!(s.contains("/Subtype /FreeText"));
+    assert!(dark_at(&b, 305.0, 392.0), "el texto no se ve");
+    // Firma: un trazo en zigzag.
+    let doc2 = Document::from_bytes(b).unwrap();
+    let stroke: Vec<Pt> = (0..20).map(|i| Pt::new(100.0 + i as f32 * 5.0, 200.0 + (i % 2) as f32 * 20.0)).collect();
+    let b2 = motor::annot::add_ink(&doc2, 0, &[stroke], 2.0, [0.0, 0.0, 0.6]).unwrap();
+    assert!(String::from_utf8_lossy(&b2).contains("/Subtype /Ink"));
+    assert!(dark_at(&b2, 100.0, 200.0), "la firma no se ve");
+    // Las dos anotaciones siguen ahí.
+    let d3 = Document::from_bytes(b2).unwrap();
+    let annots = d3.page(0).unwrap().dict.get(b"Annots").cloned().unwrap();
+    assert_eq!(d3.resolve(&annots).unwrap().as_array().unwrap().len(), 2);
+}

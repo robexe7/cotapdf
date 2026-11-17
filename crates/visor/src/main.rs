@@ -21,7 +21,8 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    Menu, SelAction, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
+    draw_stroke, Menu, PadButton, SelAction, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    ToolbarState,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -90,6 +91,70 @@ struct App {
     field_edit: Option<(usize, usize, String)>,
     /// Desplegable abierto de un campo: (campo, menú).
     field_menu: Option<(usize, Menu)>,
+    /// Colocando algo en la página con el próximo clic.
+    place: Option<Place>,
+    /// Escribiendo texto libre: (página, punto PDF, punto en pantalla, texto).
+    text_input: Option<(usize, visor_core::motor::render::geom::Pt, (f64, f64), String)>,
+    /// Panel de dibujar la firma (y si se está dibujando un trazo).
+    pad: Option<SignPad>,
+    pad_drawing: bool,
+    /// Firma guardada (normalizada: ancho 1, y hacia arriba).
+    signature: Option<Vec<Vec<(f32, f32)>>>,
+}
+
+/// Qué se coloca con el próximo clic sobre la página.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Text,
+    Sign,
+}
+
+/// Ancho con que se coloca la firma, en puntos.
+const SIGN_WIDTH: f64 = 150.0;
+
+/// Fichero donde se recuerda la firma.
+fn signature_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("MotorPDF").join("firma.txt"))
+}
+
+fn load_signature() -> Option<Vec<Vec<(f32, f32)>>> {
+    let s = std::fs::read_to_string(signature_path()?).ok()?;
+    let strokes: Vec<Vec<(f32, f32)>> = s
+        .lines()
+        .map(|l| {
+            l.split_whitespace()
+                .filter_map(|p| {
+                    let (x, y) = p.split_once(',')?;
+                    Some((x.parse().ok()?, y.parse().ok()?))
+                })
+                .collect()
+        })
+        .filter(|v: &Vec<(f32, f32)>| !v.is_empty())
+        .collect();
+    (!strokes.is_empty()).then_some(strokes)
+}
+
+fn save_signature(sig: &[Vec<(f32, f32)>]) {
+    let Some(p) = signature_path() else { return };
+    let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
+    let text: Vec<String> = sig
+        .iter()
+        .map(|s| s.iter().map(|(x, y)| format!("{x:.4},{y:.4}")).collect::<Vec<_>>().join(" "))
+        .collect();
+    let _ = std::fs::write(p, text.join("\n"));
+}
+
+/// Tamaño (ancho, alto) normalizado de una firma.
+fn sig_size(sig: &[Vec<(f32, f32)>]) -> (f32, f32) {
+    let (mut w, mut h) = (0f32, 0f32);
+    for &(x, y) in sig.iter().flatten() {
+        w = w.max(x);
+        h = h.max(y);
+    }
+    (w.max(0.01), h.max(0.01))
 }
 
 /// Zonas de la ventana: barra arriba, miniaturas a la izquierda, capas a la
@@ -237,6 +302,57 @@ impl App {
     fn over_thumbs(&self) -> bool {
         let z = self.zones();
         self.thumbs.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    fn open_pad(&mut self) {
+        let Some(win) = &self.window else { return };
+        let s = win.inner_size();
+        self.pad = Some(SignPad::new(s.width as i32, s.height as i32, self.scale()));
+        self.place = None;
+    }
+
+    /// Guarda el texto libre que se está escribiendo.
+    fn commit_text_input(&mut self) {
+        let Some((page, at, _, text)) = self.text_input.take() else { return };
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some(v) = self.viewer.as_mut() {
+            let msg = match v.add_text(page, at, &text, 12.0) {
+                Ok(()) => "Texto añadido. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
+                Err(e) => format!("No se pudo añadir el texto: {e}"),
+            };
+            *self.status.lock().unwrap() = Some(msg);
+        }
+    }
+
+    /// Coloca la firma guardada centrada en el punto de la pantalla (lx, ly).
+    fn place_signature(&mut self, lx: f64, ly: f64) {
+        let (Some(sig), Some(v)) = (self.signature.clone(), self.viewer.as_mut()) else { return };
+        let Some((page, c)) = v.page_point(lx, ly) else {
+            *self.status.lock().unwrap() = Some("Coloca la firma dentro de una página".into());
+            return;
+        };
+        let (w, h) = sig_size(&sig);
+        let k = SIGN_WIDTH / w as f64;
+        let strokes: Vec<Vec<visor_core::motor::render::geom::Pt>> = sig
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|&(x, y)| {
+                        visor_core::motor::render::geom::Pt::new(
+                            (c.x as f64 + (x as f64 - w as f64 / 2.0) * k) as f32,
+                            (c.y as f64 + (y as f64 - h as f64 / 2.0) * k) as f32,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let msg = match v.add_ink(page, &strokes, 1.6) {
+            Ok(()) => "Firma colocada. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
+            Err(e) => format!("No se pudo firmar: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
     }
 
     /// Guarda lo escrito en el campo que se está editando.
@@ -434,6 +550,19 @@ impl App {
                 }
             }
             Tool::Layers => self.toggle_panel(),
+            Tool::AddText => {
+                self.place = Some(Place::Text);
+                *self.status.lock().unwrap() = Some("Haz clic donde quieras escribir (Esc cancela)".into());
+            }
+            Tool::Sign => {
+                if self.signature.is_some() {
+                    self.place = Some(Place::Sign);
+                    *self.status.lock().unwrap() =
+                        Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
+                } else {
+                    self.open_pad();
+                }
+            }
         }
         self.redraw();
     }
@@ -497,6 +626,60 @@ impl App {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // Panel de firma abierto: Esc lo cierra.
+        if self.pad.is_some() {
+            if key.as_ref() == Key::Named(NamedKey::Escape) {
+                self.pad = None;
+            }
+            self.redraw();
+            return;
+        }
+        // Escribiendo texto libre en la página.
+        if let Some((page, at, sp, mut text)) = self.text_input.take() {
+            match key.as_ref() {
+                Key::Named(NamedKey::Enter) if self.mods.shift_key() => {
+                    text.push('\n');
+                    self.text_input = Some((page, at, sp, text));
+                }
+                Key::Named(NamedKey::Enter) => {
+                    self.text_input = Some((page, at, sp, text));
+                    self.commit_text_input();
+                }
+                Key::Named(NamedKey::Escape) => {}
+                Key::Named(NamedKey::Backspace) => {
+                    text.pop();
+                    self.text_input = Some((page, at, sp, text));
+                }
+                Key::Named(NamedKey::Space) => {
+                    text.push(' ');
+                    self.text_input = Some((page, at, sp, text));
+                }
+                Key::Character(c) if !ctrl => {
+                    text.push_str(c);
+                    self.text_input = Some((page, at, sp, text));
+                }
+                _ => self.text_input = Some((page, at, sp, text)),
+            }
+            self.redraw();
+            return;
+        }
+        // Colocando: Esc cancela; N dibuja otra firma.
+        if self.place.is_some() {
+            match key.as_ref() {
+                Key::Named(NamedKey::Escape) => {
+                    self.place = None;
+                    *self.status.lock().unwrap() = None;
+                    self.redraw();
+                    return;
+                }
+                Key::Character("n" | "N") if self.place == Some(Place::Sign) && !ctrl => {
+                    self.open_pad();
+                    self.redraw();
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Escribiendo en un campo del formulario.
         if let Some((fi, wi, mut text)) = self.field_edit.take() {
             if ctrl {
@@ -954,11 +1137,34 @@ impl ApplicationHandler<Wake> for App {
                                 Some(draw_search_bar(&mut cv, t, vw as i32, &self.query, &status, local, scale));
                         }
                     }
+                    // Texto libre que se está escribiendo.
+                    if let (Some((_, _, sp, text)), Some(v), Some(t)) =
+                        (&self.text_input, self.viewer.as_ref(), self.ui_text.as_mut())
+                    {
+                        let hgt = (12.0 * v.zoom()).max(14.0);
+                        draw_inline_editor(&mut cv, t, (sp.0, sp.1, sp.0 + 160.0 * scale as f64, sp.1 + hgt), &text.replace('\n', " ⏎ "), scale);
+                    }
+                    // Firma siguiendo al ratón antes de colocarla.
+                    if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
+                        (self.place, &self.signature, self.viewer.as_ref(), local)
+                    {
+                        let (w, h) = sig_size(sig);
+                        let k = (SIGN_WIDTH * v.zoom()) as f32 / w;
+                        for s in sig {
+                            let pts: Vec<(f32, f32)> = s
+                                .iter()
+                                .map(|&(x, y)| (mx as f32 + (x - w / 2.0) * k, my as f32 - (y - h / 2.0) * k))
+                                .collect();
+                            draw_stroke(&mut cv, &pts, (1.6 * v.zoom()) as f32, 0x2A3C8A);
+                        }
+                    }
                     // Campo de formulario en edición y desplegable abierto.
                     if let (Some((fi, wi, text)), Some(v), Some(t)) =
                         (&self.field_edit, self.viewer.as_ref(), self.ui_text.as_mut())
                     {
                         if let Some(b) = v.widget_box(*fi, *wi) {
+                            // En campos altos (varias líneas), letra de tamaño normal.
+                            let b = (b.0, b.1, b.2, b.3.min(b.1 + 26.0 * scale as f64));
                             draw_inline_editor(&mut cv, t, b, &text.replace('\n', " ⏎ "), scale);
                         }
                     }
@@ -1051,6 +1257,8 @@ impl ApplicationHandler<Wake> for App {
                         buf[o..o + pw].copy_from_slice(&pb[row * pw..(row + 1) * pw]);
                     }
                 }
+                // Panel de firma (encima de todo, al final).
+                let pad_frame = self.pad.is_some();
                 // 4. Barra de herramientas (su ayuda puede caer sobre el documento).
                 if let Some(t) = self.ui_text.as_mut() {
                     let st = match &self.viewer {
@@ -1088,6 +1296,16 @@ impl ApplicationHandler<Wake> for App {
                     };
                     let m = Some((self.mouse.x, self.mouse.y));
                     self.toolbar = Some(draw_toolbar(&mut cv, t, &st, m, scale));
+                }
+                if pad_frame {
+                    if let (Some(pad), Some(t)) = (self.pad.as_ref(), self.ui_text.as_mut()) {
+                        let mut cv = Canvas {
+                            px: &mut buf,
+                            w: fw,
+                            h: fh,
+                        };
+                        pad.draw(&mut cv, t, Some((self.mouse.x, self.mouse.y)), scale);
+                    }
                 }
                 let _ = buf.present();
                 el.set_control_flow(match wake {
@@ -1132,6 +1350,19 @@ impl ApplicationHandler<Wake> for App {
                     v.zoom_at(1.0 + delta, lx, ly);
                     self.redraw();
                 }
+            }
+            WindowEvent::CursorMoved { position, .. } if self.pad.is_some() => {
+                self.mouse = position;
+                if self.pad_drawing {
+                    if let Some(p) = self.pad.as_mut() {
+                        p.point(position.x, position.y, false);
+                    }
+                }
+                self.redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } if self.place == Some(Place::Sign) => {
+                self.mouse = position;
+                self.redraw();
             }
             WindowEvent::CursorMoved { position, .. } if self.thumb_press.is_some() => {
                 let start = self.thumb_press.unwrap_or(position.y);
@@ -1249,6 +1480,61 @@ impl ApplicationHandler<Wake> for App {
                 self.drag_select = false;
                 let (lx, ly) = self.local();
                 let left_down = pressed && button == MouseButton::Left;
+                // Panel de firma.
+                if self.pad.is_some() {
+                    if button == MouseButton::Left {
+                        let (mx, my) = (self.mouse.x, self.mouse.y);
+                        if !pressed {
+                            self.pad_drawing = false;
+                        } else if let Some(pad) = self.pad.as_mut() {
+                            match pad.hit(mx, my) {
+                                Some(PadButton::Clear) => pad.strokes.clear(),
+                                Some(PadButton::Cancel) => self.pad = None,
+                                Some(PadButton::Accept) => {
+                                    if let Some(sig) = pad.normalized() {
+                                        save_signature(&sig);
+                                        self.signature = Some(sig);
+                                        self.place = Some(Place::Sign);
+                                        *self.status.lock().unwrap() =
+                                            Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
+                                    }
+                                    self.pad = None;
+                                }
+                                None if pad.in_area(mx, my) => {
+                                    pad.point(mx, my, true);
+                                    self.pad_drawing = true;
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    self.redraw();
+                    return;
+                }
+                // Colocar texto o firma con un clic en la página.
+                if left_down && self.in_view() && self.mouse.y >= self.zones().top as f64 {
+                    match self.place {
+                        Some(Place::Text) => {
+                            self.place = None;
+                            *self.status.lock().unwrap() = None;
+                            if let Some((page, at)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
+                                self.text_input = Some((page, at, (lx, ly), String::new()));
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Sign) => {
+                            self.place = None;
+                            self.place_signature(lx, ly);
+                            self.redraw();
+                            return;
+                        }
+                        None => {}
+                    }
+                    if self.text_input.is_some() {
+                        self.commit_text_input();
+                    }
+                }
                 // Barra de herramientas.
                 if left_down && self.mouse.y < self.zones().top as f64 {
                     if let Some(t) = self.toolbar.as_ref().and_then(|tb| tb.hit(self.mouse.x, self.mouse.y)) {
@@ -1479,6 +1765,11 @@ fn main() {
         thumb_press: None,
         field_edit: None,
         field_menu: None,
+        place: None,
+        text_input: None,
+        pad: None,
+        pad_drawing: false,
+        signature: load_signature(),
     };
     let _ = event_loop.run_app(&mut app);
 }
