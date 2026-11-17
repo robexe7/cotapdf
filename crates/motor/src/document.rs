@@ -347,6 +347,11 @@ impl Document {
     }
 
     /// true si la tabla xref estaba rota y se reconstruyó.
+    /// Raíz del árbol de páginas.
+    pub fn pages_root(&self) -> ObjRef {
+        self.pages_root
+    }
+
     /// Posición de la última tabla de referencias (para encadenar una
     /// actualización incremental con /Prev).
     pub fn startxref(&self) -> Option<usize> {

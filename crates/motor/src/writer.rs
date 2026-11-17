@@ -156,6 +156,11 @@ impl Update {
         ObjRef::new(num, 0)
     }
 
+    /// Reserva un número para un objeto que se escribirá después con `set`.
+    pub fn reserve_ref(&mut self) -> ObjRef {
+        self.add(Object::Null)
+    }
+
     /// Sustituye un objeto existente (conserva su número).
     pub fn set(&mut self, r: ObjRef, o: Object) {
         self.objects.insert(r.num, o);
@@ -281,6 +286,47 @@ impl Update {
         all.extend_from_slice(&tail);
         Ok(all)
     }
+}
+
+/// Escribe un PDF nuevo desde cero: `objects[i]` es el objeto número i+1.
+pub fn write_fresh(objects: &[Object], root: ObjRef, info: Option<ObjRef>) -> Vec<u8> {
+    let mut out: Vec<u8> = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+    let mut offs = Vec::with_capacity(objects.len());
+    for (i, o) in objects.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        match o {
+            Object::Stream(s) => {
+                let raw: &[u8] = match &s.data {
+                    StreamData::Owned(b) => b,
+                    StreamData::File { .. } => &[],
+                };
+                let mut d = s.dict.clone();
+                d.insert(b"Length".to_vec(), Object::Int(raw.len() as i64));
+                write_dict(&d, &mut out);
+                out.extend_from_slice(b"\nstream\n");
+                out.extend_from_slice(raw);
+                out.extend_from_slice(b"\nendstream");
+            }
+            other => write_object(other, &mut out),
+        }
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objects.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    let mut t = Dict::new();
+    t.insert(b"Size".to_vec(), Object::Int(objects.len() as i64 + 1));
+    t.insert(b"Root".to_vec(), Object::Ref(root));
+    if let Some(i) = info {
+        t.insert(b"Info".to_vec(), Object::Ref(i));
+    }
+    out.extend_from_slice(b"trailer\n");
+    write_dict(&t, &mut out);
+    out.extend_from_slice(format!("\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+    out
 }
 
 #[cfg(test)]

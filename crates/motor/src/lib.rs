@@ -22,6 +22,7 @@ pub mod filter;
 pub mod lexer;
 pub mod object;
 pub mod objstm;
+pub mod pages;
 pub mod parser;
 pub mod render;
 pub mod writer;

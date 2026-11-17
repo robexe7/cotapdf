@@ -7,6 +7,9 @@
 //!   motor capas <fichero.pdf>
 //!   motor texto <fichero.pdf> <n>
 //!   motor buscar <fichero.pdf> <texto>
+//!   motor paginas <fichero.pdf> 3,1,2g90 <salida.pdf>   (orden, borrar, girar)
+//!   motor extraer <fichero.pdf> 2,5 <salida.pdf>
+//!   motor unir <a.pdf> <b.pdf> <salida.pdf>
 //!   motor render <fichero.pdf> <n> <salida.png> [--dpi 150] [--gray] [--eink 16]
 //!                [--threads N] [--tile 256] [--crop x,y,w,h]
 //!                [--todas-capas] [--mostrar NOMBRE] [--ocultar NOMBRE]
@@ -311,6 +314,75 @@ fn highlight_cmd(path: &str, n: &str, what: &str, out: &str) -> Result<(), Strin
     Ok(())
 }
 
+/// Lista de páginas "3,1,2g90,5" (desde 1; gN = girar N grados).
+fn parse_pages(spec: &str) -> Result<Vec<(usize, i32)>, String> {
+    spec.split(',')
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| {
+            let t = t.trim();
+            let (n, rot) = match t.split_once('g') {
+                Some((n, r)) => (n, r.parse::<i32>().map_err(|_| format!("giro inválido en {t}"))?),
+                None => (t, 0),
+            };
+            let n: usize = n.parse().map_err(|_| format!("página inválida: {t}"))?;
+            if n == 0 {
+                return Err("las páginas empiezan en 1".to_string());
+            }
+            Ok((n - 1, rot))
+        })
+        .collect()
+}
+
+/// Reordena, borra (las que no se nombran) y gira páginas.
+fn pages_cmd(path: &str, spec: &str, out: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let specs: Vec<motor::pages::PageSpec> = parse_pages(spec)?
+        .into_iter()
+        .map(|(i, r)| motor::pages::PageSpec {
+            src: motor::pages::PageSrc::Own(i),
+            rotate: r,
+        })
+        .collect();
+    let t = Instant::now();
+    let bytes = motor::pages::rebuild(&doc, None, &specs).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!("{} páginas → {out} ({})", specs.len(), ms(t.elapsed()));
+    Ok(())
+}
+
+/// Copia unas páginas a un PDF nuevo.
+fn extract_cmd(path: &str, spec: &str, out: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let pages: Vec<usize> = parse_pages(spec)?.into_iter().map(|(i, _)| i).collect();
+    let t = Instant::now();
+    let bytes = motor::pages::extract(&doc, &pages).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!(
+        "{} páginas → {out}: {:.1} MB (el original {:.1} MB) en {}",
+        pages.len(),
+        bytes.len() as f64 / 1e6,
+        doc.data().len() as f64 / 1e6,
+        ms(t.elapsed())
+    );
+    Ok(())
+}
+
+/// Une dos PDFs: todas las páginas del primero y después las del segundo.
+fn merge_cmd(a: &str, b: &str, out: &str) -> Result<(), String> {
+    let (da, _) = open(a)?;
+    let (db, _) = open(b)?;
+    let mut specs = motor::pages::all_pages(&da);
+    specs.extend((0..db.page_count()).map(|i| motor::pages::PageSpec {
+        src: motor::pages::PageSrc::Other(i),
+        rotate: 0,
+    }));
+    let t = Instant::now();
+    let bytes = motor::pages::rebuild(&da, Some(&db), &specs).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!("{} + {} páginas → {out} ({})", da.page_count(), db.page_count(), ms(t.elapsed()));
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -452,6 +524,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
+    }
+    let run = |r: Result<(), String>| match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    };
+    match (a(1), a(2), a(3), a(4)) {
+        (Some("paginas"), Some(f), Some(spec), Some(out)) => return run(pages_cmd(f, spec, out)),
+        (Some("extraer"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
+        (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
+        _ => {}
     }
     if let (Some("resaltar"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {
         return match highlight_cmd(f, n, w, out) {
