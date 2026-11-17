@@ -21,7 +21,7 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor, draw_input_bar, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    SelAction, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
+    Menu, SelAction, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
 };
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -64,6 +64,7 @@ struct App {
     query: String,
     ui_text: Option<Text>,
     cursor_text: bool,
+    cursor_field: bool,
     /// Aviso pasajero en la barra de título (p. ej. "Copiado: …").
     status: Arc<std::sync::Mutex<Option<String>>>,
     /// Fichero abierto (para guardar).
@@ -85,6 +86,10 @@ struct App {
     drag_scroll: Option<(bool, f64)>,
     /// Botón pulsado sobre una miniatura (altura del clic): puede ser un arrastre.
     thumb_press: Option<f64>,
+    /// Escribiendo en un campo de texto: (campo, widget, texto).
+    field_edit: Option<(usize, usize, String)>,
+    /// Desplegable abierto de un campo: (campo, menú).
+    field_menu: Option<(usize, Menu)>,
 }
 
 /// Zonas de la ventana: barra arriba, miniaturas a la izquierda, capas a la
@@ -232,6 +237,75 @@ impl App {
     fn over_thumbs(&self) -> bool {
         let z = self.zones();
         self.thumbs.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    /// Guarda lo escrito en el campo que se está editando.
+    fn commit_field(&mut self) {
+        let Some((fi, _, text)) = self.field_edit.take() else { return };
+        let Some(v) = self.viewer.as_mut() else { return };
+        let Some(f) = v.form_fields().get(fi).cloned() else { return };
+        if f.value == text {
+            return;
+        }
+        if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Text(text))]) {
+            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+        }
+    }
+
+    /// Siguiente campo de texto (Tab).
+    fn next_text_field(&self, from: usize) -> Option<(usize, usize, String)> {
+        let v = self.viewer.as_ref()?;
+        let fs = v.form_fields();
+        let n = fs.len();
+        (1..=n).map(|k| (from + k) % n).find_map(|i| {
+            let f = &fs[i];
+            (matches!(f.kind, visor_core::motor::forms::FieldKind::Text { .. }) && !f.read_only && !f.widgets.is_empty())
+                .then(|| (i, 0, f.value.clone()))
+        })
+    }
+
+    /// Clic en un campo: escribir, marcar, elegir.
+    fn field_click(&mut self, fi: usize, wi: usize) {
+        use visor_core::motor::forms::{FieldKind, Value};
+        self.commit_field();
+        let Some(v) = self.viewer.as_mut() else { return };
+        let Some(f) = v.form_fields().get(fi).cloned() else { return };
+        let res = match &f.kind {
+            FieldKind::Text { .. } => {
+                self.field_edit = Some((fi, wi, f.value.clone()));
+                Ok(())
+            }
+            FieldKind::Check => v.fill_fields(&[(f.id, Value::Check(!f.checked()))]),
+            FieldKind::Radio => {
+                let on = f.widgets[wi].on_state.clone().unwrap_or_else(|| b"Yes".to_vec());
+                // Todas las opciones del grupo (pueden ser campos aparte con el mismo nombre).
+                let changes: Vec<_> = v
+                    .form_fields()
+                    .iter()
+                    .filter(|g| g.name == f.name && g.kind == FieldKind::Radio)
+                    .map(|g| {
+                        let mine = g.widgets.iter().any(|w| w.on_state.as_ref() == Some(&on));
+                        (g.id, Value::Radio(if mine { on.clone() } else { b"Off".to_vec() }))
+                    })
+                    .collect();
+                v.fill_fields(&changes)
+            }
+            FieldKind::Choice { options, .. } => {
+                if let (Some(b), Some(t)) = (v.widget_box(fi, wi), self.ui_text.as_ref()) {
+                    let z = self.zones();
+                    let items: Vec<String> = options.iter().map(|(_, d)| d.clone()).collect();
+                    let sel = options.iter().position(|(val, _)| *val == f.value);
+                    let scale = self.scale();
+                    self.field_menu = Some((fi, Menu::layout(t, items, b, (z.vw as i32, z.vh as i32), sel, scale)));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        if let Err(e) = res {
+            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+        }
+        self.redraw();
     }
 
     /// Páginas sobre las que actúan los botones de miniaturas: las
@@ -423,6 +497,44 @@ impl App {
             return;
         }
         let ctrl = self.mods.control_key() || self.mods.super_key();
+        // Escribiendo en un campo del formulario.
+        if let Some((fi, wi, mut text)) = self.field_edit.take() {
+            if ctrl {
+                self.field_edit = Some((fi, wi, text));
+            } else {
+                match key.as_ref() {
+                    Key::Named(NamedKey::Enter) if self.mods.shift_key() => {
+                        text.push('\n');
+                        self.field_edit = Some((fi, wi, text));
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        self.field_edit = Some((fi, wi, text));
+                        self.commit_field();
+                    }
+                    Key::Named(NamedKey::Tab) => {
+                        self.field_edit = Some((fi, wi, text));
+                        self.commit_field();
+                        self.field_edit = self.next_text_field(fi);
+                    }
+                    Key::Named(NamedKey::Escape) => {}
+                    Key::Named(NamedKey::Backspace) => {
+                        text.pop();
+                        self.field_edit = Some((fi, wi, text));
+                    }
+                    Key::Named(NamedKey::Space) => {
+                        text.push(' ');
+                        self.field_edit = Some((fi, wi, text));
+                    }
+                    Key::Character(c) => {
+                        text.push_str(c);
+                        self.field_edit = Some((fi, wi, text));
+                    }
+                    _ => self.field_edit = Some((fi, wi, text)),
+                }
+                self.redraw();
+                return;
+            }
+        }
         // Editando el texto seleccionado.
         if let Some(mut text) = self.editing.take() {
             if ctrl {
@@ -842,6 +954,17 @@ impl ApplicationHandler<Wake> for App {
                                 Some(draw_search_bar(&mut cv, t, vw as i32, &self.query, &status, local, scale));
                         }
                     }
+                    // Campo de formulario en edición y desplegable abierto.
+                    if let (Some((fi, wi, text)), Some(v), Some(t)) =
+                        (&self.field_edit, self.viewer.as_ref(), self.ui_text.as_mut())
+                    {
+                        if let Some(b) = v.widget_box(*fi, *wi) {
+                            draw_inline_editor(&mut cv, t, b, &text.replace('\n', " ⏎ "), scale);
+                        }
+                    }
+                    if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
+                        m.draw(&mut cv, t, local, scale);
+                    }
                     // Barras de desplazamiento.
                     self.scrollbars = (None, None);
                     if let Some(v) = self.viewer.as_ref() {
@@ -1078,7 +1201,20 @@ impl ApplicationHandler<Wake> for App {
                 // Cursor de texto sobre las letras.
                 let inside = new.0 >= 0.0 && new.1 >= 0.0 && new.0 < z.vw as f64 && new.1 < z.vh as f64;
                 if !self.dragging {
-                    let over = inside
+                    let field = inside
+                        && self
+                            .viewer
+                            .as_ref()
+                            .is_some_and(|v| v.field_at(new.0, new.1).is_some());
+                    if field != self.cursor_field {
+                        self.cursor_field = field;
+                        if let Some(w) = &self.window {
+                            w.set_cursor(if field { CursorIcon::Pointer } else { CursorIcon::Default });
+                        }
+                        self.cursor_text = false;
+                    }
+                    let over = !field
+                        && inside
                         && self
                             .viewer
                             .as_ref()
@@ -1233,6 +1369,40 @@ impl ApplicationHandler<Wake> for App {
                         return;
                     }
                 }
+                // Desplegable de un campo abierto.
+                if left_down {
+                    if let Some((fi, m)) = self.field_menu.take() {
+                        if let Some(i) = m.hit(lx, ly) {
+                            if let Some(v) = self.viewer.as_mut() {
+                                let f = v.form_fields().get(fi).cloned();
+                                if let Some(f) = f {
+                                    if let visor_core::motor::forms::FieldKind::Choice { options, .. } = &f.kind {
+                                        let val = options[i].0.clone();
+                                        if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Choice(val))]) {
+                                            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        self.redraw();
+                        return;
+                    }
+                }
+                // Campos del formulario.
+                if left_down && self.in_view() {
+                    let hit = self.viewer.as_ref().and_then(|v| v.field_at(lx, ly));
+                    match hit {
+                        Some((fi, wi)) => {
+                            if self.field_edit.as_ref().is_some_and(|e| e.0 == fi && e.1 == wi) {
+                                return;
+                            }
+                            self.field_click(fi, wi);
+                            return;
+                        }
+                        None => self.commit_field(),
+                    }
+                }
                 // Un clic fuera mientras se edita: se cancela la edición.
                 if pressed && self.editing.is_some() {
                     self.editing = None;
@@ -1295,6 +1465,7 @@ fn main() {
         query: String::new(),
         ui_text: None,
         cursor_text: false,
+        cursor_field: false,
         status: Arc::new(std::sync::Mutex::new(None)),
         path: None,
         editing: None,
@@ -1306,6 +1477,8 @@ fn main() {
         scrollbars: (None, None),
         drag_scroll: None,
         thumb_press: None,
+        field_edit: None,
+        field_menu: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

@@ -1644,3 +1644,73 @@ mod tests {
         assert!(Scrollbar::layout(true, 800, 600, 0.0, 500.0, 400.0, false, 1.0).is_none());
     }
 }
+
+// ----------------------------------------------------------------------
+// Menú desplegable (opciones de un campo)
+// ----------------------------------------------------------------------
+
+/// Lista de opciones colocada bajo (o sobre) una caja.
+pub struct Menu {
+    pub items: Vec<String>,
+    pub rect: IRect,
+    item_h: i32,
+    pub selected: Option<usize>,
+}
+
+impl Menu {
+    pub fn layout(text: &Text, items: Vec<String>, anchor: (f64, f64, f64, f64), area: (i32, i32), selected: Option<usize>, scale: f32) -> Menu {
+        let size = 13.0 * scale;
+        let item_h = (26.0 * scale) as i32;
+        let w = items
+            .iter()
+            .map(|s| text.width(s, size) as i32)
+            .max()
+            .unwrap_or(0)
+            .max((anchor.2 - anchor.0) as i32)
+            + (24.0 * scale) as i32;
+        let h = item_h * items.len().min(12) as i32;
+        let x0 = (anchor.0 as i32).clamp(2, (area.0 - w - 2).max(2));
+        let mut y0 = anchor.3 as i32 + 2;
+        if y0 + h > area.1 - 2 {
+            y0 = (anchor.1 as i32 - h - 2).max(2);
+        }
+        Menu {
+            items,
+            rect: (x0, y0, x0 + w, y0 + h),
+            item_h,
+            selected,
+        }
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = (x as i32, y as i32);
+        if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 || y >= self.rect.3 {
+            return None;
+        }
+        let i = ((y - self.rect.1) / self.item_h) as usize;
+        (i < self.items.len()).then_some(i)
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
+        let (x0, y0, x1, y1) = self.rect;
+        cv.fill(x0 + 2, y0 + 2, x1 + 2, y1 + 2, 0x1A1B1E);
+        cv.fill(x0 - 1, y0 - 1, x1 + 1, y1 + 1, EDGE);
+        cv.fill(x0, y0, x1, y1, BG);
+        let hover = mouse.and_then(|(x, y)| self.hit(x, y));
+        let size = 13.0 * scale;
+        for (i, item) in self.items.iter().enumerate().take(12) {
+            let iy = y0 + self.item_h * i as i32;
+            if hover == Some(i) {
+                cv.fill(x0, iy, x1, iy + self.item_h, 0x3A5A8C);
+            } else if self.selected == Some(i) {
+                cv.fill(x0, iy, x1, iy + self.item_h, 0x34445C);
+            }
+            text.draw(cv, x0 as f32 + 12.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, TEXT);
+        }
+    }
+}

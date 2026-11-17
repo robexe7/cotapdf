@@ -68,7 +68,12 @@ pub struct Viewer {
     dirty: bool,
     /// Páginas cuyas miniaturas se ven (para pedirlas en segundo plano).
     thumbs_wanted: Option<(usize, usize)>,
+    /// Campos del formulario (si el documento tiene).
+    fields: Vec<motor::forms::Field>,
 }
+
+/// Tinte de los campos rellenables (como hace Acrobat).
+const FIELD_TINT: (u32, u32) = (0xC8D8FF, 120);
 
 /// Ediciones que se pueden deshacer.
 const UNDO_LEVELS: usize = 30;
@@ -145,7 +150,9 @@ impl Viewer {
             history: Vec::new(),
             dirty: false,
             thumbs_wanted: None,
-        })
+            fields: Vec::new(),
+        }
+        .with_fields())
     }
 
     /// true si en el último fotograma todo lo visible estaba nítido.
@@ -464,6 +471,83 @@ impl Viewer {
         true
     }
 
+    fn with_fields(mut self) -> Viewer {
+        self.fields = motor::forms::fields(&self.engine.shared.doc);
+        self
+    }
+
+    // ------------------------------------------------------------------
+    // Formularios
+    // ------------------------------------------------------------------
+
+    pub fn form_fields(&self) -> &[motor::forms::Field] {
+        &self.fields
+    }
+
+    /// Campo y widget bajo un punto de la pantalla (solo los editables).
+    pub fn field_at(&self, sx: f64, sy: f64) -> Option<(usize, usize)> {
+        if self.fields.is_empty() {
+            return None;
+        }
+        let (page, p) = self.page_point(sx, sy)?;
+        let (x, y) = (p.x as f64, p.y as f64);
+        for (fi, f) in self.fields.iter().enumerate() {
+            if f.read_only || matches!(f.kind, motor::forms::FieldKind::Button | motor::forms::FieldKind::Signature | motor::forms::FieldKind::Other) {
+                continue;
+            }
+            for (wi, w) in f.widgets.iter().enumerate() {
+                let r = w.rect;
+                if w.page == Some(page) && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] {
+                    return Some((fi, wi));
+                }
+            }
+        }
+        None
+    }
+
+    /// Caja en pantalla de un widget.
+    pub fn widget_box(&self, fi: usize, wi: usize) -> Option<(f64, f64, f64, f64)> {
+        let w = self.fields.get(fi)?.widgets.get(wi)?;
+        let page = w.page?;
+        let r = w.rect;
+        let q = [
+            Pt::new(r[0] as f32, r[1] as f32),
+            Pt::new(r[2] as f32, r[1] as f32),
+            Pt::new(r[2] as f32, r[3] as f32),
+            Pt::new(r[0] as f32, r[3] as f32),
+        ];
+        self.screen_box(page, &q)
+    }
+
+    /// Rellena campos (con deshacer).
+    pub fn fill_fields(&mut self, changes: &[(motor::ObjRef, motor::forms::Value)]) -> motor::Result<()> {
+        let bytes = motor::forms::fill(&self.engine.shared.doc, changes)?;
+        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.replace_document(bytes)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Pinta el tinte de los campos rellenables visibles.
+    fn draw_fields(&self, fb: &mut [u32], fw: usize, fh: usize, first: usize, last: usize) {
+        for f in &self.fields {
+            if f.read_only || matches!(f.kind, motor::forms::FieldKind::Button | motor::forms::FieldKind::Signature | motor::forms::FieldKind::Other) {
+                continue;
+            }
+            for (wi, w) in f.widgets.iter().enumerate() {
+                if w.page.is_some_and(|p| (first..=last).contains(&p)) {
+                    let fi = self.fields.iter().position(|g| g.id == f.id).unwrap_or(0);
+                    if let Some(b) = self.widget_box(fi, wi) {
+                        tint(fb, fw, fh, b, FIELD_TINT.0, FIELD_TINT.1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Caja en pantalla de la parte visible de la selección.
     pub fn selection_box(&self) -> Option<(f64, f64, f64, f64)> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
@@ -641,6 +725,7 @@ impl Viewer {
             }
         }
         self.texts = Arc::new(TextCache::new());
+        self.fields = motor::forms::fields(&self.engine.shared.doc);
         self.page_layers.clear();
         self.selection = None;
         self.old_gen = None;
@@ -1111,6 +1196,7 @@ impl Viewer {
             for i in first..=last.min(first + 3) {
                 self.texts.prefetch(&shared, i, self.notify.clone());
             }
+            self.draw_fields(fb, fw, fh, first, last);
             self.draw_text_overlays(fb, fw, fh, first, last);
 
             // Cola: vistas previas visibles, mosaicos por cercanía al centro y,
