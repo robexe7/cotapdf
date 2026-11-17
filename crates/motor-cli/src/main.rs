@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use motor::render::{self, pixmap::encode_png};
-use motor::{Document, ObjRef};
+use motor::{Document, ObjRef, Object};
 
 fn render_cmd(args: &[String]) -> Result<(), String> {
     let [path, n, out, rest @ ..] = args else {
@@ -236,6 +236,37 @@ fn search_cmd(path: &str, query: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Prueba del guardado incremental: reescribe el contenido de la página 1
+/// (idéntico, recomprimido) como una actualización al final del fichero.
+fn rewrite_cmd(path: &str, out: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let page = doc.page(0).map_err(|e| e.to_string())?;
+    let mut up = motor::writer::Update::new(&doc);
+    let contents = page.dict.get(b"Contents").cloned();
+    let refs: Vec<ObjRef> = match &contents {
+        Some(Object::Ref(r)) => vec![*r],
+        Some(Object::Array(a)) => a.iter().filter_map(|o| o.as_objref()).collect(),
+        _ => Vec::new(),
+    };
+    for r in refs {
+        let o = doc.get(r).map_err(|e| e.to_string())?;
+        if let Some(s) = o.as_stream() {
+            let data = doc.decode_stream(s).map_err(|e| e.to_string())?;
+            up.set(r, motor::writer::new_stream(Some(&s.dict), &data));
+        }
+    }
+    let t = Instant::now();
+    let bytes = up.apply(&doc).map_err(|e| e.to_string())?;
+    std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    println!(
+        "{} objetos reescritos; +{} bytes; {}",
+        up.objects.len(),
+        bytes.len() - doc.data().len(),
+        ms(t.elapsed())
+    );
+    Ok(())
+}
+
 fn info(path: &str) -> Result<(), String> {
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let (doc, t) = open(path)?;
@@ -386,6 +417,7 @@ fn main() -> ExitCode {
         (Some("capas"), Some(f), _) => layers(f),
         (Some("texto"), Some(f), Some(n)) => text_cmd(f, n),
         (Some("buscar"), Some(f), Some(q)) => search_cmd(f, q),
+        (Some("reescribir"), Some(f), Some(o)) => rewrite_cmd(f, o),
         _ => return usage(),
     };
     match r {

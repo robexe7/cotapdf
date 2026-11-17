@@ -22,6 +22,7 @@ pub mod object;
 pub mod objstm;
 pub mod parser;
 pub mod render;
+pub mod writer;
 pub mod xref;
 
 pub use document::{text_string, Document, Layer, Page, Rect};

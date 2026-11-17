@@ -347,6 +347,30 @@ impl Document {
     }
 
     /// true si la tabla xref estaba rota y se reconstruyó.
+    /// Posición de la última tabla de referencias (para encadenar una
+    /// actualización incremental con /Prev).
+    pub fn startxref(&self) -> Option<usize> {
+        self.xref.startxref
+    }
+
+    /// Dónde está cada objeto (con lo reparado al abrir, si hizo falta).
+    pub fn xref_entries(&self) -> Vec<Option<XrefEntry>> {
+        let mut e = self.xref.entries.clone();
+        if let Some(rec) = self.recovered.get() {
+            if e.len() < rec.len() {
+                e.resize(rec.len(), None);
+            }
+            for (i, r) in rec.iter().enumerate() {
+                if e[i].is_none() || matches!(e[i], Some(XrefEntry::Free)) {
+                    if let Some(r) = r {
+                        e[i] = Some(*r);
+                    }
+                }
+            }
+        }
+        e
+    }
+
     pub fn was_repaired(&self) -> bool {
         self.xref.reconstructed || self.recovered.get().is_some()
     }

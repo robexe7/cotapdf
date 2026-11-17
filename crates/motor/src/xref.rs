@@ -38,6 +38,8 @@ pub struct Xref {
     pub trailer: Dict,
     /// true si hubo que reconstruir la tabla escaneando el fichero.
     pub reconstructed: bool,
+    /// Posición de la última tabla (la de `startxref`), si era válida.
+    pub startxref: Option<usize>,
 }
 
 /// Carga la tabla; si falla o le falta el catálogo, la reconstruye.
@@ -76,7 +78,8 @@ fn load_normal(data: &[u8]) -> Result<Xref> {
     let mut entries = Vec::new();
     let mut trailer: Option<Dict> = None;
     let mut visited = HashSet::new();
-    let mut next = Some(find_startxref(data)?);
+    let first = find_startxref(data)?;
+    let mut next = Some(first);
 
     while let Some(off) = next.take() {
         if off >= data.len() || !visited.insert(off) {
@@ -100,6 +103,7 @@ fn load_normal(data: &[u8]) -> Result<Xref> {
         entries,
         trailer: trailer.unwrap_or_default(),
         reconstructed: false,
+        startxref: Some(first),
     })
 }
 
@@ -312,6 +316,7 @@ pub fn reconstruct(data: &[u8]) -> Result<Xref> {
         entries,
         trailer,
         reconstructed: true,
+        startxref: None,
     })
 }
 
