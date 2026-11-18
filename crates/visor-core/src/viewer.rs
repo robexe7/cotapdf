@@ -686,6 +686,11 @@ impl Viewer {
         Ok(())
     }
 
+    /// Tamaño del PDF tal como está ahora en memoria.
+    pub fn document_bytes(&self) -> usize {
+        self.engine.shared.doc.data().len()
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
