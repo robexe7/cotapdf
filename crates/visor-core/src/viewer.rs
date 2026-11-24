@@ -706,6 +706,10 @@ impl Viewer {
             return Err(e);
         }
         self.dirty = false;
+        // Si se ha guardado con otro nombre, a partir de ahora es ese.
+        if let Some(n) = path.file_name() {
+            self.title = n.to_string_lossy().into_owned();
+        }
         Ok(())
     }
 
@@ -1613,6 +1617,53 @@ fn blit(fb: &mut [u32], fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PDF mínimo de una página.
+    fn pdf_minimo() -> Vec<u8> {
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 4\n0000000000 65535 f\r\n").as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n").as_bytes());
+        out
+    }
+
+    /// Guardar como: la copia lleva el cambio, el original queda igual y el
+    /// visor pasa a llamarse como la copia.
+    #[test]
+    fn guardar_como_no_toca_el_original() {
+        let dir = std::env::temp_dir().join(format!("motorpdf-guardar-como-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let orig = dir.join("original.pdf");
+        let copia = dir.join("copia.pdf");
+        std::fs::write(&orig, pdf_minimo()).unwrap();
+        let antes = std::fs::read(&orig).unwrap();
+        let mut v = Viewer::open(&orig, Box::new(|| {})).unwrap();
+        v.add_note(0, Pt::new(50.0, 250.0), "Revisar").unwrap();
+        assert!(v.is_dirty());
+        v.save_to(&copia).unwrap();
+        assert!(!v.is_dirty());
+        assert_eq!(v.title(), "copia.pdf");
+        assert_eq!(std::fs::read(&orig).unwrap(), antes, "el original no debe cambiar");
+        let d = Document::from_bytes(std::fs::read(&copia).unwrap()).unwrap();
+        let notas = motor::annot::list(&d, 0).unwrap();
+        assert_eq!(notas.len(), 1);
+        assert_eq!(notas[0].contents, "Revisar");
+        drop(v);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Dos mosaicos contiguos colocados en posición fraccionaria: cada columna
     /// de pantalla debe mostrar la columna correcta, sin repetir ni saltar.

@@ -1182,6 +1182,7 @@ impl App {
                 "l" | "L" => self.toggle_panel(),
                 "f" | "F" => self.search_open = true,
                 "c" | "C" => self.copy(),
+                "s" | "S" if self.mods.shift_key() => self.save_as(),
                 "s" | "S" => self.save(),
                 "z" | "Z" => {
                     if let Some(v) = &mut self.viewer {
@@ -1336,6 +1337,34 @@ impl App {
             Err(e) => format!("No se pudo guardar: {e}"),
         };
         *self.status.lock().unwrap() = Some(msg);
+    }
+
+    /// Guarda en otro fichero (elegido por el usuario) y sigue trabajando en él.
+    fn save_as(&mut self) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        let current = self.path.clone();
+        let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_title("Guardar como");
+        if let Some(p) = &current {
+            if let Some(dir) = p.parent() {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(name) = p.file_name() {
+                dlg = dlg.set_file_name(name.to_string_lossy());
+            }
+        }
+        let Some(mut out) = dlg.save_file() else { return };
+        if !out.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf")) {
+            out.set_extension("pdf");
+        }
+        let msg = match v.save_to(&out) {
+            Ok(()) => {
+                self.path = Some(out.clone());
+                format!("Guardado como {}", out.display())
+            }
+            Err(e) => format!("No se pudo guardar: {e}"),
+        };
+        *self.status.lock().unwrap() = Some(msg);
+        self.update_title();
     }
 
     /// Si hay cambios sin guardar, pregunta. Devuelve false si se cancela.

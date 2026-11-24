@@ -933,7 +933,7 @@ impl Tool {
         match self {
             Tool::Thumbs => "Miniaturas de las páginas",
             Tool::Open => "Abrir… (Ctrl+O)",
-            Tool::Save => "Guardar (Ctrl+S)",
+            Tool::Save => "Guardar (Ctrl+S) · Guardar como: Ctrl+Mayús+S",
             Tool::Undo => "Deshacer (Ctrl+Z)",
             Tool::PrevPage => "Página anterior (RePág)",
             Tool::PageField => "Ir a una página: escribe el número y pulsa Intro",
