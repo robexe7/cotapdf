@@ -66,7 +66,7 @@ fn main() {
     let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };
     // Rectángulo seleccionado con su barra.
     let b = v.page_rect_box(page, moved).unwrap();
-    draw_annot_frame(&mut cv, b, 1.0);
+    draw_annot_frame(&mut cv, b, true, 1.0);
     let bar = ActionBar::layout_items(&tx, &ANNOT_ACTIONS, b, (W as i32, H as i32), 1.0);
     bar.draw(&mut cv, &mut tx, None, 1.0);
     // Comentario de la nota como al pasar el ratón.

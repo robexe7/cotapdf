@@ -423,6 +423,7 @@ pub fn arrow_head(a: (f64, f64), b: (f64, f64), width: f64) -> [(f64, f64); 2] {
 
 /// Dibuja una forma entre `a` y `b` (esquinas opuestas, o extremos de la
 /// línea) con trazo de grosor `width` y relleno opcional.
+#[allow(clippy::too_many_arguments)]
 pub fn add_shape(
     doc: &Document,
     page: usize,
@@ -451,40 +452,7 @@ pub fn add_shape(
             if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
                 return Err(Error::invalid("la forma es demasiado pequeña"));
             }
-            if let Some(f) = fill {
-                rgb_op(&mut c, f, b"rg");
-            }
-            if kind == Shape::Rect {
-                write_real(x0, &mut c);
-                c.push(b' ');
-                write_real(y0, &mut c);
-                c.push(b' ');
-                write_real(x1 - x0, &mut c);
-                c.push(b' ');
-                write_real(y1 - y0, &mut c);
-                c.extend_from_slice(b" re\n");
-            } else {
-                // Elipse con cuatro curvas de Bézier.
-                let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
-                let k = 0.552_284_75;
-                pt_op(&mut c, cx + rx, cy, b"m");
-                for (p1, p2, p3) in [
-                    ((cx + rx, cy + ry * k), (cx + rx * k, cy + ry), (cx, cy + ry)),
-                    ((cx - rx * k, cy + ry), (cx - rx, cy + ry * k), (cx - rx, cy)),
-                    ((cx - rx, cy - ry * k), (cx - rx * k, cy - ry), (cx, cy - ry)),
-                    ((cx + rx * k, cy - ry), (cx + rx, cy - ry * k), (cx + rx, cy)),
-                ] {
-                    for (x, y) in [p1, p2, p3] {
-                        write_real(x, &mut c);
-                        c.push(b' ');
-                        write_real(y, &mut c);
-                        c.push(b' ');
-                    }
-                    c.extend_from_slice(b"c\n");
-                }
-                c.extend_from_slice(b"h\n");
-            }
-            c.extend_from_slice(if fill.is_some() { b"B\n" } else { b"S\n" });
+            let c = box_shape(kind == Shape::Ellipse, [x0, y0, x1, y1], Some((rgb, w)), fill);
             let m = w / 2.0;
             let rect = [x0 - m, y0 - m, x1 + m, y1 + m];
             let ap = up.add(appearance(rect, &c, Dict::new()));
@@ -548,6 +516,8 @@ pub struct AnnotInfo {
     pub contents: String,
     /// Autor (/T).
     pub author: String,
+    /// Asunto (/Subj): "Tapar" en nuestros rectángulos para tapar.
+    pub subject: String,
     pub color: Option<[f32; 3]>,
     pub hidden: bool,
 }
@@ -557,6 +527,16 @@ impl AnnotInfo {
     /// campos de formulario ni ventanas emergentes).
     pub fn is_markup(&self) -> bool {
         !matches!(self.subtype.as_str(), "Link" | "Widget" | "Popup")
+    }
+
+    /// Se le puede cambiar el tamaño arrastrando (rectángulos y elipses).
+    pub fn resizable(&self) -> bool {
+        matches!(self.subtype.as_str(), "Square" | "Circle")
+    }
+
+    /// Rectángulo para tapar.
+    pub fn is_cover(&self) -> bool {
+        self.subtype == "Square" && self.subject == COVER_SUBJECT
     }
 }
 
@@ -603,6 +583,7 @@ pub fn list(doc: &Document, page: usize) -> Result<Vec<AnnotInfo>> {
             rect,
             contents: s(b"Contents"),
             author: s(b"T"),
+            subject: s(b"Subj"),
             color,
             hidden: d.get_int(b"F").unwrap_or(0) & 2 != 0,
         });
@@ -681,6 +662,132 @@ pub fn set_contents(doc: &Document, id: ObjRef, text: &str) -> Result<Vec<u8>> {
     let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
     d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
     let mut up = Update::new(doc);
+    up.set(id, Object::Dict(d));
+    up.apply(doc)
+}
+
+/// Contenido de un rectángulo o una elipse dentro de la caja `b`
+/// (x0, y0, x1, y1): trazo opcional (color y grosor, centrado en el borde) y
+/// relleno opcional.
+fn box_shape(ellipse: bool, b: [f64; 4], stroke: Option<([f32; 3], f64)>, fill: Option<[f32; 3]>) -> Vec<u8> {
+    let [x0, y0, x1, y1] = b;
+    let mut c = Vec::new();
+    if let Some((rgb, w)) = stroke {
+        rgb_op(&mut c, rgb, b"RG");
+        write_real(w, &mut c);
+        c.extend_from_slice(b" w 1 J 1 j\n");
+    }
+    if let Some(f) = fill {
+        rgb_op(&mut c, f, b"rg");
+    }
+    if !ellipse {
+        write_real(x0, &mut c);
+        c.push(b' ');
+        write_real(y0, &mut c);
+        c.push(b' ');
+        write_real(x1 - x0, &mut c);
+        c.push(b' ');
+        write_real(y1 - y0, &mut c);
+        c.extend_from_slice(b" re\n");
+    } else {
+        // Elipse con cuatro curvas de Bézier.
+        let (cx, cy, rx, ry) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, (x1 - x0) / 2.0, (y1 - y0) / 2.0);
+        let k = 0.552_284_75;
+        pt_op(&mut c, cx + rx, cy, b"m");
+        for (p1, p2, p3) in [
+            ((cx + rx, cy + ry * k), (cx + rx * k, cy + ry), (cx, cy + ry)),
+            ((cx - rx * k, cy + ry), (cx - rx, cy + ry * k), (cx - rx, cy)),
+            ((cx - rx, cy - ry * k), (cx - rx * k, cy - ry), (cx, cy - ry)),
+            ((cx + rx * k, cy - ry), (cx + rx, cy - ry * k), (cx + rx, cy)),
+        ] {
+            for (x, y) in [p1, p2, p3] {
+                write_real(x, &mut c);
+                c.push(b' ');
+                write_real(y, &mut c);
+                c.push(b' ');
+            }
+            c.extend_from_slice(b"c\n");
+        }
+        c.extend_from_slice(b"h\n");
+    }
+    c.extend_from_slice(match (stroke.is_some(), fill.is_some()) {
+        (true, true) => b"B\n",
+        (true, false) => b"S\n",
+        (false, true) => b"f\n",
+        (false, false) => b"n\n",
+    });
+    c
+}
+
+/// Asunto (/Subj) de los rectángulos para tapar.
+pub const COVER_SUBJECT: &str = "Tapar";
+
+/// Rectángulo opaco sin borde para tapar algo de la página (del color
+/// `rgb`, normalmente blanco). Ojo: tapa a la vista, pero lo de debajo
+/// sigue en el PDF (se puede seleccionar, buscar o destapar).
+pub fn add_cover(doc: &Document, page: usize, a: Pt, b: Pt, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let pg = doc.page(page)?;
+    let (x0, x1) = ((a.x.min(b.x)) as f64, (a.x.max(b.x)) as f64);
+    let (y0, y1) = ((a.y.min(b.y)) as f64, (a.y.max(b.y)) as f64);
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return Err(Error::invalid("el rectángulo es demasiado pequeño"));
+    }
+    let rect = [x0, y0, x1, y1];
+    let c = box_shape(false, rect, None, Some(rgb));
+    let mut up = Update::new(doc);
+    let ap = up.add(appearance(rect, &c, Dict::new()));
+    let mut d = base_annot(b"Square", rect, rgb, pg.id);
+    d.insert(b"IC".to_vec(), Object::Array(rgb.iter().map(|&v| real(v as f64)).collect()));
+    d.insert(b"Subj".to_vec(), Object::String(COVER_SUBJECT.as_bytes().to_vec()));
+    let mut bs = Dict::new();
+    bs.insert(b"W".to_vec(), Object::Int(0));
+    d.insert(b"BS".to_vec(), Object::Dict(bs));
+    set_ap(&mut d, ap);
+    let annot = up.add(Object::Dict(d));
+    attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
+/// Cambia la caja de un rectángulo o una elipse (`rect` = caja exterior en
+/// coordenadas de la página) y rehace su apariencia con su color, relleno y
+/// grosor de siempre.
+pub fn set_rect(doc: &Document, id: ObjRef, rect: [f64; 4]) -> Result<Vec<u8>> {
+    writable(doc)?;
+    let obj = doc.get(id)?;
+    let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
+    let ellipse = match d.get_name(b"Subtype") {
+        Some(b"Square") => false,
+        Some(b"Circle") => true,
+        _ => return Err(Error::invalid("solo se pueden redimensionar rectángulos y elipses")),
+    };
+    let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
+    let color = |key: &[u8]| -> Option<[f32; 3]> {
+        let a = d.get(key).and_then(|o| doc.resolve(o).ok()).and_then(|r| r.as_array().map(|a| a.to_vec()))?;
+        let v: Vec<f32> = a.iter().filter_map(|x| x.as_f64()).map(|x| x as f32).collect();
+        match v.len() {
+            3 => Some([v[0], v[1], v[2]]),
+            1 => Some([v[0]; 3]),
+            _ => None,
+        }
+    };
+    let w = d
+        .get(b"BS")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|b| b.as_dict().and_then(|b| b.get(b"W")).and_then(|w| w.as_f64()))
+        .unwrap_or(1.0);
+    let (stroke_rgb, fill) = (color(b"C"), color(b"IC"));
+    let m = w / 2.0;
+    let inner = [rect[0] + m, rect[1] + m, rect[2] - m, rect[3] - m];
+    if inner[2] - inner[0] < 1.0 || inner[3] - inner[1] < 1.0 {
+        return Err(Error::invalid("la forma es demasiado pequeña"));
+    }
+    let stroke = if w > 0.0 { stroke_rgb.map(|c| (c, w)) } else { None };
+    let c = box_shape(ellipse, inner, stroke, fill);
+    let mut up = Update::new(doc);
+    let ap = up.add(appearance(rect, &c, Dict::new()));
+    d.insert(b"Rect".to_vec(), Object::Array(rect.iter().map(|&v| real(v)).collect()));
+    set_ap(&mut d, ap);
     up.set(id, Object::Dict(d));
     up.apply(doc)
 }

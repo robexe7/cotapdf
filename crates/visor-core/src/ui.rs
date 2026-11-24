@@ -765,16 +765,60 @@ fn swatch(a: SelAction) -> Option<u32> {
 }
 
 /// Marco de una anotación seleccionada, con tiradores en las esquinas.
-pub fn draw_annot_frame(cv: &mut Canvas, b: (f64, f64, f64, f64), scale: f32) {
+pub fn draw_annot_frame(cv: &mut Canvas, b: (f64, f64, f64, f64), resizable: bool, scale: f32) {
     let m = 3.0 * scale;
     let (x0, y0, x1, y1) = (b.0 as f32 - m, b.1 as f32 - m, b.2 as f32 + m, b.3 as f32 + m);
     let t = (1.5 * scale).max(1.0);
     frame(cv, x0, y0, x1, y1, t, ACCENT);
-    let hs = 3.5 * scale;
-    for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+    if !resizable {
+        return;
+    }
+    // Tiradores para cambiar el tamaño: esquinas y centro de cada lado.
+    let hs = 4.5 * scale;
+    for (x, y) in annot_handles(b, scale) {
+        let (x, y) = (x as f32, y as f32);
         cv.fill((x - hs) as i32, (y - hs) as i32, (x + hs) as i32, (y + hs) as i32, ACCENT);
         cv.fill((x - hs + t) as i32, (y - hs + t) as i32, (x + hs - t) as i32, (y + hs - t) as i32, 0xFFFFFF);
     }
+}
+
+/// Tiradores de una caja en pantalla, en este orden: arriba-izq., arriba,
+/// arriba-der., derecha, abajo-der., abajo, abajo-izq., izquierda.
+pub fn annot_handles(b: (f64, f64, f64, f64), scale: f32) -> [(f64, f64); 8] {
+    let m = 3.0 * scale as f64;
+    let (x0, y0, x1, y1) = (b.0 - m, b.1 - m, b.2 + m, b.3 + m);
+    let (xm, ym) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    [(x0, y0), (xm, y0), (x1, y0), (x1, ym), (x1, y1), (xm, y1), (x0, y1), (x0, ym)]
+}
+
+/// Tirador bajo el punto (x, y), si lo hay.
+pub fn handle_at(b: (f64, f64, f64, f64), scale: f32, x: f64, y: f64) -> Option<usize> {
+    let r = 7.0 * scale as f64;
+    annot_handles(b, scale)
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| (h.0 - x).abs() <= r && (h.1 - y).abs() <= r)
+        .min_by(|a, c| ((a.1 .0 - x).hypot(a.1 .1 - y)).total_cmp(&(c.1 .0 - x).hypot(c.1 .1 - y)))
+        .map(|(i, _)| i)
+}
+
+/// Caja tras arrastrar el tirador `h` (dx, dy) píxeles (el lado o la
+/// esquina opuesta se queda quieta).
+pub fn resized_box(b: (f64, f64, f64, f64), h: usize, dx: f64, dy: f64) -> (f64, f64, f64, f64) {
+    let (mut x0, mut y0, mut x1, mut y1) = b;
+    if matches!(h, 0 | 6 | 7) {
+        x0 += dx;
+    }
+    if matches!(h, 2 | 3 | 4) {
+        x1 += dx;
+    }
+    if matches!(h, 0 | 1 | 2) {
+        y0 += dy;
+    }
+    if matches!(h, 4 | 5 | 6) {
+        y1 += dy;
+    }
+    (x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
 }
 
 /// Parte `s` en líneas de como mucho `max_w` de ancho.
@@ -1013,6 +1057,7 @@ pub enum Tool {
     Rect,
     Ellipse,
     Arrow,
+    Cover,
     Measure,
     Area,
     Calibrate,
@@ -1041,6 +1086,7 @@ impl Tool {
             Tool::Rect => "Rectángulo: arrastra sobre la página",
             Tool::Ellipse => "Elipse: arrastra sobre la página",
             Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
+            Tool::Cover => "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF",
             Tool::Measure => "Medir distancia: arrastra entre dos puntos",
             Tool::Area => "Medir área: clic en cada esquina e Intro para cerrar",
             Tool::Calibrate => "Calibrar la escala: traza una medida conocida",
@@ -1276,6 +1322,16 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
         }
         Tool::Rect => frame(cv, cx - s * 0.85, cy - s * 0.65, cx + s * 0.85, cy + s * 0.65, t * 1.1, c),
         Tool::Ellipse => cv.poly(&arc_band(cx, cy, s * 0.72, t * 1.2, 0.0, std::f32::consts::TAU), c),
+        Tool::Cover => {
+            // Hoja con un rectángulo blanco encima.
+            frame(cv, cx - s * 0.75, cy - s * 0.95, cx + s * 0.75, cy + s * 0.95, t, c);
+            for k in [-0.5f32, -0.15, 0.2, 0.55] {
+                let y = cy + k * s;
+                cv.fill((cx - s * 0.45) as i32, y as i32, (cx + s * 0.45) as i32, (y + t * 0.9) as i32, c);
+            }
+            cv.fill((cx - s * 0.95) as i32, (cy - s * 0.35) as i32, (cx + s * 0.95) as i32, (cy + s * 0.35) as i32, c);
+            cv.fill((cx - s * 0.95 + t) as i32, (cy - s * 0.35 + t) as i32, (cx + s * 0.95 - t) as i32, (cy + s * 0.35 - t) as i32, 0xFFFFFF);
+        }
         Tool::Arrow => {
             let (ax, ay, bx, by) = (cx - s * 0.75, cy + s * 0.75, cx + s * 0.75, cy - s * 0.75);
             draw_stroke(cv, &[(ax, ay), (bx, by)], t * 1.2, c);
@@ -1399,6 +1455,7 @@ pub fn draw_toolbar(
     push(&mut x, Tool::Rect, d, bw);
     push(&mut x, Tool::Ellipse, d, bw);
     push(&mut x, Tool::Arrow, d, bw);
+    push(&mut x, Tool::Cover, d, bw);
     sep(&mut x, cv);
     push(&mut x, Tool::Measure, d, bw);
     push(&mut x, Tool::Area, d, bw);

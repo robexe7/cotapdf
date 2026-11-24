@@ -75,6 +75,7 @@ Mayús+Intro nueva línea (en campos de una sola línea salta al siguiente),
 Esc cancelar ·
 anotaciones: Subrayar y Tachar en la barra de la selección; botones Nota,
 Lápiz, Rectángulo, Elipse y Flecha (arrastrar sobre la página; Esc termina);
+botón Tapar (rectángulo blanco sin borde: tapa a la vista, pero lo de debajo sigue en el PDF); los rectángulos, elipses y tapados se redimensionan con sus tiradores;
 clic en una anotación para seleccionarla, arrastrar para moverla, Supr para
 borrarla, «Comentario» para escribirle una nota; al pasar el ratón por una
 nota se ve su texto ·

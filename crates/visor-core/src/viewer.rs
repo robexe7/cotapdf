@@ -905,6 +905,19 @@ impl Viewer {
         self.apply_bytes(b)
     }
 
+    /// Rectángulo blanco para tapar algo (tapa a la vista; lo de debajo
+    /// sigue en el PDF).
+    pub fn add_cover(&mut self, page: usize, a: Pt, b: Pt) -> motor::Result<()> {
+        let bytes = motor::annot::add_cover(&self.engine.shared.doc, page, a, b, [1.0, 1.0, 1.0])?;
+        self.apply_bytes(bytes)
+    }
+
+    /// Cambia el tamaño de un rectángulo o una elipse (caja en puntos de la página).
+    pub fn resize_annot(&mut self, id: motor::ObjRef, rect: [f64; 4]) -> motor::Result<()> {
+        let bytes = motor::annot::set_rect(&self.engine.shared.doc, id, rect)?;
+        self.apply_bytes(bytes)
+    }
+
     /// Mueve una anotación (dx, dy) puntos de la página.
     pub fn move_annot(&mut self, id: motor::ObjRef, dx: f64, dy: f64) -> motor::Result<()> {
         let b = motor::annot::translate(&self.engine.shared.doc, id, dx, dy)?;

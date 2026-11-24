@@ -21,7 +21,7 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, draw_badge, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_badge, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
@@ -125,6 +125,10 @@ struct App {
     area_pts: Option<(usize, Vec<Pt>)>,
     /// Punto del dibujo al que se ha enganchado el cursor al medir.
     snap: Option<(usize, Snap)>,
+    /// Cambiando el tamaño de la anotación seleccionada: tirador y dónde empezó.
+    annot_resize: Option<(usize, (f64, f64))>,
+    /// Tirador bajo el ratón (para el cursor de redimensionar).
+    cursor_handle: Option<usize>,
 }
 
 /// Cómo se describe una escala al usuario.
@@ -172,6 +176,7 @@ enum Place {
     Note,
     Pen,
     Shape(Shape),
+    Cover,
     Measure,
     Area,
     Calibrate,
@@ -557,6 +562,14 @@ impl App {
         }
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
         let r = match place {
+            Place::Cover if pts.len() >= 2 => {
+                let (a, b) = (pts[0], pts[pts.len() - 1]);
+                if (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0 {
+                    *self.status.lock().unwrap() = Some("Arrastra para dibujar el rectángulo (Esc para terminar)".into());
+                    return;
+                }
+                v.add_cover(page, pp[0], pp[pp.len() - 1])
+            }
             Place::Pen if pp.len() >= 2 => v.add_drawing(page, &pp),
             Place::Shape(kind) if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
@@ -586,6 +599,33 @@ impl App {
         };
         if let Err(e) = v.move_annot(a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
             *self.status.lock().unwrap() = Some(format!("No se pudo mover: {e}"));
+        }
+    }
+
+    /// Tirador de la anotación seleccionada bajo el punto (si se puede redimensionar).
+    fn handle_under(&self, x: f64, y: f64) -> Option<usize> {
+        let (page, a) = self.annot_sel.as_ref()?;
+        if !a.resizable() {
+            return None;
+        }
+        let b = self.viewer.as_ref()?.page_rect_box(*page, a.rect)?;
+        handle_at(b, self.scale(), x, y)
+    }
+
+    /// Suelta un tirador: la anotación toma el nuevo tamaño.
+    fn finish_annot_resize(&mut self, h: usize, start: (f64, f64), end: (f64, f64)) {
+        if (end.0 - start.0).hypot(end.1 - start.1) < 2.0 {
+            return;
+        }
+        let (Some((page, a)), Some(v)) = (self.annot_sel.clone(), self.viewer.as_mut()) else { return };
+        let Some(b) = v.page_rect_box(page, a.rect) else { return };
+        let nb = resized_box(b, h, end.0 - start.0, end.1 - start.1);
+        let (Some(p0), Some(p1)) = (v.page_point_on(page, nb.0, nb.1), v.page_point_on(page, nb.2, nb.3)) else {
+            return;
+        };
+        let rect = [p0.x.min(p1.x) as f64, p0.y.min(p1.y) as f64, p0.x.max(p1.x) as f64, p0.y.max(p1.y) as f64];
+        if let Err(e) = v.resize_annot(a.id, rect) {
+            *self.status.lock().unwrap() = Some(format!("No se pudo cambiar el tamaño: {e}"));
         }
     }
 
@@ -847,6 +887,11 @@ impl App {
             Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), "Arrastra para dibujar un rectángulo · Esc para terminar"),
             Tool::Ellipse => self.toggle_place(Place::Shape(Shape::Ellipse), "Arrastra para dibujar una elipse · Esc para terminar"),
             Tool::Arrow => self.toggle_place(Place::Shape(Shape::Arrow), "Arrastra desde el origen hasta la punta · Esc para terminar"),
+            Tool::Cover => self.toggle_place(
+                Place::Cover,
+                "Tapar: arrastra un rectángulo blanco (luego puedes moverlo y cambiar su tamaño). \
+                 Ojo: tapa a la vista, pero lo de debajo sigue en el PDF y se puede copiar o buscar",
+            ),
             Tool::Measure => {
                 let msg = format!("Arrastra entre dos puntos para medir · {} · Esc para terminar", self.scale_hint());
                 self.toggle_place(Place::Measure, &msg)
@@ -1491,7 +1536,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 let cross = matches!(
                     self.place,
-                    Some(Place::Pen | Place::Shape(_) | Place::Measure | Place::Area | Place::Calibrate)
+                    Some(Place::Pen | Place::Shape(_) | Place::Cover | Place::Measure | Place::Area | Place::Calibrate)
                 );
                 if cross != self.cursor_cross {
                     self.cursor_cross = cross;
@@ -1686,6 +1731,12 @@ impl ApplicationHandler<Wake> for App {
                         let w = (DRAW_WIDTH * v.zoom()) as f32;
                         let f: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
                         match place {
+                            Place::Cover if f.len() >= 2 => {
+                                let (a, b) = (f[0], f[f.len() - 1]);
+                                let (x0, y0, x1, y1) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                                cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0xFFFFFF);
+                                draw_annot_frame(&mut cv, (x0 as f64, y0 as f64, x1 as f64, y1 as f64), false, scale);
+                            }
                             Place::Pen => draw_stroke(&mut cv, &f, w, DRAW_PREVIEW),
                             Place::Shape(kind) if f.len() >= 2 => {
                                 let (a, b) = (f[0], f[f.len() - 1]);
@@ -1796,8 +1847,14 @@ impl ApplicationHandler<Wake> for App {
                                 let (dx, dy) = (mx - st.0, my - st.1);
                                 b = (b.0 + dx, b.1 + dy, b.2 + dx, b.3 + dy);
                             }
-                            draw_annot_frame(&mut cv, b, scale);
-                            if self.annot_drag.is_none() && self.text_input.is_none() && sel_box.is_none() {
+                            if let (Some((h, st)), Some((mx, my))) = (self.annot_resize, local) {
+                                b = resized_box(b, h, mx - st.0, my - st.1);
+                                if a.is_cover() {
+                                    cv.fill(b.0 as i32, b.1 as i32, b.2 as i32, b.3 as i32, 0xFFFFFF);
+                                }
+                            }
+                            draw_annot_frame(&mut cv, b, a.resizable(), scale);
+                            if self.annot_drag.is_none() && self.annot_resize.is_none() && self.text_input.is_none() && sel_box.is_none() {
                                 if let Some(t) = self.ui_text.as_mut() {
                                     let bar = ActionBar::layout_items(t, &ANNOT_ACTIONS, b, (vw as i32, vh as i32), scale);
                                     bar.draw(&mut cv, t, local, scale);
@@ -1899,6 +1956,7 @@ impl ApplicationHandler<Wake> for App {
                                 Place::Shape(Shape::Rect) => Tool::Rect,
                                 Place::Shape(Shape::Ellipse) => Tool::Ellipse,
                                 Place::Shape(_) => Tool::Arrow,
+                                Place::Cover => Tool::Cover,
                                 Place::Measure => Tool::Measure,
                                 Place::Area => Tool::Area,
                                 Place::Calibrate => Tool::Calibrate,
@@ -2017,6 +2075,10 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } if self.annot_resize.is_some() => {
+                self.mouse = position;
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.annot_drag.is_some() => {
                 self.mouse = position;
                 self.redraw();
@@ -2102,7 +2164,22 @@ impl ApplicationHandler<Wake> for App {
                     self.hover_annot = hover;
                     self.redraw();
                 }
-                if !self.dragging && !self.cursor_cross {
+                let handle = self.handle_under(new.0, new.1);
+                if handle != self.cursor_handle {
+                    self.cursor_handle = handle;
+                    if let Some(w) = &self.window {
+                        w.set_cursor(match handle {
+                            Some(0 | 4) => CursorIcon::NwseResize,
+                            Some(2 | 6) => CursorIcon::NeswResize,
+                            Some(1 | 5) => CursorIcon::NsResize,
+                            Some(_) => CursorIcon::EwResize,
+                            None => CursorIcon::Default,
+                        });
+                    }
+                    self.cursor_text = false;
+                    self.cursor_field = false;
+                }
+                if !self.dragging && !self.cursor_cross && handle.is_none() {
                     let field = inside
                         && (annot.as_ref().is_some_and(|(_, a)| !is_text_markup(&a.subtype))
                             || self
@@ -2216,6 +2293,12 @@ impl ApplicationHandler<Wake> for App {
                         self.redraw();
                         return;
                     }
+                    if let Some((h, start)) = self.annot_resize.take() {
+                        self.dragging = false;
+                        self.finish_annot_resize(h, start, (lx, ly));
+                        self.redraw();
+                        return;
+                    }
                     if let Some(m) = self.markup_click.take() {
                         if !self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
                             self.annot_sel = Some(m);
@@ -2265,7 +2348,7 @@ impl ApplicationHandler<Wake> for App {
                             self.redraw();
                             return;
                         }
-                        Some(Place::Pen | Place::Shape(_) | Place::Measure | Place::Calibrate) => {
+                        Some(Place::Pen | Place::Shape(_) | Place::Cover | Place::Measure | Place::Calibrate) => {
                             if self.text_input.is_some() {
                                 self.commit_text_input();
                             }
@@ -2451,6 +2534,10 @@ impl ApplicationHandler<Wake> for App {
                 if pressed && self.over_panel() {
                     self.panel_click();
                     self.drag_view = false;
+                } else if left_down && self.in_view() && self.handle_under(lx, ly).is_some() {
+                    self.annot_resize = self.handle_under(lx, ly).map(|h| (h, (lx, ly)));
+                    self.drag_select = false;
+                    self.drag_view = false;
                 } else if pressed && self.in_view() {
                     let hit = (button == MouseButton::Left)
                         .then(|| self.viewer.as_ref().and_then(|v| v.annot_at(lx, ly)))
@@ -2555,6 +2642,8 @@ fn main() {
         cursor_cross: false,
         area_pts: None,
         snap: None,
+        annot_resize: None,
+        cursor_handle: None,
     };
     let _ = event_loop.run_app(&mut app);
 }

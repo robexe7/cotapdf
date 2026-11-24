@@ -142,3 +142,47 @@ fn mover_borrar_y_comentar() {
     assert_eq!(l[0].id, ink);
     assert!(annot::delete(&d, 0, sq).is_err());
 }
+
+#[test]
+fn tapar_y_cambiar_tamano() {
+    let doc = Document::from_bytes(pdf()).unwrap();
+    let t = extract_text(&doc, &doc.page(0).unwrap()).unwrap();
+    let q = t.search("prueba")[0].quads[0];
+    let (cx, cy) = ((q[0].x + q[1].x) / 2.0, (q[0].y + q[3].y) / 2.0);
+    // Antes hay letra oscura en algún punto de la palabra.
+    let dark = |b: &[u8]| (0..30).any(|k| px(b, q[0].x + k as f32 * 2.5, cy)[0] < 100);
+    assert!(dark(&pdf()));
+    // Tapar la palabra: ya no se ve nada oscuro ahí.
+    let b = annot::add_cover(&doc, 0, Pt::new(q[0].x - 2.0, q[0].y - 2.0), Pt::new(q[1].x + 2.0, q[3].y + 2.0), [1.0; 3]).unwrap();
+    assert!(!dark(&b), "la palabra sigue viéndose");
+    assert_eq!(px(&b, cx, cy), [255, 255, 255]);
+    let d = Document::from_bytes(b).unwrap();
+    let l = annot::list(&d, 0).unwrap();
+    assert!(l[0].is_cover() && l[0].resizable());
+    // El texto sigue en el PDF (tapar no es borrar).
+    assert!(!extract_text(&d, &d.page(0).unwrap()).unwrap().search("prueba").is_empty());
+
+    // Encoger el tapado a la mitad izquierda: la mitad derecha vuelve a verse.
+    let r = l[0].rect;
+    let b = annot::set_rect(&d, l[0].id, [r[0], r[1], (r[0] + r[2]) / 2.0, r[3]]).unwrap();
+    let right_dark = (0..20).any(|k| px(&b, cx + 4.0 + k as f32 * 2.0, cy)[0] < 100);
+    assert!(right_dark, "al encoger, lo de la derecha debería verse");
+    let d = Document::from_bytes(b).unwrap();
+    let l2 = annot::list(&d, 0).unwrap();
+    assert!((l2[0].rect[2] - (r[0] + r[2]) / 2.0).abs() < 0.02);
+    assert!(l2[0].is_cover());
+
+    // Un rectángulo normal conserva su color y grosor al cambiar de tamaño.
+    let b = annot::add_shape(&d, 0, Shape::Rect, Pt::new(100.0, 100.0), Pt::new(200.0, 160.0), 2.0, [0.9, 0.0, 0.0], None).unwrap();
+    let d = Document::from_bytes(b).unwrap();
+    let sq = annot::list(&d, 0).unwrap().into_iter().find(|a| a.subtype == "Square" && !a.is_cover()).unwrap();
+    let b = annot::set_rect(&d, sq.id, [99.0, 99.0, 301.0, 161.0]).unwrap();
+    assert!(is_red(px(&b, 300.0, 130.0)), "el borde derecho nuevo no se ve");
+    assert!(!is_red(px(&b, 200.0, 130.0)), "sigue el borde viejo");
+    // Las líneas no se redimensionan así.
+    let b = annot::add_shape(&Document::from_bytes(b).unwrap(), 0, Shape::Line, Pt::new(10.0, 10.0), Pt::new(50.0, 10.0), 1.0, [0.0; 3], None).unwrap();
+    let d = Document::from_bytes(b).unwrap();
+    let line = annot::list(&d, 0).unwrap().into_iter().find(|a| a.subtype == "Line").unwrap();
+    assert!(!line.resizable());
+    assert!(annot::set_rect(&d, line.id, [0.0, 0.0, 10.0, 10.0]).is_err());
+}
