@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use motor::forms::{FieldKind, Value};
 use motor::render::pixmap::encode_png;
-use visor_core::ui::{draw_inline_editor, Canvas, Menu, Text};
+use visor_core::ui::{draw_inline_editor_at, Canvas, Menu, Text};
 use visor_core::Viewer;
 
 const W: u32 = 1000;
@@ -59,7 +59,17 @@ fn main() {
     let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };
     if let Some(b) = v.widget_box(oi, 0) {
         let b = (b.0, b.1, b.2, b.3.min(b.1 + 26.0));
-        draw_inline_editor(&mut cv, &mut t, b, "Primera línea\nSegunda línea, más larga\nTercera", 1.0);
+        let value = "Primera línea\nSegunda línea, más larga\nTercera";
+        // Cursor justo antes de "línea" en la segunda línea.
+        let cur = value.find("línea, más").unwrap();
+        let eb = draw_inline_editor_at(&mut cv, &mut t, b, value, cur, "Intro: aplicar · ← → Inicio Fin", 1.0);
+        // Clics: arriba a la derecha (fin de la 1.ª línea) y abajo a la
+        // izquierda (inicio de la 3.ª).
+        let i = eb.index_at(&t, value, eb.rect.2 as f64 - 3.0, eb.rect.1 as f64 + 4.0);
+        assert_eq!(i, "Primera línea".len(), "clic al final de la primera línea");
+        let i2 = eb.index_at(&t, value, eb.rect.0 as f64 + 3.0, eb.rect.3 as f64 - 4.0);
+        assert_eq!(i2, value.find("Tercera").unwrap(), "clic al principio de la tercera");
+        println!("Clics en el editor: bien ({i}, {i2})");
     }
     if let (Some(b), FieldKind::Choice { options, .. }) = (v.widget_box(pi, 0), &v.form_fields()[pi].kind) {
         let items: Vec<String> = options.iter().map(|(_, d)| d.clone()).collect();

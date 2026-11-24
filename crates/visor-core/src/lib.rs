@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod layout;
 pub mod text;
+pub mod textedit;
 pub mod viewer;
 
 pub use motor;

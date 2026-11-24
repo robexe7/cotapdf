@@ -520,6 +520,23 @@ pub fn draw_input_bar(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> BarHits {
+    draw_input_bar_at(cv, text, area_w, query, query.len(), placeholder, status, nav, mouse, scale)
+}
+
+/// Igual, con el cursor en `cursor` (índice en bytes de `query`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_input_bar_at(
+    cv: &mut Canvas,
+    text: &mut Text,
+    area_w: i32,
+    query: &str,
+    cursor: usize,
+    placeholder: &str,
+    status: &str,
+    nav: bool,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> BarHits {
     let bw = (32.0 * scale) as i32;
     let nbut = if nav { 3 } else { 1 };
     let w = (420.0 * scale) as i32 + bw * nbut;
@@ -535,25 +552,27 @@ pub fn draw_input_bar(
     let sw = text.width(status, 12.5 * scale);
     let right = (x0 + w - bw * nbut) as f32;
     let field = right - x0 as f32 - pad * 3.0 - sw;
-    let shown = if query.is_empty() {
-        None
-    } else {
-        // Si no cabe, se ve el final de lo escrito.
-        let mut s: String = query.to_string();
-        while text.width(&s, size) > field - 8.0 * scale && !s.is_empty() {
-            s.remove(0);
+    // Si no cabe, se ve el final de lo escrito (o lo que rodea al cursor).
+    let cursor = cursor.min(query.len());
+    let mut from = 0usize;
+    while text.width(&query[from..], size) > field - 8.0 * scale && from < cursor {
+        from += query[from..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    let mut to = query.len();
+    while text.width(&query[from..to], size) > field - 8.0 * scale && to > cursor {
+        to = query[..to].char_indices().next_back().map(|(p, _)| p).unwrap_or(0);
+    }
+    let shown = (!query.is_empty()).then(|| &query[from..to]);
+    match shown {
+        Some(s) => {
+            text.draw(cv, x0 as f32 + pad, base, s, size, TEXT);
         }
-        Some(s)
-    };
-    let end = match &shown {
-        Some(s) => text.draw(cv, x0 as f32 + pad, base, s, size, TEXT),
         None => {
             text.draw(cv, x0 as f32 + pad, base, placeholder, size, DIM);
-            x0 as f32 + pad
         }
-    };
+    }
     // Cursor de escritura.
-    let cx = if shown.is_some() { end + 1.0 } else { x0 as f32 + pad };
+    let cx = x0 as f32 + pad + if shown.is_some() { text.width(&query[from..cursor], size) + 1.0 } else { 0.0 };
     cv.fill(
         cx as i32,
         (base - size * 0.85) as i32,
@@ -820,19 +839,18 @@ pub fn draw_note_popup(cv: &mut Canvas, text: &mut Text, b: (f64, f64, f64, f64)
     }
 }
 
-/// Campo de edición dibujado encima del texto seleccionado.
+/// Campo de edición dibujado encima del texto seleccionado (cursor al final).
 pub fn draw_inline_editor(
     cv: &mut Canvas,
     text: &mut Text,
     sel: (f64, f64, f64, f64),
     value: &str,
     scale: f32,
-) {
-    draw_inline_editor_hint(cv, text, sel, value, "Intro: aplicar · Esc: cancelar", scale);
+) -> EditorBox {
+    draw_inline_editor_at(cv, text, sel, value, value.len(), "Intro: aplicar · Esc: cancelar", scale)
 }
 
-/// Campo de edición encima de una caja, con varias líneas si el texto lleva
-/// saltos (el recuadro crece hacia abajo) y una ayuda debajo.
+/// Igual, con una ayuda propia debajo (cursor al final).
 pub fn draw_inline_editor_hint(
     cv: &mut Canvas,
     text: &mut Text,
@@ -840,7 +858,70 @@ pub fn draw_inline_editor_hint(
     value: &str,
     hint: &str,
     scale: f32,
-) {
+) -> EditorBox {
+    draw_inline_editor_at(cv, text, sel, value, value.len(), hint, scale)
+}
+
+/// Dónde quedó dibujado un campo de edición: para saber en qué letra cae
+/// un clic del ratón.
+#[derive(Clone, Debug)]
+pub struct EditorBox {
+    /// Recuadro (x0, y0, x1, y1) en pantalla.
+    pub rect: (i32, i32, i32, i32),
+    /// Dónde empieza el texto, tamaño de letra y distancia entre líneas.
+    x: f32,
+    top: f32,
+    size: f32,
+    lead: f32,
+}
+
+impl EditorBox {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    /// Posición (índice en bytes de `value`) más cercana al punto (x, y).
+    pub fn index_at(&self, text: &Text, value: &str, x: f64, y: f64) -> usize {
+        let line = (((y as f32 - self.top) / self.lead).floor().max(0.0)) as usize;
+        let mut start = 0usize;
+        let mut lines = value.split('\n');
+        let mut cur = lines.next().unwrap_or("");
+        for _ in 0..line {
+            match lines.next() {
+                Some(l) => {
+                    start += cur.len() + 1;
+                    cur = l;
+                }
+                None => break,
+            }
+        }
+        // La letra cuyo centro queda más cerca del clic.
+        let target = x as f32 - self.x;
+        let mut best = (start, target.abs());
+        for (i, c) in cur.char_indices() {
+            let after = i + c.len_utf8();
+            let d = (text.width(&cur[..after], self.size) - target).abs();
+            if d < best.1 {
+                best = (start + after, d);
+            }
+        }
+        best.0
+    }
+}
+
+/// Campo de edición encima de una caja, con varias líneas si el texto lleva
+/// saltos (el recuadro crece hacia abajo), el cursor en `cursor` (índice en
+/// bytes) y una ayuda debajo.
+pub fn draw_inline_editor_at(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sel: (f64, f64, f64, f64),
+    value: &str,
+    cursor: usize,
+    hint: &str,
+    scale: f32,
+) -> EditorBox {
     // Letra parecida a la del documento (con un mínimo legible).
     let line_h = (sel.3 - sel.1) as f32;
     let size = (line_h * 0.62).clamp(13.0 * scale, 40.0 * scale);
@@ -860,17 +941,20 @@ pub fn draw_inline_editor_hint(
     cv.fill(bx0 - b, by0 - b, bx1 + b, by1 + b, ACCENT);
     cv.fill(bx0, by0, bx1, by1, 0xFFFFFF);
     let first_base = y0 + one / 2.0 + size * 0.36;
-    let mut end = x0 + pad;
-    let mut base = first_base;
+    // Línea y columna del cursor.
+    let cursor = cursor.min(value.len());
+    let before = &value[..cursor];
+    let cl = before.matches('\n').count();
+    let col = &before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..];
     for (i, l) in lines.iter().enumerate() {
-        base = first_base + lead * i as f32;
-        end = text.draw(cv, x0 + pad, base, l, size, 0x111111);
+        text.draw(cv, x0 + pad, first_base + lead * i as f32, l, size, 0x111111);
     }
-    // Cursor al final de la última línea.
+    let base = first_base + lead * cl as f32;
+    let cx = x0 + pad + text.width(col, size);
     cv.fill(
-        (end + 1.0) as i32,
+        cx as i32,
         (base - size * 0.85) as i32,
-        (end + 1.0 + (1.5 * scale).max(1.0)) as i32,
+        (cx + (1.5 * scale).max(1.0)) as i32,
         (base + size * 0.2) as i32,
         ACCENT,
     );
@@ -894,6 +978,14 @@ pub fn draw_inline_editor_hint(
         hs,
         TEXT,
     );
+    EditorBox {
+        rect: (bx0 - b, by0 - b, bx1 + b, by1 + b),
+        x: x0 + pad,
+        // Cada línea "ocupa" desde media línea por encima de su base.
+        top: first_base - size * 0.85 - (lead - size) / 2.0,
+        size,
+        lead,
+    }
 }
 
 // ----------------------------------------------------------------------
