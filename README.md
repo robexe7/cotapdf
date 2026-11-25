@@ -134,8 +134,11 @@ usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce
 - [x] **Transparencias:** grupos de transparencia (capas con alfa
       premultiplicado), máscaras suaves de luminosidad y de alfa (con /BC y
       /TR), los 16 modos de fusión.
+- [x] **JPEG 2000** (JPXDecode) con hayro-jpeg2000 (Rust puro, MIT/Apache),
+      y escaneos por capas (fondo + color + máscara nítida de las letras): la
+      imagen se amplía a la resolución de su máscara para no perder nitidez.
 - [ ] **Compatibilidad 3:** grupos knockout y no aislados con fusión, Type3,
-      JPEG2000, CMaps predefinidos (CJK sin incrustar).
+      CMaps predefinidos (CJK sin incrustar).
 - [x] **Fase 1c. Visor (base):** núcleo portable, mosaicos con caché LRU por
       zoom, trabajadores con prioridad y cancelación, capas de respaldo (vista
       previa y zoom anterior) para que el zoom nunca se pare, recortes

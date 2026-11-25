@@ -125,6 +125,11 @@ fn samples(doc: &Document, s: &Stream) -> Result<(Vec<u8>, Option<(usize, usize,
             let (data, w, h, n) = decode_jpeg(&raw)?;
             Ok((data, Some((w, h, n))))
         }
+        Some(f) if f == b"JPXDecode" => {
+            let raw = doc.decode_stream(s)?;
+            let (data, w, h, n) = decode_jpx(&raw)?;
+            Ok((data, Some((w, h, n))))
+        }
         Some(f) if f == b"CCITTFaxDecode" || f == b"CCF" => {
             let raw = doc.decode_stream(s)?;
             let p = last_parms(doc, &s.dict);
@@ -242,6 +247,33 @@ fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
         }
     }
     Ok((data, info.width as usize, info.height as usize, n))
+}
+
+/// JPEG 2000 (JPXDecode): muestras de 8 bits intercaladas, ancho, alto y
+/// número de componentes de color (el canal alfa, si lo trae, se descarta:
+/// la transparencia de la imagen la da su /SMask).
+fn decode_jpx(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
+    use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image as Jpx};
+    let img = Jpx::new(raw, &DecodeSettings::default())
+        .map_err(|e| Error::invalid(format!("JPEG 2000: {e:?}")))?;
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    // Tamaño razonable antes de decodificar (un fichero dañado puede pedir
+    // una imagen gigantesca).
+    if w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h > MAX_PIXELS * 4 {
+        return Err(Error::invalid("JPEG 2000 con tamaño inválido"));
+    }
+    let has_alpha = img.has_alpha();
+    let mut ctx = DecoderContext::default();
+    let decoded = img.decode(&mut ctx).map_err(|e| Error::invalid(format!("JPEG 2000: {e:?}")))?;
+    let data = decoded.data_u8();
+    let total = (data.len() / (w * h)).max(1);
+    let n = if has_alpha && total > 1 { total - 1 } else { total };
+    let data = if n == total {
+        data
+    } else {
+        data.chunks_exact(total).flat_map(|px| px[..n].iter().copied()).collect()
+    };
+    Ok((data, w, h, n))
 }
 
 /// Decodifica una imagen. `fill` es el color actual (para máscaras /ImageMask).
@@ -370,9 +402,14 @@ pub fn decode(
     }
 
     // Transparencia: /SMask (máscara suave) o /Mask (máscara de bits o rango de colores).
+    // Si la máscara tiene más resolución que la imagen (escaneos por capas:
+    // color a baja resolución + máscara nítida de las letras), la imagen se
+    // amplía a la resolución de la máscara para no perder nitidez.
+    let (mut ow, mut oh) = (ow, oh);
     if let Some(sm) = d.get(b"SMask").and_then(|o| doc.resolve(o).ok()) {
         if let Some(ss) = sm.as_stream() {
             if let Ok(alpha) = decode_gray(doc, ss) {
+                (rgba, ow, oh) = match_mask(rgba, ow, oh, &alpha);
                 apply_alpha(&mut rgba, ow, oh, &alpha);
             }
         }
@@ -384,6 +421,7 @@ pub fn decode(
                     for v in alpha.2.iter_mut() {
                         *v = 255 - *v;
                     }
+                    (rgba, ow, oh) = match_mask(rgba, ow, oh, &alpha);
                     apply_alpha(&mut rgba, ow, oh, &alpha);
                 }
             }
@@ -454,6 +492,37 @@ fn decode_gray(doc: &Document, s: &Stream) -> Result<(usize, usize, Vec<u8>)> {
         }
     }
     Ok((w, h, out))
+}
+
+/// Amplía (bilineal) la imagen al tamaño de su máscara si la máscara es
+/// más grande, dentro del límite de píxeles.
+fn match_mask(rgba: Vec<u8>, w: usize, h: usize, alpha: &(usize, usize, Vec<u8>)) -> (Vec<u8>, usize, usize) {
+    let (aw, ah) = (alpha.0, alpha.1);
+    if aw <= w && ah <= h || aw * ah > MAX_PIXELS || w == 0 || h == 0 {
+        return (rgba, w, h);
+    }
+    let (nw, nh) = (aw.max(w), ah.max(h));
+    let mut out = vec![0u8; nw * nh * 4];
+    let sx = w as f32 / nw as f32;
+    let sy = h as f32 / nh as f32;
+    for y in 0..nh {
+        let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (h - 1) as f32);
+        let (y0, ty) = (fy as usize, fy.fract());
+        let y1 = (y0 + 1).min(h - 1);
+        for x in 0..nw {
+            let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (w - 1) as f32);
+            let (x0, tx) = (fx as usize, fx.fract());
+            let x1 = (x0 + 1).min(w - 1);
+            let o = (y * nw + x) * 4;
+            for c in 0..4 {
+                let p = |xx: usize, yy: usize| rgba[(yy * w + xx) * 4 + c] as f32;
+                let top = p(x0, y0) * (1.0 - tx) + p(x1, y0) * tx;
+                let bot = p(x0, y1) * (1.0 - tx) + p(x1, y1) * tx;
+                out[o + c] = (top * (1.0 - ty) + bot * ty + 0.5) as u8;
+            }
+        }
+    }
+    (out, nw, nh)
 }
 
 fn apply_alpha(rgba: &mut [u8], w: usize, h: usize, alpha: &(usize, usize, Vec<u8>)) {

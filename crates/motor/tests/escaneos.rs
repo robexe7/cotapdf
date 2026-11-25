@@ -96,3 +96,24 @@ fn jbig2_mmr() {
 fn jbig2_simbolos_y_texto() {
     check("jbig2_simbolos.pdf", &["escaneo_simbolos.pbm"]);
 }
+
+/// JPEG 2000 (JPXDecode), sin /ColorSpace en el diccionario: el color lo da
+/// la propia imagen. Cuatro franjas sin pérdidas (tools/gen_jpx_fixture.py).
+#[test]
+fn jpeg2000_franjas_de_color() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jpx.pdf");
+    let doc = motor::Document::open(&path).unwrap();
+    let page = doc.page(0).unwrap();
+    let list = motor::render::build_display_list(&doc, &page).unwrap();
+    assert!(list.warnings.is_empty(), "{:?}", list.warnings);
+    let pix = motor::render::render_page_parallel(&list, &page, 1.0, 64, 1);
+    let at = |x: usize, y: usize| {
+        let i = (y * pix.width as usize + x) * 4;
+        [pix.data[i], pix.data[i + 1], pix.data[i + 2]]
+    };
+    let close = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 6);
+    for (k, c) in [[220, 30, 30], [30, 160, 60], [30, 60, 200], [240, 200, 40]].into_iter().enumerate() {
+        let got = at(8 + 16 * k, 24);
+        assert!(close(got, c), "franja {k}: {got:?} en vez de {c:?}");
+    }
+}

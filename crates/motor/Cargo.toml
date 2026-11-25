@@ -15,4 +15,6 @@ md-5 = "0.10"
 sha2 = "0.10"
 # Decodificador JPEG (Rust puro, MIT/Apache/Zlib, SIMD en ARM y x86).
 zune-jpeg = "0.4"
+# Decodificador JPEG 2000 (Rust puro, MIT/Apache, sin unsafe propio): escaneos y planos de archivo.
+hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "simd"] }
 memchr = "2"
