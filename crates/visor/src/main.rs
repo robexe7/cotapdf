@@ -102,6 +102,8 @@ struct App {
     text_input: Option<(usize, visor_core::motor::render::geom::Pt, (f64, f64), TextEdit)>,
     /// Dónde quedó dibujado el campo de edición activo (para los clics).
     editor_box: Option<EditorBox>,
+    /// Arrastrando dentro del campo de edición (seleccionando texto).
+    editor_drag: bool,
     /// Panel de dibujar la firma (y si se está dibujando un trazo).
     pad: Option<SignPad>,
     pad_drawing: bool,
@@ -997,7 +999,7 @@ impl App {
                 }
                 Key::Named(NamedKey::Escape) => {}
                 k => {
-                    edit_key(&mut text, k, ctrl, true);
+                    edit_key(&mut text, k, ctrl, self.mods.shift_key(), true);
                     self.text_input = Some((page, at, sp, text));
                 }
             }
@@ -1094,7 +1096,7 @@ impl App {
                     Key::Named(NamedKey::Escape) => {}
                     k => {
                         let multi = self.field_multiline(fi);
-                        edit_key(&mut text, k, ctrl, multi);
+                        edit_key(&mut text, k, ctrl, self.mods.shift_key(), multi);
                         self.field_edit = Some((fi, wi, text));
                     }
                 }
@@ -1121,7 +1123,7 @@ impl App {
                     }
                     Key::Named(NamedKey::Escape) => {}
                     k => {
-                        edit_key(&mut text, k, ctrl, false);
+                        edit_key(&mut text, k, ctrl, self.mods.shift_key(), false);
                         self.editing = Some(text);
                     }
                 }
@@ -1561,6 +1563,7 @@ impl ApplicationHandler<Wake> for App {
                             sb,
                             edit.text(),
                             edit.cursor(),
+                            edit.selection(),
                             "Intro: aplicar · Esc: cancelar · ← → Inicio Fin: moverse",
                             scale,
                         ));
@@ -1571,6 +1574,7 @@ impl ApplicationHandler<Wake> for App {
                             vw as i32,
                             edit.text(),
                             edit.cursor(),
+                            edit.selection(),
                             "Texto nuevo",
                             "Intro aplica · Esc cancela",
                             false,
@@ -1614,6 +1618,7 @@ impl ApplicationHandler<Wake> for App {
                             (sp.0, sp.1, sp.0 + 220.0 * scale as f64, sp.1 + hgt),
                             text.text(),
                             text.cursor(),
+                            text.selection(),
                             hint,
                             scale,
                         ));
@@ -1806,7 +1811,7 @@ impl ApplicationHandler<Wake> for App {
                                 "Intro: aplicar · Tab o Mayús+Intro: siguiente · Esc: cancelar"
                             };
                             self.editor_box =
-                                Some(draw_inline_editor_at(&mut cv, t, b, text.text(), text.cursor(), hint, scale));
+                                Some(draw_inline_editor_at(&mut cv, t, b, text.text(), text.cursor(), text.selection(), hint, scale));
                         }
                     }
                     if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
@@ -2075,6 +2080,24 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.redraw();
             }
+            WindowEvent::CursorMoved { position, .. } if self.editor_drag => {
+                self.mouse = position;
+                let (lx, ly) = self.local();
+                if let (Some(eb), Some(t)) = (self.editor_box.clone(), self.ui_text.as_ref()) {
+                    let te = if let Some((_, _, _, te)) = self.text_input.as_mut() {
+                        Some(te)
+                    } else if let Some((_, _, te)) = self.field_edit.as_mut() {
+                        Some(te)
+                    } else {
+                        self.editing.as_mut()
+                    };
+                    if let Some(te) = te {
+                        let i = eb.index_at(t, te.text(), lx, ly);
+                        te.extend(|te| te.set_cursor(i));
+                    }
+                }
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.annot_resize.is_some() => {
                 self.mouse = position;
                 self.redraw();
@@ -2229,6 +2252,10 @@ impl ApplicationHandler<Wake> for App {
                 self.drag_select = false;
                 let (lx, ly) = self.local();
                 let left_down = pressed && button == MouseButton::Left;
+                if !pressed && self.editor_drag {
+                    self.editor_drag = false;
+                    return;
+                }
                 if left_down && self.pad.is_none() {
                     if let (Some(eb), Some(t)) = (self.editor_box.clone(), self.ui_text.as_ref()) {
                         if eb.contains(lx, ly) {
@@ -2241,7 +2268,12 @@ impl ApplicationHandler<Wake> for App {
                             };
                             if let Some(te) = te {
                                 let i = eb.index_at(t, te.text(), lx, ly);
-                                te.set_cursor(i);
+                                if self.mods.shift_key() {
+                                    te.extend(|te| te.set_cursor(i));
+                                } else {
+                                    te.set_cursor(i);
+                                }
+                                self.editor_drag = true;
                             }
                             self.redraw();
                             return;
@@ -2630,6 +2662,7 @@ fn main() {
         place: None,
         text_input: None,
         editor_box: None,
+        editor_drag: false,
         pad: None,
         pad_drawing: false,
         signature: load_signature(),
@@ -2656,19 +2689,45 @@ fn field_is_multiline(f: &visor_core::motor::forms::Field) -> bool {
 /// Teclas de edición comunes a todos los campos: escribir en el cursor,
 /// borrar a los dos lados (Retroceso, Supr; con Ctrl, palabras enteras),
 /// moverse (flechas, Ctrl+flechas por palabras, Inicio, Fin, y arriba/abajo
-/// si admite varias líneas) y pegar (Ctrl+V). Devuelve true si la usó.
-fn edit_key(te: &mut TextEdit, key: Key<&str>, ctrl: bool, multiline: bool) -> bool {
+/// si admite varias líneas), seleccionar (Ctrl+A, Mayús+movimiento), copiar,
+/// cortar y pegar (Ctrl+C, X, V). Devuelve true si la usó.
+fn edit_key(te: &mut TextEdit, key: Key<&str>, ctrl: bool, shift: bool, multiline: bool) -> bool {
+    // Moverse; con Mayús, ampliando la selección.
+    let mv = |te: &mut TextEdit, f: &dyn Fn(&mut TextEdit)| {
+        if shift {
+            te.extend(|t| f(t));
+        } else {
+            f(te);
+        }
+    };
     match key {
-        Key::Named(NamedKey::ArrowLeft) => te.left(ctrl),
-        Key::Named(NamedKey::ArrowRight) => te.right(ctrl),
-        Key::Named(NamedKey::ArrowUp) if multiline => {
-            te.up();
+        Key::Named(NamedKey::ArrowLeft) => mv(te, &|t| t.left(ctrl)),
+        Key::Named(NamedKey::ArrowRight) => mv(te, &|t| t.right(ctrl)),
+        Key::Named(NamedKey::ArrowUp) if multiline => mv(te, &|t| {
+            t.up();
+        }),
+        Key::Named(NamedKey::ArrowDown) if multiline => mv(te, &|t| {
+            t.down();
+        }),
+        Key::Named(NamedKey::Home) => mv(te, &|t| t.home()),
+        Key::Named(NamedKey::End) => mv(te, &|t| t.end()),
+        Key::Character("a" | "A") if ctrl => te.select_all(),
+        Key::Character("c" | "C") if ctrl => {
+            let t = te.selected_text().to_string();
+            if !t.is_empty() {
+                if let Ok(mut c) = arboard::Clipboard::new() {
+                    let _ = c.set_text(t);
+                }
+            }
         }
-        Key::Named(NamedKey::ArrowDown) if multiline => {
-            te.down();
+        Key::Character("x" | "X") if ctrl => {
+            let t = te.cut();
+            if !t.is_empty() {
+                if let Ok(mut c) = arboard::Clipboard::new() {
+                    let _ = c.set_text(t);
+                }
+            }
         }
-        Key::Named(NamedKey::Home) => te.home(),
-        Key::Named(NamedKey::End) => te.end(),
         Key::Named(NamedKey::Backspace) => te.backspace(ctrl),
         Key::Named(NamedKey::Delete) => te.delete(ctrl),
         Key::Named(NamedKey::Space) if !ctrl => te.insert(" "),
@@ -2690,6 +2749,6 @@ fn ctrl_edit_key(key: &Key<&str>) -> bool {
     matches!(
         key,
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Backspace | NamedKey::Delete | NamedKey::Home | NamedKey::End)
-            | Key::Character("v" | "V")
+            | Key::Character("v" | "V" | "a" | "A" | "c" | "C" | "x" | "X")
     )
 }

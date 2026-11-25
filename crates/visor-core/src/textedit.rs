@@ -1,6 +1,8 @@
 //! Texto que se está escribiendo, con su cursor: moverse con las flechas
 //! (letra a letra o palabra a palabra), Inicio/Fin, arriba/abajo en textos
-//! de varias líneas, borrar a los dos lados y escribir en medio.
+//! de varias líneas, borrar a los dos lados y escribir en medio; y
+//! seleccionar (todo, o un trozo con Mayús) para borrarlo, copiarlo o
+//! sustituirlo escribiendo.
 
 /// Texto en edición y posición del cursor (índice en bytes, siempre en el
 /// límite de una letra).
@@ -8,6 +10,8 @@
 pub struct TextEdit {
     text: String,
     cursor: usize,
+    /// Otro extremo de la selección (la selección va de aquí al cursor).
+    anchor: Option<usize>,
 }
 
 impl TextEdit {
@@ -15,7 +19,7 @@ impl TextEdit {
     pub fn new(s: impl Into<String>) -> TextEdit {
         let text = s.into();
         let cursor = text.len();
-        TextEdit { text, cursor }
+        TextEdit { text, cursor, anchor: None }
     }
 
     pub fn text(&self) -> &str {
@@ -30,8 +34,55 @@ impl TextEdit {
         self.text.is_empty()
     }
 
+    /// Trozo seleccionado (inicio, fin), si hay.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        (a != self.cursor).then(|| (a.min(self.cursor), a.max(self.cursor)))
+    }
+
+    pub fn selected_text(&self) -> &str {
+        self.selection().map(|(a, b)| &self.text[a..b]).unwrap_or("")
+    }
+
+    /// Selecciona todo (Ctrl+A).
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.text.len();
+    }
+
+    /// Mueve el cursor con `f` ampliando la selección (como con Mayús).
+    pub fn extend(&mut self, f: impl FnOnce(&mut TextEdit)) {
+        let a = self.anchor.take().unwrap_or(self.cursor);
+        f(self);
+        self.anchor = (a != self.cursor).then_some(a);
+    }
+
+    /// Borra lo seleccionado. true si había algo.
+    fn delete_selection(&mut self) -> bool {
+        match self.selection() {
+            Some((a, b)) => {
+                self.text.replace_range(a..b, "");
+                self.cursor = a;
+                self.anchor = None;
+                true
+            }
+            None => {
+                self.anchor = None;
+                false
+            }
+        }
+    }
+
+    /// Corta lo seleccionado (lo devuelve y lo quita).
+    pub fn cut(&mut self) -> String {
+        let t = self.selected_text().to_string();
+        self.delete_selection();
+        t
+    }
+
     /// Pone el cursor en `i` (ajustado al límite de letra más cercano por la izquierda).
     pub fn set_cursor(&mut self, i: usize) {
+        self.anchor = None;
         let mut i = i.min(self.text.len());
         while !self.text.is_char_boundary(i) {
             i -= 1;
@@ -39,8 +90,9 @@ impl TextEdit {
         self.cursor = i;
     }
 
-    /// Escribe en el cursor.
+    /// Escribe en el cursor (sustituye lo seleccionado).
     pub fn insert(&mut self, s: &str) {
+        self.delete_selection();
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
     }
@@ -77,15 +129,31 @@ impl TextEdit {
     }
 
     pub fn left(&mut self, word: bool) {
+        // Con algo seleccionado, la flecha lleva al principio de la selección.
+        if let Some((a, _)) = self.selection() {
+            self.anchor = None;
+            self.cursor = a;
+            return;
+        }
+        self.anchor = None;
         self.cursor = if word { self.word_left(self.cursor) } else { self.prev(self.cursor) };
     }
 
     pub fn right(&mut self, word: bool) {
+        if let Some((_, b)) = self.selection() {
+            self.anchor = None;
+            self.cursor = b;
+            return;
+        }
+        self.anchor = None;
         self.cursor = if word { self.word_right(self.cursor) } else { self.next(self.cursor) };
     }
 
     /// Borra lo que hay antes del cursor (una letra o una palabra).
     pub fn backspace(&mut self, word: bool) {
+        if self.delete_selection() {
+            return;
+        }
         let from = if word { self.word_left(self.cursor) } else { self.prev(self.cursor) };
         self.text.replace_range(from..self.cursor, "");
         self.cursor = from;
@@ -93,6 +161,9 @@ impl TextEdit {
 
     /// Borra lo que hay después del cursor (Supr).
     pub fn delete(&mut self, word: bool) {
+        if self.delete_selection() {
+            return;
+        }
         let to = if word { self.word_right(self.cursor) } else { self.next(self.cursor) };
         self.text.replace_range(self.cursor..to, "");
     }
@@ -107,11 +178,13 @@ impl TextEdit {
 
     /// Inicio de la línea.
     pub fn home(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_start(self.cursor);
     }
 
     /// Final de la línea.
     pub fn end(&mut self) {
+        self.anchor = None;
         self.cursor = self.line_end(self.cursor);
     }
 
@@ -128,6 +201,7 @@ impl TextEdit {
 
     /// Línea de arriba (misma columna). false si ya está en la primera.
     pub fn up(&mut self) -> bool {
+        self.anchor = None;
         let start = self.line_start(self.cursor);
         if start == 0 {
             return false;
@@ -140,6 +214,7 @@ impl TextEdit {
 
     /// Línea de abajo (misma columna). false si ya está en la última.
     pub fn down(&mut self) -> bool {
+        self.anchor = None;
         let end = self.line_end(self.cursor);
         if end >= self.text.len() {
             return false;
@@ -230,5 +305,44 @@ mod tests {
         assert!(t.down()); // "ter" es más corta: al final
         assert_eq!(t.cursor(), t.text().len());
         assert!(!t.down());
+    }
+
+    #[test]
+    fn seleccionar_todo_y_sustituir() {
+        let mut t = TextEdit::new("Texto viejo");
+        t.select_all();
+        assert_eq!(t.selected_text(), "Texto viejo");
+        t.insert("Nuevo");
+        assert_eq!(t.text(), "Nuevo");
+        assert_eq!(t.selection(), None);
+        t.select_all();
+        t.backspace(false);
+        assert_eq!(t.text(), "");
+    }
+
+    #[test]
+    fn seleccionar_con_mayus_cortar_y_flechas() {
+        let mut t = TextEdit::new("uno dos tres");
+        // Mayús+Ctrl+← dos veces: "dos tres".
+        t.extend(|t| t.left(true));
+        t.extend(|t| t.left(true));
+        assert_eq!(t.selected_text(), "dos tres");
+        // Mayús+→ encoge la selección por la izquierda (el ancla queda al final).
+        t.extend(|t| t.right(false));
+        assert_eq!(t.selected_text(), "os tres");
+        assert_eq!(t.cut(), "os tres");
+        assert_eq!(t.text(), "uno d");
+        // Seleccionar y pulsar ← lleva al principio de la selección.
+        t.extend(|t| t.home());
+        t.left(false);
+        assert_eq!((t.cursor(), t.selection()), (0, None));
+        // Supr con selección borra solo la selección.
+        t.extend(|t| t.right(true));
+        t.delete(false);
+        assert_eq!(t.text(), " d");
+        // Un clic (poner el cursor) quita la selección.
+        t.select_all();
+        t.set_cursor(1);
+        assert_eq!(t.selection(), None);
     }
 }

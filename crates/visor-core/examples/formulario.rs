@@ -62,7 +62,7 @@ fn main() {
         let value = "Primera línea\nSegunda línea, más larga\nTercera";
         // Cursor justo antes de "línea" en la segunda línea.
         let cur = value.find("línea, más").unwrap();
-        let eb = draw_inline_editor_at(&mut cv, &mut t, b, value, cur, "Intro: aplicar · ← → Inicio Fin", 1.0);
+        let eb = draw_inline_editor_at(&mut cv, &mut t, b, value, cur, Some((value.find("más").unwrap(), cur + 30)), "Intro: aplicar · ← → Inicio Fin", 1.0);
         // Clics: arriba a la derecha (fin de la 1.ª línea) y abajo a la
         // izquierda (inicio de la 3.ª).
         let i = eb.index_at(&t, value, eb.rect.2 as f64 - 3.0, eb.rect.1 as f64 + 4.0);

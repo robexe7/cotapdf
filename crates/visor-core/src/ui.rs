@@ -520,7 +520,7 @@ pub fn draw_input_bar(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> BarHits {
-    draw_input_bar_at(cv, text, area_w, query, query.len(), placeholder, status, nav, mouse, scale)
+    draw_input_bar_at(cv, text, area_w, query, query.len(), None, placeholder, status, nav, mouse, scale)
 }
 
 /// Igual, con el cursor en `cursor` (índice en bytes de `query`).
@@ -531,6 +531,7 @@ pub fn draw_input_bar_at(
     area_w: i32,
     query: &str,
     cursor: usize,
+    selection: Option<(usize, usize)>,
     placeholder: &str,
     status: &str,
     nav: bool,
@@ -563,6 +564,14 @@ pub fn draw_input_bar_at(
         to = query[..to].char_indices().next_back().map(|(p, _)| p).unwrap_or(0);
     }
     let shown = (!query.is_empty()).then(|| &query[from..to]);
+    if let Some((a, b)) = selection {
+        let (a, b) = (a.clamp(from, to), b.clamp(from, to));
+        if a < b {
+            let xa = x0 as f32 + pad + text.width(&query[from..a], size);
+            let xb = x0 as f32 + pad + text.width(&query[from..b], size);
+            cv.fill(xa as i32, (base - size * 0.9) as i32, xb.ceil() as i32, (base + size * 0.28) as i32, 0xB7D3FF);
+        }
+    }
     match shown {
         Some(s) => {
             text.draw(cv, x0 as f32 + pad, base, s, size, TEXT);
@@ -891,7 +900,7 @@ pub fn draw_inline_editor(
     value: &str,
     scale: f32,
 ) -> EditorBox {
-    draw_inline_editor_at(cv, text, sel, value, value.len(), "Intro: aplicar · Esc: cancelar", scale)
+    draw_inline_editor_at(cv, text, sel, value, value.len(), None, "Intro: aplicar · Esc: cancelar", scale)
 }
 
 /// Igual, con una ayuda propia debajo (cursor al final).
@@ -903,7 +912,7 @@ pub fn draw_inline_editor_hint(
     hint: &str,
     scale: f32,
 ) -> EditorBox {
-    draw_inline_editor_at(cv, text, sel, value, value.len(), hint, scale)
+    draw_inline_editor_at(cv, text, sel, value, value.len(), None, hint, scale)
 }
 
 /// Dónde quedó dibujado un campo de edición: para saber en qué letra cae
@@ -956,13 +965,15 @@ impl EditorBox {
 
 /// Campo de edición encima de una caja, con varias líneas si el texto lleva
 /// saltos (el recuadro crece hacia abajo), el cursor en `cursor` (índice en
-/// bytes) y una ayuda debajo.
+/// bytes), la selección resaltada (si hay) y una ayuda debajo.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_inline_editor_at(
     cv: &mut Canvas,
     text: &mut Text,
     sel: (f64, f64, f64, f64),
     value: &str,
     cursor: usize,
+    selection: Option<(usize, usize)>,
     hint: &str,
     scale: f32,
 ) -> EditorBox {
@@ -990,6 +1001,23 @@ pub fn draw_inline_editor_at(
     let before = &value[..cursor];
     let cl = before.matches('\n').count();
     let col = &before[before.rfind('\n').map(|p| p + 1).unwrap_or(0)..];
+    // Selección resaltada, línea a línea.
+    if let Some((a, b)) = selection {
+        let mut start = 0usize;
+        for (i, l) in lines.iter().enumerate() {
+            let end = start + l.len();
+            let (s0, s1) = (a.max(start), b.min(end));
+            // También el salto de línea seleccionado (un poquito de ancho).
+            let nl = b > end && a <= end && i + 1 < lines.len();
+            if s0 < s1 || nl {
+                let xa = x0 + pad + text.width(&l[..s0.min(end).max(start) - start], size);
+                let xb = x0 + pad + text.width(&l[..s1.max(start).min(end) - start], size) + if nl { size * 0.3 } else { 0.0 };
+                let base = first_base + lead * i as f32;
+                cv.fill(xa as i32, (base - size * 0.9) as i32, xb.ceil() as i32, (base + size * 0.28) as i32, 0xB7D3FF);
+            }
+            start = end + 1;
+        }
+    }
     for (i, l) in lines.iter().enumerate() {
         text.draw(cv, x0 + pad, first_base + lead * i as f32, l, size, 0x111111);
     }

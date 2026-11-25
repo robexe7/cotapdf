@@ -67,7 +67,8 @@ al soltar una selección aparece una barra con Copiar · Editar · Buscar ·
 Resaltar (el texto se edita encima de él mismo) · Intro o F2 con texto seleccionado: editarlo (F2 en la búsqueda: cambiar el
 resultado actual) · Ctrl+Z deshacer · Ctrl+S guardar · Ctrl+Mayús+S guardar como ·
 al escribir (editar texto, campos, notas, comentarios): ← → para moverse (Ctrl: por palabras),
-Inicio/Fin, ↑ ↓ en textos de varias líneas, Supr y Retroceso (Ctrl: palabras), Ctrl+V pegar
+Inicio/Fin, ↑ ↓ en textos de varias líneas, Supr y Retroceso (Ctrl: palabras), Ctrl+A seleccionar todo,
+Mayús+flechas/Inicio/Fin o arrastrar con el ratón para seleccionar un trozo, Ctrl+C/X/V
 y clic con el ratón para poner el cursor (avisa al cerrar si hay
 cambios sin guardar) ·
 formularios: clic en un campo para escribir, Intro aplicar, Tab siguiente campo,
