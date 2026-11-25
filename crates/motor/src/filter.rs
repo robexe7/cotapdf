@@ -20,6 +20,19 @@ pub fn is_image_filter(name: &[u8]) -> bool {
     )
 }
 
+/// Máximo que puede ocupar un stream descomprimido. El plano más pesado
+/// probado ronda los 54 MB; un PDF pequeño que pide gigas al descomprimirse
+/// es una "bomba" (por error o a propósito) y se rechaza en vez de agotar la
+/// memoria.
+pub const MAX_DECODED: usize = 512 << 20;
+
+fn too_big() -> Error {
+    Error::invalid(format!(
+        "el contenido descomprimido supera {} MB (posible bomba de descompresión)",
+        MAX_DECODED >> 20
+    ))
+}
+
 /// Decodifica `raw` según `/Filter` y `/DecodeParms` de `dict`.
 /// Los valores de esas claves deben estar ya resueltos (sin referencias).
 pub fn decode(raw: &[u8], dict: &Dict) -> Result<Vec<u8>> {
@@ -44,11 +57,11 @@ pub fn decode(raw: &[u8], dict: &Dict) -> Result<Vec<u8>> {
             b"FlateDecode" | b"Fl" => predictor(flate(&data)?, p),
             b"LZWDecode" | b"LZW" => {
                 let early = p.and_then(|d| d.get_int(b"EarlyChange")).unwrap_or(1) != 0;
-                predictor(lzw(&data, early), p)
+                predictor(lzw(&data, early)?, p)
             }
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data),
             b"ASCII85Decode" | b"A85" => ascii85(&data),
-            b"RunLengthDecode" | b"RL" => run_length(&data),
+            b"RunLengthDecode" | b"RL" => run_length(&data)?,
             b"Crypt" => continue,
             other => {
                 return Err(Error::Unsupported(format!(
@@ -66,15 +79,23 @@ pub fn decode(raw: &[u8], dict: &Dict) -> Result<Vec<u8>> {
 /// lo que se pudo descomprimir, que es lo que hacen los visores de referencia.
 pub fn flate(input: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len().saturating_mul(4).min(64 << 20));
-    match ZlibDecoder::new(input).read_to_end(&mut out) {
+    let limit = MAX_DECODED as u64 + 1;
+    match ZlibDecoder::new(input).take(limit).read_to_end(&mut out) {
+        Ok(_) if out.len() > MAX_DECODED => Err(too_big()),
         Ok(_) => Ok(out),
         Err(e) => {
+            if out.len() > MAX_DECODED {
+                return Err(too_big());
+            }
             if !out.is_empty() {
                 return Ok(out);
             }
             // Algunos generadores omiten la cabecera zlib: probamos deflate crudo.
             let mut raw = Vec::new();
-            let _ = DeflateDecoder::new(input).read_to_end(&mut raw);
+            let _ = DeflateDecoder::new(input).take(limit).read_to_end(&mut raw);
+            if raw.len() > MAX_DECODED {
+                return Err(too_big());
+            }
             if raw.is_empty() {
                 Err(Error::invalid(format!("datos Flate corruptos: {e}")))
             } else {
@@ -163,7 +184,7 @@ fn predictor(data: Vec<u8>, parms: Option<&Dict>) -> Vec<u8> {
     out
 }
 
-fn lzw(input: &[u8], early_change: bool) -> Vec<u8> {
+fn lzw(input: &[u8], early_change: bool) -> Result<Vec<u8>> {
     // Tabla como (prefijo, último byte, longitud) para no copiar cadenas.
     let mut prefix: Vec<u32> = Vec::with_capacity(4096);
     let mut suffix: Vec<u8> = Vec::with_capacity(4096);
@@ -211,7 +232,7 @@ fn lzw(input: &[u8], early_change: bool) -> Vec<u8> {
     loop {
         while bits < code_len {
             if pos >= input.len() {
-                return out;
+                return Ok(out);
             }
             bitbuf = (bitbuf << 8) | input[pos] as u32;
             pos += 1;
@@ -259,8 +280,11 @@ fn lzw(input: &[u8], early_change: bool) -> Vec<u8> {
         if prefix.len() + ec >= (1 << code_len) && code_len < 12 {
             code_len += 1;
         }
+        if out.len() > MAX_DECODED {
+            return Err(too_big());
+        }
     }
-    out
+    Ok(out)
 }
 
 fn ascii_hex(input: &[u8]) -> Vec<u8> {
@@ -329,7 +353,7 @@ fn ascii85(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn run_length(input: &[u8]) -> Vec<u8> {
+fn run_length(input: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(input.len() * 2);
     let mut i = 0usize;
     while i < input.len() {
@@ -346,8 +370,11 @@ fn run_length(input: &[u8]) -> Vec<u8> {
             i += 1;
             out.extend(std::iter::repeat_n(b, 257 - len));
         }
+        if out.len() > MAX_DECODED {
+            return Err(too_big());
+        }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -371,7 +398,7 @@ mod tests {
     #[test]
     fn run_length_basico() {
         assert_eq!(
-            run_length(&[2, b'a', b'b', b'c', 254, b'x', 128]),
+            run_length(&[2, b'a', b'b', b'c', 254, b'x', 128]).unwrap(),
             b"abcxxx"
         );
     }
@@ -396,6 +423,6 @@ mod tests {
     fn lzw_ejemplo_de_la_especificacion() {
         // Ejemplo de la especificación PDF (7.4.4.2): "-----A---B"
         let enc = [0x80, 0x0B, 0x60, 0x50, 0x22, 0x0C, 0x0C, 0x85, 0x01];
-        assert_eq!(lzw(&enc, true), b"-----A---B");
+        assert_eq!(lzw(&enc, true).unwrap(), b"-----A---B");
     }
 }

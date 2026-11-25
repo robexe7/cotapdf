@@ -12,6 +12,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use visor_core::motor::sync::LockExt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,6 +30,8 @@ use visor_core::motor::measure::{Scale, ScaleSource};
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
+
+mod registro;
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -261,7 +264,10 @@ impl App {
         if !self.confirm_discard() {
             return;
         }
-        match Viewer::open_with_password(&path, password.as_bytes(), notify) {
+        registro::documento(Some(&path));
+        let opened = visor_core::motor::sync::guard(|| Viewer::open_with_password(&path, password.as_bytes(), notify))
+            .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno al abrirlo (anotado en el registro de errores)")));
+        match opened {
             Ok(v) => {
                 self.path = Some(path.clone());
                 self.editing = None;
@@ -314,7 +320,7 @@ impl App {
                 if !self.goto.is_empty() {
                     t.push_str(&format!(" — ir a la página: {}", self.goto));
                 }
-                if let Some(s) = self.status.lock().unwrap().as_ref() {
+                if let Some(s) = self.status.lk().as_ref() {
                     t.push_str(&format!(" — {s}"));
                 }
                 t
@@ -402,10 +408,10 @@ impl App {
         }
         if self.place == Some(p) {
             self.place = None;
-            *self.status.lock().unwrap() = None;
+            *self.status.lk() = None;
         } else {
             self.place = Some(p);
-            *self.status.lock().unwrap() = Some(msg.into());
+            *self.status.lk() = Some(msg.into());
         }
     }
 
@@ -470,7 +476,7 @@ impl App {
     fn finish_area(&mut self) {
         let Some((page, pts)) = self.area_pts.take() else { return };
         if pts.len() < 3 {
-            *self.status.lock().unwrap() = Some("Un área necesita al menos tres esquinas".into());
+            *self.status.lk() = Some("Un área necesita al menos tres esquinas".into());
             return;
         }
         let px = self.scale() as f64;
@@ -478,7 +484,7 @@ impl App {
         if v.page_measure(page).is_none() {
             v.want_measure(page);
             self.area_pts = Some((page, pts));
-            *self.status.lock().unwrap() =
+            *self.status.lk() =
                 Some("Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo".into());
             return;
         }
@@ -486,7 +492,7 @@ impl App {
             Ok(l) => format!("Área: {l} · Ctrl+Z deshace · Esc para terminar"),
             Err(e) => format!("No se pudo medir: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
     }
 
     /// Guarda el texto que se está escribiendo (texto libre, nota o comentario).
@@ -512,7 +518,7 @@ impl App {
                     },
                     None => format!("No entiendo «{}»: escribe por ejemplo 3,5 m, 350 cm o 1:50", text.trim()),
                 };
-                *self.status.lock().unwrap() = Some(msg);
+                *self.status.lk() = Some(msg);
                 return;
             }
             let r = match target {
@@ -525,7 +531,7 @@ impl App {
                 Ok(m) => format!("{m}. Ctrl+Z deshace, Ctrl+S guarda"),
                 Err(e) => format!("No se pudo guardar: {e}"),
             };
-            *self.status.lock().unwrap() = Some(msg);
+            *self.status.lk() = Some(msg);
         }
     }
 
@@ -537,7 +543,7 @@ impl App {
         if matches!(place, Place::Measure | Place::Calibrate) {
             let (Some(&a), Some(&b)) = (pts.first(), pts.last()) else { return };
             if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
-                *self.status.lock().unwrap() = Some("Arrastra entre los dos puntos (Esc para terminar)".into());
+                *self.status.lk() = Some("Arrastra entre los dos puntos (Esc para terminar)".into());
                 return;
             }
             let (Some(pa), Some(pb)) = (v.page_point_on(page, a.0, a.1), v.page_point_on(page, b.0, b.1)) else {
@@ -551,7 +557,7 @@ impl App {
             }
             if v.page_measure(page).is_none() {
                 v.want_measure(page);
-                *self.status.lock().unwrap() =
+                *self.status.lk() =
                     Some("Un momento: aún estoy leyendo la escala de esta hoja. Vuelve a medir en un segundo".into());
                 return;
             }
@@ -559,7 +565,7 @@ impl App {
                 Ok(l) => format!("Medida: {l} · Ctrl+Z deshace · Esc para terminar"),
                 Err(e) => format!("No se pudo medir: {e}"),
             };
-            *self.status.lock().unwrap() = Some(msg);
+            *self.status.lk() = Some(msg);
             return;
         }
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
@@ -567,7 +573,7 @@ impl App {
             Place::Cover if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
                 if (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0 {
-                    *self.status.lock().unwrap() = Some("Arrastra para dibujar el rectángulo (Esc para terminar)".into());
+                    *self.status.lk() = Some("Arrastra para dibujar el rectángulo (Esc para terminar)".into());
                     return;
                 }
                 v.add_cover(page, pp[0], pp[pp.len() - 1])
@@ -576,7 +582,7 @@ impl App {
             Place::Shape(kind) if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
                 if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
-                    *self.status.lock().unwrap() = Some("Arrastra para dibujar la forma (Esc para terminar)".into());
+                    *self.status.lk() = Some("Arrastra para dibujar la forma (Esc para terminar)".into());
                     return;
                 }
                 v.add_shape(page, kind, pp[0], pp[pp.len() - 1])
@@ -587,7 +593,7 @@ impl App {
             Ok(()) => "Ctrl+Z deshace · Esc para terminar de dibujar".to_string(),
             Err(e) => format!("No se pudo dibujar: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
     }
 
     /// Suelta la anotación arrastrada en su nuevo sitio.
@@ -600,7 +606,7 @@ impl App {
             return;
         };
         if let Err(e) = v.move_annot(a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
-            *self.status.lock().unwrap() = Some(format!("No se pudo mover: {e}"));
+            *self.status.lk() = Some(format!("No se pudo mover: {e}"));
         }
     }
 
@@ -627,7 +633,7 @@ impl App {
         };
         let rect = [p0.x.min(p1.x) as f64, p0.y.min(p1.y) as f64, p0.x.max(p1.x) as f64, p0.y.max(p1.y) as f64];
         if let Err(e) = v.resize_annot(a.id, rect) {
-            *self.status.lock().unwrap() = Some(format!("No se pudo cambiar el tamaño: {e}"));
+            *self.status.lk() = Some(format!("No se pudo cambiar el tamaño: {e}"));
         }
     }
 
@@ -638,7 +644,7 @@ impl App {
             Ok(()) => "Anotación borrada. Ctrl+Z deshace".to_string(),
             Err(e) => format!("No se pudo borrar: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
     }
 
     /// Escribir el comentario de la anotación seleccionada.
@@ -654,7 +660,7 @@ impl App {
     fn place_signature(&mut self, lx: f64, ly: f64) {
         let (Some(sig), Some(v)) = (self.signature.clone(), self.viewer.as_mut()) else { return };
         let Some((page, c)) = v.page_point(lx, ly) else {
-            *self.status.lock().unwrap() = Some("Coloca la firma dentro de una página".into());
+            *self.status.lk() = Some("Coloca la firma dentro de una página".into());
             return;
         };
         let (w, h) = sig_size(&sig);
@@ -676,7 +682,7 @@ impl App {
             Ok(()) => "Firma colocada. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
             Err(e) => format!("No se pudo firmar: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
     }
 
     /// Guarda lo escrito en el campo que se está editando.
@@ -689,7 +695,7 @@ impl App {
             return;
         }
         if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Text(text))]) {
-            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
         }
     }
 
@@ -748,7 +754,7 @@ impl App {
             _ => Ok(()),
         };
         if let Err(e) = res {
-            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
         }
         self.redraw();
     }
@@ -821,7 +827,7 @@ impl App {
                 }
             }
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
         self.redraw();
     }
 
@@ -841,7 +847,7 @@ impl App {
                         Ok(()) => "Deshecho".to_string(),
                         Err(e) => format!("No se pudo deshacer: {e}"),
                     };
-                    *self.status.lock().unwrap() = Some(msg);
+                    *self.status.lk() = Some(msg);
                 }
             }
             Tool::PrevPage | Tool::NextPage => {
@@ -882,7 +888,7 @@ impl App {
             Tool::AddText => {
                 self.annot_sel = None;
                 self.place = Some(Place::Text);
-                *self.status.lock().unwrap() = Some("Haz clic donde quieras escribir (Esc cancela)".into());
+                *self.status.lk() = Some("Haz clic donde quieras escribir (Esc cancela)".into());
             }
             Tool::Note => self.toggle_place(Place::Note, "Haz clic donde quieras dejar la nota (Esc cancela)"),
             Tool::Pen => self.toggle_place(Place::Pen, "Dibuja arrastrando sobre la página · Esc para terminar"),
@@ -909,7 +915,7 @@ impl App {
             Tool::Sign => {
                 if self.signature.is_some() {
                     self.place = Some(Place::Sign);
-                    *self.status.lock().unwrap() =
+                    *self.status.lk() =
                         Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
                 } else {
                     self.open_pad();
@@ -1038,7 +1044,7 @@ impl App {
             match key.as_ref() {
                 Key::Named(NamedKey::Escape) => {
                     self.place = None;
-                    *self.status.lock().unwrap() = None;
+                    *self.status.lk() = None;
                     self.redraw();
                     return;
                 }
@@ -1119,7 +1125,7 @@ impl App {
                             Some(Err(e)) => format!("No se pudo cambiar: {e}"),
                             None => String::new(),
                         };
-                        *self.status.lock().unwrap() = Some(msg);
+                        *self.status.lk() = Some(msg);
                     }
                     Key::Named(NamedKey::Escape) => {}
                     k => {
@@ -1216,14 +1222,14 @@ impl App {
                             Ok(()) => "Deshecho".to_string(),
                             Err(e) => format!("No se pudo deshacer: {e}"),
                         };
-                        *self.status.lock().unwrap() = Some(msg);
+                        *self.status.lk() = Some(msg);
                     }
                 }
                 "a" | "A" => {
                     if let Some(v) = &mut self.viewer {
                         v.select_all();
                     }
-                    *self.status.lock().unwrap() =
+                    *self.status.lk() =
                         Some("Todo seleccionado: Ctrl+C para copiar".into());
                 }
                 "q" | "w" => el.exit(),
@@ -1243,7 +1249,7 @@ impl App {
                 match self.viewer.as_ref().map(|v| (v.has_selection(), v.editable_selection())) {
                     Some((_, Some(t))) => self.editing = Some(TextEdit::new(t)),
                     Some((true, None)) => {
-                        *self.status.lock().unwrap() =
+                        *self.status.lk() =
                             Some("Para editar, selecciona texto de una sola página".into())
                     }
                     _ => {}
@@ -1319,13 +1325,13 @@ impl App {
                     Ok(()) => format!("{done}. Ctrl+Z deshace, Ctrl+S guarda"),
                     Err(e) => format!("No se pudo marcar: {e}"),
                 };
-                *self.status.lock().unwrap() = Some(msg);
+                *self.status.lk() = Some(msg);
             }
             SelAction::Copy => self.copy(),
             SelAction::Edit => match v.editable_selection() {
                 Some(t) => self.editing = Some(TextEdit::new(t)),
                 None => {
-                    *self.status.lock().unwrap() =
+                    *self.status.lk() =
                         Some("Para editar, selecciona texto de una sola página".into())
                 }
             },
@@ -1343,7 +1349,7 @@ impl App {
                     Ok(()) => "Resaltado. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
                     Err(e) => format!("No se pudo resaltar: {e}"),
                 };
-                *self.status.lock().unwrap() = Some(msg);
+                *self.status.lk() = Some(msg);
             }
         }
         self.redraw();
@@ -1355,14 +1361,14 @@ impl App {
             return;
         };
         if !v.is_dirty() {
-            *self.status.lock().unwrap() = Some("No hay cambios que guardar".into());
+            *self.status.lk() = Some("No hay cambios que guardar".into());
             return;
         }
         let msg = match v.save_to(&path) {
             Ok(()) => format!("Guardado en {}", path.display()),
             Err(e) => format!("No se pudo guardar: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
     }
 
     /// Guarda en otro fichero (elegido por el usuario) y sigue trabajando en él.
@@ -1389,7 +1395,7 @@ impl App {
             }
             Err(e) => format!("No se pudo guardar: {e}"),
         };
-        *self.status.lock().unwrap() = Some(msg);
+        *self.status.lk() = Some(msg);
         self.update_title();
     }
 
@@ -1419,7 +1425,7 @@ impl App {
         let Some(v) = self.viewer.as_ref().filter(|v| v.has_selection()) else {
             return;
         };
-        *self.status.lock().unwrap() = Some("Copiando…".into());
+        *self.status.lk() = Some("Copiando…".into());
         let status = self.status.clone();
         let proxy = self.proxy.clone();
         v.copy_selection(Box::new(move |text, pages| {
@@ -1427,7 +1433,7 @@ impl App {
             let ok = arboard::Clipboard::new()
                 .and_then(|mut cb| cb.set_text(text))
                 .is_ok();
-            *status.lock().unwrap() = Some(if ok {
+            *status.lk() = Some(if ok {
                 format!(
                     "Copiado: {chars} caracteres de {pages} página{}",
                     if pages == 1 { "" } else { "s" }
@@ -1479,7 +1485,27 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let ok = visor_core::motor::sync::guard(|| self.window_event_inner(el, id, event)).is_some();
+        if !ok {
+            // Lo que se estaba haciendo se suelta; el documento sigue abierto.
+            self.dragging = false;
+            self.drawing = None;
+            self.annot_drag = None;
+            self.annot_resize = None;
+            self.editor_drag = false;
+            let msg = registro::ultimo().unwrap_or_else(|| "fallo interno".into());
+            *self.status.lk() = Some(format!(
+                "Error interno ({msg}). Se ha anotado en el registro de errores; puedes seguir trabajando y guardar"
+            ));
+            self.update_title();
+            self.redraw();
+        }
+    }
+}
+
+impl App {
+    fn window_event_inner(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
                 if self.confirm_discard() {
@@ -1816,6 +1842,25 @@ impl ApplicationHandler<Wake> for App {
                     }
                     if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
                         m.draw(&mut cv, t, local, scale);
+                    }
+                    // Páginas que el PDF trae dañadas: aviso en su lugar.
+                    if let (Some(v), Some(t)) = (self.viewer.as_ref(), self.ui_text.as_mut()) {
+                        for (page, b) in v.failed_pages() {
+                            let (x0, y0, x1, y1) = (b.0.max(0.0), b.1.max(0.0), b.2.min(vw as f64), b.3.min(vh as f64));
+                            if x1 <= x0 || y1 <= y0 {
+                                continue;
+                            }
+                            cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0xF1F1F1);
+                            let size = 15.0 * scale;
+                            let l1 = format!("No se pudo mostrar la página {}", page + 1);
+                            let l2 = "El PDF tiene un error en ella; el resto del documento funciona.";
+                            let cx = (b.0 + b.2) / 2.0;
+                            let cy = ((b.1 + b.3) / 2.0).clamp(y0 + 40.0, (y1 - 20.0).max(y0 + 40.0));
+                            let w1 = t.width(&l1, size) as f64;
+                            let w2 = t.width(l2, size * 0.85) as f64;
+                            t.draw(&mut cv, (cx - w1 / 2.0) as f32, cy as f32, &l1, size, 0x444444);
+                            t.draw(&mut cv, (cx - w2 / 2.0) as f32, (cy + size as f64 * 1.6) as f32, l2, size * 0.85, 0x777777);
+                        }
                     }
                     // Barras de desplazamiento.
                     self.scrollbars = (None, None);
@@ -2295,7 +2340,7 @@ impl ApplicationHandler<Wake> for App {
                                         save_signature(&sig);
                                         self.signature = Some(sig);
                                         self.place = Some(Place::Sign);
-                                        *self.status.lock().unwrap() =
+                                        *self.status.lk() =
                                             Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
                                     }
                                     self.pad = None;
@@ -2343,7 +2388,7 @@ impl ApplicationHandler<Wake> for App {
                         Some(Place::Text | Place::Note) => {
                             let note = self.place == Some(Place::Note);
                             self.place = None;
-                            *self.status.lock().unwrap() = None;
+                            *self.status.lk() = None;
                             if self.text_input.is_some() {
                                 self.commit_text_input();
                             }
@@ -2423,7 +2468,7 @@ impl ApplicationHandler<Wake> for App {
                             }
                             Err(e) => format!("No se pudo mover: {e}"),
                         };
-                        *self.status.lock().unwrap() = Some(msg);
+                        *self.status.lk() = Some(msg);
                     }
                     self.redraw();
                     return;
@@ -2535,7 +2580,7 @@ impl ApplicationHandler<Wake> for App {
                                     if let visor_core::motor::forms::FieldKind::Choice { options, .. } = &f.kind {
                                         let val = options[i].0.clone();
                                         if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Choice(val))]) {
-                                            *self.status.lock().unwrap() = Some(format!("No se pudo rellenar: {e}"));
+                                            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
                                         }
                                     }
                                 }
@@ -2607,7 +2652,7 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 let is_copy = matches!(event.logical_key.as_ref(), Key::Character("c" | "C" | "a" | "A"));
                 if !is_copy {
-                    *self.status.lock().unwrap() = None;
+                    *self.status.lk() = None;
                 }
                 self.key(event.logical_key, el);
                 self.update_title();
@@ -2619,6 +2664,7 @@ impl ApplicationHandler<Wake> for App {
 }
 
 fn main() {
+    registro::instalar();
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("no se pudo iniciar el bucle de eventos");

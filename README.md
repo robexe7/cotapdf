@@ -87,6 +87,17 @@ ve en directo junto al cursor; arriba a la izquierda, la escala que se está
 usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
 △ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
 
+## Robustez
+
+- Un PDF roto o malicioso no cierra el programa: si una página falla, esa
+  página muestra un aviso y el resto sigue funcionando (y se puede guardar).
+- Límites: 512 MB por stream descomprimido (bombas de descompresión), tamaños
+  de página e imágenes acotados, reservas de memoria nunca a ciegas.
+- Prueba de PDFs estropeados al azar (`cargo test -p motor --test robustez`;
+  `MOTOR_FUZZ_CASOS=2000` para una ronda larga): 30.000 casos sin fallos.
+- Registro de errores en `%APPDATA%\MotorPDF\errores.log` (qué, dónde, con
+  qué documento).
+
 ## Principios de rendimiento
 
 1. **Nunca leer lo que no se ve.** El fichero se mapea en memoria y cada objeto

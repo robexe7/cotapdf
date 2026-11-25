@@ -1,6 +1,7 @@
 //! Texto en el visor: caché de páginas extraídas, búsqueda en segundo plano
 //! y selección.
 
+use motor::sync::LockExt;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,11 +27,11 @@ impl TextCache {
     }
 
     pub fn get(&self, page: usize) -> Option<Arc<TextPage>> {
-        self.pages.lock().unwrap().0.get(&page).cloned()
+        self.pages.lk().0.get(&page).cloned()
     }
 
     pub fn insert(&self, page: usize, t: Arc<TextPage>) {
-        let mut g = self.pages.lock().unwrap();
+        let mut g = self.pages.lk();
         if g.0.insert(page, t).is_none() {
             g.1.push_back(page);
         }
@@ -47,7 +48,7 @@ impl TextCache {
             return Some(t);
         }
         let p = doc.page(page).ok()?;
-        let t = Arc::new(motor::render::extract_text(doc, &p).ok()?);
+        let t = Arc::new(motor::sync::guard(|| motor::render::extract_text(doc, &p).ok()).flatten()?);
         self.insert(page, t.clone());
         Some(t)
     }
@@ -59,13 +60,13 @@ impl TextCache {
         page: usize,
         notify: Arc<dyn Fn() + Send + Sync>,
     ) {
-        if self.get(page).is_some() || !self.pending.lock().unwrap().insert(page) {
+        if self.get(page).is_some() || !self.pending.lk().insert(page) {
             return;
         }
         let (me, sh) = (self.clone(), shared.clone());
         std::thread::spawn(move || {
             me.load(&sh.doc, page);
-            me.pending.lock().unwrap().remove(&page);
+            me.pending.lk().remove(&page);
             notify();
         });
     }
@@ -161,7 +162,7 @@ impl Search {
                     };
                     scanned.fetch_add(1, Ordering::Relaxed);
                     if !found.is_empty() {
-                        let mut h = hits.lock().unwrap();
+                        let mut h = hits.lk();
                         let pos = h.partition_point(|(p, _)| *p < page);
                         h.insert(pos, (page, found));
                         drop(h);
@@ -183,20 +184,20 @@ impl Search {
     }
 
     pub fn count(&self) -> usize {
-        self.hits.lock().unwrap().iter().map(|(_, m)| m.len()).sum()
+        self.hits.lk().iter().map(|(_, m)| m.len()).sum()
     }
 
     /// Número (desde 1) del resultado actual entre todos.
     pub fn current_index(&self) -> Option<usize> {
         let (cp, ci) = self.current?;
-        let h = self.hits.lock().unwrap();
+        let h = self.hits.lk();
         let before: usize = h.iter().take_while(|(p, _)| *p < cp).map(|(_, m)| m.len()).sum();
         Some(before + ci + 1)
     }
 
     /// Avanza (o retrocede) al resultado siguiente desde `page` si no hay actual.
     pub fn step(&mut self, forward: bool, page: usize) -> Option<(usize, usize)> {
-        let h = self.hits.lock().unwrap();
+        let h = self.hits.lk();
         if h.is_empty() {
             return None;
         }

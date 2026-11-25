@@ -7,6 +7,7 @@
 //! - Ir a la página N baja por el árbol de páginas usando `/Count` y búsqueda
 //!   binaria: no se recorren las páginas anteriores.
 
+use crate::sync::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::ops::Deref;
@@ -26,6 +27,9 @@ use crate::xref::{self, Xref, XrefEntry};
 
 /// Profundidad máxima de resolución de referencias anidadas.
 const MAX_RESOLVE_DEPTH: u32 = 32;
+
+/// Coordenada máxima de un cuadro de página (200.000 pt, unos 70 m).
+const MAX_PAGE_COORD: f64 = 200_000.0;
 
 enum Source {
     Mmap(Mmap),
@@ -657,7 +661,7 @@ impl Document {
     }
 
     fn objstm(&self, num: u32, depth: u32) -> Result<Arc<ObjStm>> {
-        if let Some(o) = self.objstms.lock().unwrap().get(&num) {
+        if let Some(o) = self.objstms.lk().get(&num) {
             return Ok(o.clone());
         }
         let obj = self.get_depth(ObjRef::new(num, 0), depth + 1)?;
@@ -666,7 +670,7 @@ impl Document {
             .ok_or_else(|| Error::invalid("object stream no es un stream"))?;
         let data = self.decode_stream(s)?;
         let os = Arc::new(ObjStm::parse(data, &s.dict)?);
-        self.objstms.lock().unwrap().insert(num, os.clone());
+        self.objstms.lk().insert(num, os.clone());
         Ok(os)
     }
 
@@ -837,7 +841,7 @@ impl Document {
 
     /// Hijos de un nodo con sus rangos de páginas acumulados (cacheado por nodo).
     fn node_kids(&self, node: ObjRef, dict: &Dict) -> Result<Arc<Vec<Kid>>> {
-        if let Some(k) = self.nodes.lock().unwrap().get(&node.num) {
+        if let Some(k) = self.nodes.lk().get(&node.num) {
             return Ok(k.clone());
         }
         let kids_obj = dict
@@ -871,7 +875,7 @@ impl Document {
             start += count;
         }
         let out = Arc::new(out);
-        self.nodes.lock().unwrap().insert(node.num, out.clone());
+        self.nodes.lk().insert(node.num, out.clone());
         Ok(out)
     }
 
@@ -921,6 +925,12 @@ impl Document {
         for (i, x) in a.iter().take(4).enumerate() {
             v[i] = self.resolve(x).ok()?.as_f64()?;
         }
+        // Tamaños absurdos (de un fichero dañado) no valen: como hacen los
+        // demás visores, se usa el tamaño por defecto. El máximo deja margen
+        // de sobra sobre el de la especificación (14.400 pt, unos 5 m).
+        if v.iter().any(|x| !x.is_finite() || x.abs() > MAX_PAGE_COORD) {
+            return None;
+        }
         let r = Rect::new(v[0], v[1], v[2], v[3]);
         (r.width() > 0.0 && r.height() > 0.0).then_some(r)
     }
@@ -933,6 +943,7 @@ impl Document {
         let crop_box = self
             .rect_of(inh.crop_box.as_ref())
             .map(|c| c.intersect(&media_box))
+            .filter(|c| c.width() > 0.0 && c.height() > 0.0)
             .unwrap_or(media_box);
         let rotate = inh
             .rotate

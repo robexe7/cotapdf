@@ -33,9 +33,18 @@ pub struct Bitmap {
     pub d: Vec<u8>,
 }
 
+/// Píxeles máximos de un mapa de bits: lo que pida más es un fichero dañado.
+const MAX_BITMAP: usize = 1 << 30;
+
+/// Reserva inicial prudente para listas cuyo tamaño viene del fichero
+/// (si el número es falso, la lista crece solo con lo que de verdad se lee).
+fn cap(n: usize) -> usize {
+    n.min(1 << 16)
+}
+
 impl Bitmap {
     fn new(w: usize, h: usize, v: u8) -> R<Bitmap> {
-        if w.saturating_mul(h) > 1 << 30 {
+        if w.saturating_mul(h) > MAX_BITMAP {
             return err("mapa de bits demasiado grande");
         }
         Ok(Bitmap {
@@ -82,6 +91,9 @@ impl Bitmap {
     }
 
     fn crop(&self, x: usize, y: usize, w: usize, h: usize) -> Bitmap {
+        if w.saturating_mul(h) > MAX_BITMAP {
+            return Bitmap { w: 0, h: 0, d: Vec::new() };
+        }
         let mut out = Bitmap {
             w,
             h,
@@ -96,6 +108,9 @@ impl Bitmap {
     }
 
     fn from_packed(packed: &[u8], w: usize, h: usize) -> Bitmap {
+        if w.saturating_mul(h) > MAX_BITMAP {
+            return Bitmap { w: 0, h: 0, d: Vec::new() };
+        }
         let stride = w.div_ceil(8);
         let mut d = vec![0u8; w * h];
         for y in 0..h {
@@ -879,7 +894,7 @@ fn decode_text(t: &Text, coder: &mut Coder, gr: &mut [u8]) -> R<Bitmap> {
                     let cx = ia
                         .map
                         .entry("IAID")
-                        .or_insert_with(|| vec![0u8; 1 << (len + 1)]);
+                        .or_insert_with(|| vec![0u8; 1usize << (len.min(30) + 1)]);
                     decode_iaid(mq, cx, len) as usize
                 }
                 Coder::Huff(r, h) => match &h.ids {
@@ -1024,7 +1039,7 @@ fn parse_segments(d: &[u8]) -> R<Vec<Segment<'_>>> {
         } else {
             4
         };
-        let mut refs = Vec::with_capacity(count);
+        let mut refs = Vec::with_capacity(cap(count));
         for _ in 0..count {
             let r = match rsize {
                 1 => *d.get(p).ok_or("JBIG2: cortado")? as u32,
@@ -1083,7 +1098,7 @@ fn region_info(d: &[u8]) -> R<RegionInfo> {
 }
 
 fn read_at(d: &[u8], p: &mut usize, n: usize) -> R<Vec<At>> {
-    let mut v = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(cap(n));
     for _ in 0..n {
         let x = *d.get(*p).ok_or("JBIG2: cortado")? as i8;
         let y = *d.get(*p + 1).ok_or("JBIG2: cortado")? as i8;
@@ -1156,6 +1171,9 @@ impl Decoder {
         let page = self.page.as_mut().unwrap();
         let need = (info.y + info.h as i64).max(0) as usize;
         if page.striped && need > page.bm.h {
+            if page.bm.w.saturating_mul(need) > MAX_BITMAP {
+                return err("JBIG2: página demasiado grande");
+            }
             page.bm.d.resize(page.bm.w * need, page.defpix);
             page.bm.h = need;
         }
@@ -1266,6 +1284,9 @@ impl Decoder {
                 let y = be32(d, 0)? as usize;
                 if let Some(pg) = self.page.as_mut() {
                     if pg.striped && y + 1 > pg.bm.h {
+                        if pg.bm.w.saturating_mul(y.saturating_add(1)) > MAX_BITMAP {
+                            return err("JBIG2: página demasiado grande");
+                        }
                         pg.bm.d.resize(pg.bm.w * (y + 1), pg.defpix);
                         pg.bm.h = y + 1;
                     }
@@ -1335,7 +1356,7 @@ impl Decoder {
         let mut ia = IaCtx::default();
         let mut gb = gen_contexts(template);
         let mut gr = vec![0u8; 1 << 13];
-        let mut new: Vec<Arc<Bitmap>> = Vec::with_capacity(num_new);
+        let mut new: Vec<Arc<Bitmap>> = Vec::with_capacity(cap(num_new));
         let mut hc_height = 0i64;
         let at = at4(&at);
         let rat = [rat[0], rat[1]];
@@ -1413,7 +1434,7 @@ impl Decoder {
                             let cx = ia
                                 .map
                                 .entry("IAID")
-                                .or_insert_with(|| vec![0u8; 1 << (code_len + 1)]);
+                                .or_insert_with(|| vec![0u8; 1usize << (code_len.min(30) + 1)]);
                             let id = decode_iaid(&mut mq, cx, code_len) as usize;
                             let rdx = decode_int(&mut mq, ia.get("IARDX")).unwrap_or(0);
                             let rdy = decode_int(&mut mq, ia.get("IARDY")).unwrap_or(0);
@@ -1504,7 +1525,7 @@ impl Decoder {
         }
 
         // Símbolos exportados: rachas alternas de "no exportar" / "exportar".
-        let mut flags_ex = Vec::with_capacity(total);
+        let mut flags_ex = Vec::with_capacity(cap(total));
         let mut cur = false;
         while flags_ex.len() < total {
             let run = if huff {
@@ -1749,7 +1770,7 @@ impl Decoder {
         };
         // Imagen en escala de grises por planos de bits en código Gray (C.5).
         let body = &d[38.min(d.len())..];
-        let mut planes: Vec<Bitmap> = Vec::with_capacity(bpp as usize);
+        let mut planes: Vec<Bitmap> = Vec::with_capacity(cap(bpp as usize));
         let mut at = DEFAULT_AT[template];
         if template <= 1 {
             at[0] = (3, -1);

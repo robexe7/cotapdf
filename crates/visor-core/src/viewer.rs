@@ -9,6 +9,7 @@
 //! Durante un gesto de zoom no se pinta nada nuevo: se escalan los mosaicos que
 //! ya hay. Cuando el zoom se queda quieto un instante, se piden los nítidos.
 
+use motor::sync::LockExt;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -273,7 +274,7 @@ impl Viewer {
             return;
         };
         let quad = {
-            let h = s.hits.lock().unwrap();
+            let h = s.hits.lk();
             h.iter()
                 .find(|(pp, _)| *pp == p)
                 .and_then(|(_, m)| m.get(i))
@@ -428,7 +429,7 @@ impl Viewer {
                             motor::render::extract_text(&shared.doc, &pg).ok().map(Arc::new)
                         });
                         if let Some(t) = t {
-                            *parts[k].lock().unwrap() = t.range_text(a, b);
+                            *parts[k].lk() = t.range_text(a, b);
                         }
                     });
                 }
@@ -446,7 +447,7 @@ impl Viewer {
     /// Pinta resaltados (búsqueda y selección) de las páginas visibles.
     fn draw_text_overlays(&self, fb: &mut [u32], fw: usize, fh: usize, first: usize, last: usize) {
         if let Some(s) = &self.search {
-            let h = s.hits.lock().unwrap();
+            let h = s.hits.lk();
             for (p, ms) in h.iter().filter(|(p, _)| (first..=last).contains(p)) {
                 for (k, m) in ms.iter().enumerate() {
                     let cur = s.current == Some((*p, k));
@@ -482,7 +483,7 @@ impl Viewer {
         let Some(s) = &self.search else { return false };
         let Some((p, i)) = s.current else { return false };
         let range = {
-            let h = s.hits.lock().unwrap();
+            let h = s.hits.lk();
             h.iter()
                 .find(|(pp, _)| *pp == p)
                 .and_then(|(_, m)| m.get(i))
@@ -686,6 +687,25 @@ impl Viewer {
         Ok(())
     }
 
+    /// Páginas visibles que no se pudieron mostrar (el PDF tiene un error en
+    /// ellas) y su caja en pantalla.
+    pub fn failed_pages(&self) -> Vec<(usize, (f64, f64, f64, f64))> {
+        if self.layout.is_empty() {
+            return Vec::new();
+        }
+        let z = self.zoom;
+        let first = self.layout.page_at(self.y);
+        let last = self.layout.page_at(self.y + self.h as f64 / z);
+        (first..=last)
+            .filter(|&i| self.engine.shared.is_failed(i))
+            .map(|i| {
+                let (px, py, pw, ph) = self.layout.rect(i);
+                let (x0, y0) = ((px - self.x) * z, (py - self.y) * z);
+                (i, (x0, y0, x0 + pw * z, y0 + ph * z))
+            })
+            .collect()
+    }
+
     /// Tamaño del PDF tal como está ahora en memoria.
     pub fn document_bytes(&self) -> usize {
         self.engine.shared.doc.data().len()
@@ -742,14 +762,14 @@ impl Viewer {
         self.texts = Arc::new(TextCache::new());
         self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
-        self.annots.lock().unwrap().clear();
+        self.annots.lk().clear();
         // El análisis para medir sigue valiendo si las hojas son las mismas
         // (añadir una anotación apenas cambia el dibujo); si se han
         // reordenado, borrado o girado, se rehace.
         let ids: Vec<motor::ObjRef> =
             (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
         if ids != self.page_ids || relayout {
-            self.measures.lock().unwrap().clear();
+            self.measures.lk().clear();
         }
         self.page_ids = ids;
         self.page_layers.clear();
@@ -795,7 +815,7 @@ impl Viewer {
 
     /// Anotaciones de una página (se guardan hasta el siguiente cambio).
     pub fn annotations(&self, page: usize) -> Arc<Vec<AnnotInfo>> {
-        let mut c = self.annots.lock().unwrap();
+        let mut c = self.annots.lk();
         c.entry(page)
             .or_insert_with(|| Arc::new(motor::annot::list(&self.engine.shared.doc, page).unwrap_or_default()))
             .clone()
@@ -955,12 +975,12 @@ impl Viewer {
 
     /// La hoja ya está analizada (escalas detectadas y geometría para el imán).
     pub fn page_measure(&self, page: usize) -> Option<Arc<PageMeasure>> {
-        self.measures.lock().unwrap().get(&page).cloned()
+        self.measures.lk().get(&page).cloned()
     }
 
     /// Pide analizar la hoja en segundo plano (si no lo está ya).
     pub fn want_measure(&self, page: usize) {
-        if self.measures.lock().unwrap().contains_key(&page) || !self.measuring.lock().unwrap().insert(page) {
+        if self.measures.lk().contains_key(&page) || !self.measuring.lk().insert(page) {
             return;
         }
         let shared = self.engine.shared.clone();
@@ -987,16 +1007,20 @@ impl Viewer {
                     let (w, h) = p.size();
                     w.max(h)
                 });
-                let scales =
-                    motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), long.unwrap_or(842.0));
+                let scales = motor::sync::guard(|| {
+                    motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), long.unwrap_or(842.0))
+                })
+                .unwrap_or_default();
                 let m = Arc::new(PageMeasure { geom: std::sync::OnceLock::new(), scales });
-                measures.lock().unwrap().insert(page, m.clone());
+                measures.lk().insert(page, m.clone());
                 notify();
                 // 2. El imán: índice de todas las líneas (en un plano enorme,
                 //    unas décimas de segundo; para entonces el ratón aún va de camino).
-                let _ = m.geom.set(motor::snap::Geometry::from_display_list(&list));
+                if let Some(g) = motor::sync::guard(|| motor::snap::Geometry::from_display_list(&list)) {
+                    let _ = m.geom.set(g);
+                }
             }
-            measuring.lock().unwrap().remove(&page);
+            measuring.lk().remove(&page);
             notify();
         });
     }
@@ -1444,6 +1468,10 @@ impl Viewer {
                     PAGE_BORDER,
                 );
                 fill_rect(fb, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
+                // Página que falló: no se vuelve a pedir (la interfaz pone el aviso).
+                if shared.is_failed(i) {
+                    continue;
+                }
 
                 // 2. Vista previa.
                 let pj = Job::Preview(i, gen);

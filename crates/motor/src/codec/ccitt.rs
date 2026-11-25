@@ -269,7 +269,8 @@ pub fn decode_mmr(data: &[u8], width: usize, height: usize) -> (Vec<u8>, usize) 
 fn decode_inner(data: &[u8], p: &Params) -> (Vec<u8>, usize) {
     let cols = p.columns.clamp(1, 1 << 20);
     let stride = cols.div_ceil(8);
-    let mut out: Vec<u8> = Vec::with_capacity(stride * p.rows.max(1));
+    // Las filas vienen del fichero: no se reserva a ciegas.
+    let mut out: Vec<u8> = Vec::with_capacity(stride.saturating_mul(p.rows.max(1)).min(64 << 20));
     let mut b = Bits { data, pos: 0 };
     // Cambios de color de la línea de referencia y de la actual: posiciones
     // donde empieza cada tramo, alternando negro, blanco, negro... Se terminan
@@ -349,7 +350,7 @@ fn decode_inner(data: &[u8], p: &Params) -> (Vec<u8>, usize) {
             break;
         }
     }
-    if p.rows > 0 && row < p.rows {
+    if p.rows > 0 && row < p.rows && stride.saturating_mul(p.rows) <= 1 << 30 {
         let white = if p.black_is_1 { 0 } else { 0xFF };
         out.resize(stride * p.rows, white);
     }

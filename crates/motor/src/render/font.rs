@@ -5,6 +5,7 @@
 //!   fuente del sistema escogida por estilo, estirada al ancho que pide el PDF
 //!   para que el texto ocupe exactamente su sitio.
 
+use crate::sync::LockExt;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -494,11 +495,11 @@ impl Font {
 
     /// Contorno del glifo en espacio de texto (1 = tamaño de la fuente).
     pub fn glyph(&self, code: u32) -> Option<Arc<Path>> {
-        if let Some(g) = self.cache.lock().unwrap().get(&code) {
+        if let Some(g) = self.cache.lk().get(&code) {
             return g.clone();
         }
         let g = self.make_glyph(code).map(Arc::new);
-        self.cache.lock().unwrap().insert(code, g.clone());
+        self.cache.lk().insert(code, g.clone());
         g
     }
 
@@ -978,7 +979,7 @@ fn system_font(base: &[u8], flags: i64) -> Option<Arc<TrueType>> {
     let key = format!("{family}-{bold}-{italic}");
 
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(f) = cache.lock().unwrap().get(&key) {
+    if let Some(f) = cache.lk().get(&key) {
         return f.clone();
     }
     let mut found = None;
@@ -997,7 +998,7 @@ fn system_font(base: &[u8], flags: i64) -> Option<Arc<TrueType>> {
             }
         }
     }
-    cache.lock().unwrap().insert(key, found.clone());
+    cache.lk().insert(key, found.clone());
     found
 }
 

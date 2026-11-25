@@ -1,6 +1,7 @@
 //! Intérprete de content streams: ejecuta los operadores de dibujo y produce
 //! una [`DisplayList`].
 
+use crate::sync::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -778,6 +779,11 @@ impl<'d> Interpreter<'d> {
                 self.marked.pop();
             }
             b"MP" | b"DP" | b"BX" | b"EX" => {}
+            // Solo para las pruebas de robustez: con MOTOR_PRUEBA_FALLOS en
+            // el entorno, este operador inventado hace fallar la página a
+            // propósito. Sin esa variable se ignora, como cualquier operador
+            // desconocido.
+            b"MotorFalloDePrueba" if fallos_de_prueba() => panic!("fallo de prueba provocado"),
             _ => {}
         }
     }
@@ -1599,7 +1605,7 @@ impl<'d> Interpreter<'d> {
                     let Some((first, _)) = jobs.get(j) else { break };
                     let p = &pending[*first];
                     let r = image::decode(doc, &p.stream, Some(&p.res), p.fill);
-                    *results[j].lock().unwrap() = Some(r);
+                    *results[j].lk() = Some(r);
                 });
             }
         });
@@ -1852,4 +1858,10 @@ fn is_path_op(op: &[u8]) -> bool {
         op,
         b"m" | b"l" | b"c" | b"v" | b"y" | b"h" | b"re" | b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" | b"n" | b"W" | b"W*"
     )
+}
+
+/// Pruebas de robustez activadas (variable de entorno MOTOR_PRUEBA_FALLOS).
+fn fallos_de_prueba() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MOTOR_PRUEBA_FALLOS").is_some())
 }

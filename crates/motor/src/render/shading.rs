@@ -10,6 +10,7 @@
 //! propia; al pintar se rasteriza una sola celda a la resolución de pantalla
 //! (con su transparencia) y se repite muestreándola.
 
+use crate::sync::LockExt;
 use std::sync::{Arc, Mutex};
 
 use super::color::{ColorSpace, Function};
@@ -896,7 +897,7 @@ impl Tiling {
     }
 
     fn cell(&self, rw: u32, rh: u32) -> Arc<Cell> {
-        if let Some((w, h, c)) = &*self.cache.lock().unwrap() {
+        if let Some((w, h, c)) = &*self.cache.lk() {
             if *w == rw && *h == rh {
                 return c.clone();
             }
@@ -938,7 +939,7 @@ impl Tiling {
             h: rh as usize,
             rgba,
         });
-        *self.cache.lock().unwrap() = Some((rw, rh, c.clone()));
+        *self.cache.lk() = Some((rw, rh, c.clone()));
         c
     }
 }

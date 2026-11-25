@@ -2,6 +2,7 @@
 //! ser un trozo cualquiera de la página a cualquier zoom, y todo lo que cae
 //! fuera se descarta por su caja envolvente sin tocarlo.
 
+use crate::sync::LockExt;
 use std::sync::Arc;
 
 use super::display::{DisplayList, Item};
@@ -479,6 +480,9 @@ pub fn render_tile(
 
 /// Renderiza la página completa dividiéndola en mosaicos repartidos entre
 /// `threads` hilos.
+/// Píxeles máximos de una página pintada entera (unos 256 MB en RGBA).
+pub const MAX_FULL_PIXELS: usize = 64 << 20;
+
 pub fn render_page_parallel(
     list: &DisplayList,
     page: &Page,
@@ -486,6 +490,12 @@ pub fn render_page_parallel(
     tile: u32,
     threads: usize,
 ) -> Pixmap {
+    let (_, pw, ph) = page_matrix(page, zoom);
+    // La página entera va en una sola imagen: si a este zoom saldría
+    // gigantesca, se pinta a menos resolución (el visor normal pinta por
+    // mosaicos y no pasa por aquí).
+    let px = pw as f64 * ph as f64;
+    let zoom = if px > MAX_FULL_PIXELS as f64 { zoom * (MAX_FULL_PIXELS as f64 / px).sqrt() } else { zoom };
     let (_, pw, ph) = page_matrix(page, zoom);
     let mut tiles = Vec::new();
     for ty in (0..ph).step_by(tile as usize) {
@@ -503,7 +513,7 @@ pub fn render_page_parallel(
                     break;
                 };
                 let p = render_tile(list, page, zoom, x, y, w, h);
-                results.lock().unwrap().push((x, y, p));
+                results.lk().push((x, y, p));
             });
         }
     });

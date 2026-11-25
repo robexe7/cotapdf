@@ -188,6 +188,11 @@ fn repack(data: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
     }
     let (fs, ts) = (from.div_ceil(8), to.div_ceil(8));
     let rows = data.len() / fs;
+    // El ancho del diccionario puede ser absurdo (fichero dañado): entonces
+    // se deja la imagen como venía.
+    if rows.saturating_mul(ts) > MAX_PIXELS {
+        return data;
+    }
     let mut out = vec![0xFFu8; rows * ts];
     for r in 0..rows {
         let src = &data[r * fs..(r + 1) * fs];

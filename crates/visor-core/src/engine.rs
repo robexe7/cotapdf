@@ -6,6 +6,7 @@
 //! - Cachés con presupuesto de memoria y expulsión LRU: en una tablet con poca
 //!   RAM basta con bajar los presupuestos.
 
+use motor::sync::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -159,28 +160,36 @@ pub struct Shared {
     /// la misma pasada que el dibujo: en un plano, leerlo dos veces cuesta
     /// segundos).
     text_sink: Mutex<Option<TextSink>>,
+    /// Páginas que fallaron al interpretarse o pintarse: no se reintentan
+    /// (el visor muestra un aviso en su lugar).
+    failed: Mutex<HashSet<usize>>,
 }
 
 /// Recibe el texto de cada página interpretada.
 pub type TextSink = Box<dyn Fn(usize, Arc<motor::render::text::TextPage>) + Send + Sync>;
 
 impl Shared {
+    /// La página falló y no se puede mostrar.
+    pub fn is_failed(&self, page: usize) -> bool {
+        self.failed.lk().contains(&page)
+    }
+
     /// Quién recibe el texto de las páginas que se van interpretando.
     pub fn set_text_sink(&self, sink: TextSink) {
-        *self.text_sink.lock().unwrap() = Some(sink);
+        *self.text_sink.lk() = Some(sink);
     }
 
     pub fn tile(&self, j: &Job) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
-        self.tiles.lock().unwrap().get(j, now)
+        self.tiles.lk().get(j, now)
     }
 
     pub fn has_tile(&self, j: &Job) -> bool {
-        self.tiles.lock().unwrap().contains(j)
+        self.tiles.lk().contains(j)
     }
 
     pub fn has_list(&self, page: usize) -> bool {
-        self.lists.lock().unwrap().contains(&(page, self.gen()))
+        self.lists.lk().contains(&(page, self.gen()))
     }
 
     pub fn gen(&self) -> u32 {
@@ -194,7 +203,7 @@ impl Shared {
 
     /// Sustituye la cola de trabajo (por orden de prioridad).
     pub fn set_jobs(&self, jobs: Vec<Job>) {
-        let mut q = self.queue.lock().unwrap();
+        let mut q = self.queue.lk();
         q.jobs = jobs;
         q.jobs.reverse(); // se sacan por el final
         drop(q);
@@ -202,7 +211,7 @@ impl Shared {
     }
 
     pub fn idle(&self) -> bool {
-        let q = self.queue.lock().unwrap();
+        let q = self.queue.lk();
         q.jobs.is_empty() && q.running.is_empty()
     }
 
@@ -215,20 +224,24 @@ impl Shared {
     fn list(&self, page: usize, gen: u32) -> Option<Arc<DisplayList>> {
         let now = self.frame.load(Ordering::Relaxed);
         let key = (page, gen);
-        if let Some(l) = self.lists.lock().unwrap().get(&key, now) {
+        if let Some(l) = self.lists.lk().get(&key, now) {
             return Some(l);
         }
         // Si otro hilo ya la está construyendo, no duplicamos el trabajo.
-        if !self.building.lock().unwrap().insert(key) {
+        if !self.building.lk().insert(key) {
             return None;
         }
-        let built = self
-            .doc
-            .page(page)
-            .ok()
-            .and_then(|p| render::build_display_list_and_text(&self.doc, &p).ok())
-            .map(|(l, t)| {
-                if let Some(sink) = self.text_sink.lock().unwrap().as_ref() {
+        // Si interpretar la página falla por dentro, la página queda marcada
+        // y el resto del documento sigue funcionando.
+        let built = motor::sync::guard(|| {
+            self.doc.page(page).ok().and_then(|p| render::build_display_list_and_text(&self.doc, &p).ok())
+        })
+        .unwrap_or_else(|| {
+            self.failed.lk().insert(page);
+            None
+        })
+        .map(|(l, t)| {
+                if let Some(sink) = self.text_sink.lk().as_ref() {
                     sink(page, Arc::new(t));
                 }
                 Arc::new(l)
@@ -236,9 +249,9 @@ impl Shared {
         // Si las capas cambiaron mientras tanto, el resultado ya no vale.
         if let Some(l) = built.as_ref().filter(|_| self.gen() == gen) {
             let bytes = l.memory_bytes();
-            self.lists.lock().unwrap().insert(key, l.clone(), bytes, now);
+            self.lists.lk().insert(key, l.clone(), bytes, now);
         }
-        self.building.lock().unwrap().remove(&key);
+        self.building.lk().remove(&key);
         built.filter(|_| self.gen() == gen)
     }
 
@@ -253,7 +266,7 @@ impl Shared {
             Job::Tile(k) => (k.page as usize, k.gen),
         };
         // Trabajo de una versión de capas anterior: ya no se necesita.
-        if gen != self.gen() {
+        if gen != self.gen() || self.is_failed(page_idx) {
             return;
         }
         let Some(list) = self.list(page_idx, gen) else {
@@ -280,7 +293,10 @@ impl Shared {
                 (z, x, y, TILE.min(pw - x), TILE.min(ph - y))
             }
         };
-        let pix = render::render_tile(&list, &page, zoom, x, y, w, h);
+        let Some(pix) = motor::sync::guard(|| render::render_tile(&list, &page, zoom, x, y, w, h)) else {
+            self.failed.lk().insert(page_idx);
+            return;
+        };
         let px: Vec<u32> = pix
             .data
             .chunks_exact(4)
@@ -288,7 +304,7 @@ impl Shared {
             .collect();
         let bytes = px.len() * 4;
         let bmp = Arc::new(Bitmap { w, h, px, zoom });
-        self.tiles.lock().unwrap().insert(job, bmp, bytes, now);
+        self.tiles.lk().insert(job, bmp, bytes, now);
     }
 }
 
@@ -314,6 +330,7 @@ impl Engine {
             frame: AtomicU64::new(1),
             notify,
             text_sink: Mutex::new(None),
+            failed: Mutex::new(HashSet::new()),
         });
         // Dejamos un núcleo libre para la interfaz.
         let n = std::thread::available_parallelism()
@@ -344,7 +361,7 @@ impl Drop for Engine {
 fn worker(s: Arc<Shared>) {
     loop {
         let job = {
-            let mut q = s.queue.lock().unwrap();
+            let mut q = s.queue.lk();
             loop {
                 if s.stop.load(Ordering::SeqCst) {
                     return;
@@ -355,12 +372,13 @@ fn worker(s: Arc<Shared>) {
                         q.running.insert(j);
                         break j;
                     }
-                    None => q = s.cv.wait(q).unwrap(),
+                    None => q = s.cv.wait(q).unwrap_or_else(|e| e.into_inner()),
                 }
             }
         };
-        s.run(job);
-        s.queue.lock().unwrap().running.remove(&job);
+        // Último seguro: un fallo no debe matar el hilo de trabajo.
+        let _ = motor::sync::guard(|| s.run(job));
+        s.queue.lk().running.remove(&job);
         (s.notify)();
     }
 }
