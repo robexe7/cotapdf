@@ -1,0 +1,47 @@
+# Comprobación automática: en cada cambio subido a GitHub se compila todo y
+# se pasan los tests en un Windows x64 limpio (el PC de la mayoría de los
+# clientes). El ejecutable resultante queda para descargar 14 días.
+#
+# ARM64 (el portátil de desarrollo) se comprueba en local; los equipos de
+# GitHub con Windows ARM no están garantizados en repositorios privados.
+
+name: Comprobar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: comprobar-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-x64:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compilar (todo, también ejemplos y tests)
+        run: cargo build --release --workspace --all-targets
+
+      - name: Tests
+        run: cargo test --release --workspace
+
+      - name: Guardar el ejecutable
+        uses: actions/upload-artifact@v4
+        with:
+          name: cota-windows-x64
+          path: |
+            target/release/visor.exe
+            target/release/motor.exe
+          retention-days: 14
