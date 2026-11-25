@@ -1,0 +1,13 @@
+# Ficheros binarios: Git no debe tocarlos nunca (ni convertir saltos de
+# línea en Windows). Una imagen de referencia sin bytes nulos parecía texto
+# y en el Windows de GitHub se corrompía al descargarla.
+*.pdf   binary
+*.ppm   binary
+*.pbm   binary
+*.pgm   binary
+*.png   binary
+*.otf   binary
+*.ttf   binary
+*.t1    binary
+*.ico   binary
+*.exe   binary
