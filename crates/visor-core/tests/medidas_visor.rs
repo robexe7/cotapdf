@@ -72,9 +72,20 @@ fn medir_en_grupos_calibrar_y_exportar() {
     let m = &v.all_measures()[0].1;
     assert_eq!((m.group.as_str(), m.name.as_str(), m.label.as_str()), ("Cotas", "Fachada", "5,00 m"));
 
+    // Una puerta que en realidad es una ventana: toma el color y el número
+    // de su grupo nuevo.
+    let ventana = v.all_measures()[2].1.id;
+    v.set_measure_meta(0, ventana, Some("Ventanas"), None).unwrap();
+    let all = v.all_measures();
+    let w = all.iter().find(|(_, m)| m.id == ventana).unwrap();
+    assert_eq!((w.1.group.as_str(), w.1.number), ("Ventanas", 1));
+    assert_eq!(w.1.color, visor_core::viewer::group_color("Ventanas"));
+    assert_ne!(w.1.color, all[1].1.color);
+    assert_eq!(visor_core::panel_medidas::describe(&w.1), "Ventanas nº 1");
+
     // Excel.
     let csv = v.measures_csv();
     assert!(csv.contains("1;Cotas;Fachada;Distancia;5,000;m"), "{csv}");
-    assert!(csv.contains("Puertas;2;2;ud"), "{csv}");
+    assert!(csv.contains("Puertas;1;1;ud") && csv.contains("Ventanas;1;1;ud"), "{csv}");
     let _ = std::fs::remove_dir_all(&dir);
 }

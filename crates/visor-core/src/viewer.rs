@@ -1257,7 +1257,9 @@ impl Viewer {
 
     /// Cambia el grupo y/o el nombre de una medida.
     pub fn set_measure_meta(&mut self, page: usize, id: motor::ObjRef, group: Option<&str>, name: Option<&str>) -> motor::Result<()> {
-        let bytes = motor::medidas::set_meta(&self.engine.shared.doc, page, id, group, name)?;
+        // Al cambiar de grupo toma el color del grupo nuevo.
+        let color = group.map(group_color);
+        let bytes = motor::medidas::set_meta(&self.engine.shared.doc, page, id, group, name, color)?;
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 

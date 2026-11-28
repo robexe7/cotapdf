@@ -64,6 +64,19 @@ fn totals_text<'a>(ms: impl IntoIterator<Item = &'a Measure>) -> String {
         .join(" · ")
 }
 
+/// Cómo se llama una medida en la lista: su nombre, o "Puertas nº 3" en un
+/// conteo, o el tipo ("Área").
+pub fn describe(m: &Measure) -> String {
+    if !m.name.is_empty() {
+        m.name.clone()
+    } else if m.kind == Kind::Count {
+        let g = if m.group.is_empty() { "Conteo" } else { m.group.as_str() };
+        format!("{g} nº {}", m.number.max(1))
+    } else {
+        m.kind.label().to_string()
+    }
+}
+
 /// Filas del panel para las medidas `ms` (hoja, medida), solo las de la hoja
 /// `page` si se da. Grupos por orden alfabético; «Sin grupo» al final.
 pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
@@ -92,7 +105,7 @@ pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
         });
         for i in items {
             let (p, m) = &ms[i];
-            let what = if m.name.is_empty() { m.kind.label().to_string() } else { m.name.clone() };
+            let what = describe(m);
             let title = if page.is_some() { what } else { format!("H{} · {what}", p + 1) };
             let value = if m.kind == Kind::Count { "1 ud".to_string() } else { m.label.clone() };
             rows.push(Row::Item { idx: i, title, value, color: rgb(m.color) });
@@ -351,6 +364,7 @@ mod tests {
             ratio: "1:100".into(),
             rect: [0.0; 4],
             ours: true,
+            number: if kind == Kind::Count { 1 } else { 0 },
         }
     }
 
@@ -372,7 +386,7 @@ mod tests {
             })
             .collect();
         assert_eq!(groups, [("Puertas", "2 ud"), ("Solados", "14,50 m²"), ("Sin grupo", "2,50 m")]);
-        assert!(matches!(&rows[1], Row::Item { idx: 3, title, value, .. } if title == "H2 · Conteo" && value == "1 ud"));
+        assert!(matches!(&rows[1], Row::Item { idx: 3, title, value, .. } if title == "H2 · Puertas nº 1" && value == "1 ud"));
         assert!(matches!(&rows[4], Row::Item { title, .. } if title == "H1 · Salón"));
         assert_eq!(rows.last(), Some(&Row::Total { totals: "14,50 m² · 2,50 m · 2 ud".into() }));
         // Solo la hoja 2.

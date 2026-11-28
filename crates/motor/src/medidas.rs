@@ -99,6 +99,8 @@ pub struct Measure {
     pub rect: [f64; 4],
     /// Hecha con este programa (se puede recalcular y reagrupar).
     pub ours: bool,
+    /// Número de un conteo dentro de su grupo (1, 2, 3...); 0 en las demás.
+    pub number: usize,
 }
 
 /// Lo necesario para crear una medida.
@@ -392,6 +394,7 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
             guessed: false,
         };
         let (value, unit, label) = evaluate(kind, &points, &scale);
+        let number = if kind == Kind::Count { our.get_int(b"Numero").unwrap_or(1).max(1) as usize } else { 0 };
         return Some(Measure {
             id,
             kind,
@@ -405,6 +408,7 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
             ratio: scale.ratio,
             rect,
             ours: true,
+            number,
         });
     }
     // Medida estándar de otro programa: /Measure con su factor X.
@@ -439,6 +443,7 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
         ratio: scale.ratio,
         rect,
         ours: false,
+        number: 0,
     })
 }
 
@@ -456,14 +461,32 @@ pub fn list(doc: &Document, page: usize) -> Vec<Measure> {
         .collect()
 }
 
-/// Rehace una medida nuestra con otros datos (escala, grupo, nombre).
-fn rebuild(doc: &Document, up: &mut Update, page: usize, old: &Measure, scale: &Scale, group: &str, name: &str) -> Result<()> {
+/// Datos que se pueden cambiar al rehacer una medida.
+struct Meta<'a> {
+    group: &'a str,
+    name: &'a str,
+    color: [f32; 3],
+    /// Número nuevo de un conteo (al pasar a otro grupo).
+    number: Option<usize>,
+}
+
+/// Rehace una medida nuestra con otros datos (escala, grupo, nombre, color).
+fn rebuild(doc: &Document, up: &mut Update, page: usize, old: &Measure, scale: &Scale, meta: Meta) -> Result<()> {
     let obj = doc.get(old.id)?;
     let od = obj.as_dict().ok_or_else(|| Error::invalid("no es una anotación"))?;
     let our = od.get(KEY).and_then(|o| doc.resolve(o).ok()).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
     let px = our.get(b"Px").and_then(|o| o.as_f64()).unwrap_or(1.0);
-    let number = our.get_int(b"Numero").unwrap_or(1).max(1) as usize;
-    let m = NewMeasure { kind: old.kind, points: &old.points, scale, px, group, name, color: old.color, number };
+    let number = meta.number.unwrap_or_else(|| our.get_int(b"Numero").unwrap_or(1).max(1) as usize);
+    let m = NewMeasure {
+        kind: old.kind,
+        points: &old.points,
+        scale,
+        px,
+        group: meta.group,
+        name: meta.name,
+        color: meta.color,
+        number,
+    };
     let (_, _, text) = evaluate(m.kind, m.points, scale);
     let pg = doc.page(page)?;
     let (c, rect, res) = draw(&m, &text);
@@ -487,13 +510,21 @@ pub fn rescale(doc: &Document, page: usize, scale: &Scale) -> Result<Vec<u8>> {
     let ms: Vec<Measure> = list(doc, page).into_iter().filter(|m| m.kind != Kind::Count).collect();
     let mut up = Update::new(doc);
     for m in &ms {
-        rebuild(doc, &mut up, page, m, scale, &m.group, &m.name)?;
+        rebuild(doc, &mut up, page, m, scale, Meta { group: &m.group, name: &m.name, color: m.color, number: None })?;
     }
     up.apply(doc)
 }
 
-/// Cambia el grupo y/o el nombre de una medida.
-pub fn set_meta(doc: &Document, page: usize, id: ObjRef, group: Option<&str>, name: Option<&str>) -> Result<Vec<u8>> {
+/// Cambia el grupo, el nombre y/o el color de una medida. Un conteo que
+/// pasa a otro grupo toma el siguiente número de ese grupo.
+pub fn set_meta(
+    doc: &Document,
+    page: usize,
+    id: ObjRef,
+    group: Option<&str>,
+    name: Option<&str>,
+    color: Option<[f32; 3]>,
+) -> Result<Vec<u8>> {
     writable(doc)?;
     let m = list(doc, page).into_iter().find(|m| m.id == id).ok_or_else(|| Error::invalid("esa medida no está en la página"))?;
     let obj = doc.get(id)?;
@@ -517,8 +548,11 @@ pub fn set_meta(doc: &Document, page: usize, id: ObjRef, group: Option<&str>, na
             Scale { per_pt, unit: m.unit.trim_end_matches('²').to_string(), ratio: m.ratio.clone(), source: ScaleSource::Pdf, guessed: false }
         }
     };
+    let group = group.unwrap_or(&m.group);
+    let number = (m.kind == Kind::Count && group != m.group).then(|| next_count(doc, page, group));
+    let meta = Meta { group, name: name.unwrap_or(&m.name), color: color.unwrap_or(m.color), number };
     let mut up = Update::new(doc);
-    rebuild(doc, &mut up, page, &m, &scale, group.unwrap_or(&m.group), name.unwrap_or(&m.name))?;
+    rebuild(doc, &mut up, page, &m, &scale, meta)?;
     up.apply(doc)
 }
 

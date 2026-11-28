@@ -29,7 +29,7 @@ use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource};
 use visor_core::motor::medidas::{Kind as MKind, Measure};
 use visor_core::motor::ObjRef;
-use visor_core::panel_medidas::{build_rows, MeasureAction, MeasurePanel, Row as MRow};
+use visor_core::panel_medidas::{build_rows, describe, MeasureAction, MeasurePanel, Row as MRow};
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
@@ -1768,7 +1768,7 @@ impl App {
                 let Some(v) = self.viewer.as_mut() else { return };
                 v.show_rect(page, m.rect);
                 self.annot_sel = v.annotations(page).iter().find(|a| a.id == m.id).cloned().map(|a| (page, a));
-                let what = if m.name.is_empty() { m.kind.label().to_string() } else { m.name.clone() };
+                let what = describe(&m);
                 let value = if m.kind == MKind::Count { String::new() } else { format!(": {}", m.label) };
                 *self.status.lk() = Some(format!("Hoja {} · {what}{value} · Supr la borra", page + 1));
             }

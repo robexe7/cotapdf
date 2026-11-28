@@ -56,6 +56,7 @@ fn tipos_de_medida_y_sus_valores() {
     let d = add(&d, Kind::Count, &[p(500.0, 500.0)], "Puertas", "", medidas::next_count(&d, 0, "Puertas"));
     assert_eq!(medidas::next_count(&d, 0, "Puertas"), 2);
     let d = add(&d, Kind::Count, &[p(520.0, 500.0)], "Puertas", "", 2);
+    assert_eq!(medidas::list(&d, 0).iter().map(|m| m.number).collect::<Vec<_>>(), [0, 0, 0, 1, 2]);
 
     let ms = medidas::list(&d, 0);
     let kinds: Vec<Kind> = ms.iter().map(|m| m.kind).collect();
@@ -105,9 +106,10 @@ fn reagrupar_y_renombrar() {
     let d = Document::from_bytes(pdf()).unwrap();
     let d = add(&d, Kind::Distance, &[p(10.0, 10.0), p(200.0, 10.0)], "", "", 1);
     let id = medidas::list(&d, 0)[0].id;
-    let d = Document::from_bytes(medidas::set_meta(&d, 0, id, Some("Fachada"), Some("Alero")).unwrap()).unwrap();
+    let d = Document::from_bytes(medidas::set_meta(&d, 0, id, Some("Fachada"), Some("Alero"), Some([0.1, 0.2, 0.3])).unwrap()).unwrap();
     let m = &medidas::list(&d, 0)[0];
     assert_eq!((m.group.as_str(), m.name.as_str(), m.id), ("Fachada", "Alero", id));
+    assert_eq!(m.color, [0.1, 0.2, 0.3], "toma el color del grupo nuevo");
     assert!(m.label.ends_with(" m"));
 }
 
@@ -140,7 +142,7 @@ fn lee_medidas_estandar_de_otros_programas() {
     assert_eq!((m.kind, m.ours, m.group.as_str()), (Kind::Distance, false, "Acotaciones"));
     assert!((m.value - 25.0).abs() < 1e-6);
     // Ponerle nombre la convierte en nuestra, con la misma medida.
-    let d = Document::from_bytes(medidas::set_meta(&d, 0, m.id, None, Some("Línea de fachada")).unwrap()).unwrap();
+    let d = Document::from_bytes(medidas::set_meta(&d, 0, m.id, None, Some("Línea de fachada"), None).unwrap()).unwrap();
     let m = &medidas::list(&d, 0)[0];
     assert!(m.ours && (m.value - 25.0).abs() < 1e-6, "{m:?}");
     assert_eq!(m.name, "Línea de fachada");
