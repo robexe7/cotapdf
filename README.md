@@ -107,7 +107,7 @@ usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce
 - Si el PDF está abierto y bloqueado en otro programa, el original no se toca
   y el trabajo queda en `nombre.pdf.guardando` (el aviso dice dónde).
 - Autoguardado de recuperación cada minuto si hay cambios
-  (`%APPDATA%\MotorPDFecuperacion`): si el programa se cierra de golpe, al
+  (`%APPDATA%\MotorPDF\recuperacion`): si el programa se cierra de golpe, al
   volver a abrir el PDF se ofrece recuperar el trabajo (Ctrl+Z vuelve al
   fichero tal como estaba).
 - PDF con firma digital: se pregunta antes de la primera edición.
