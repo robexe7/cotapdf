@@ -671,3 +671,47 @@ pub fn fill(doc: &Document, changes: &[(ObjRef, Value)]) -> Result<Vec<u8>> {
     }
     up.apply(doc)
 }
+
+/// El documento lleva una firma digital (un campo de firma ya firmado, o una
+/// certificación /Perms). Editarlo puede invalidar la firma: hay que avisar.
+pub fn is_signed(doc: &Document) -> bool {
+    let Ok(cat) = doc.catalog() else { return false };
+    let Some(cat) = cat.as_dict() else { return false };
+    if cat.get(b"Perms").and_then(|o| doc.resolve(o).ok()).is_some_and(|p| p.as_dict().is_some_and(|d| !d.is_empty())) {
+        return true;
+    }
+    let Some(fields) = cat
+        .get(b"AcroForm")
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|af| af.as_dict().and_then(|d| d.get(b"Fields")).cloned())
+        .and_then(|f| doc.resolve(&f).ok().and_then(|a| a.as_array().map(|a| a.to_vec())))
+    else {
+        return false;
+    };
+    // Recorrido del árbol de campos (con su tipo heredado), sin bucles.
+    let mut stack: Vec<(Object, bool, u32)> = fields.into_iter().map(|o| (o, false, 0)).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some((o, parent_sig, depth)) = stack.pop() {
+        if depth > 32 {
+            continue;
+        }
+        if let Object::Ref(r) = &o {
+            if !seen.insert(r.num) {
+                continue;
+            }
+        }
+        let Ok(d) = doc.resolve(&o) else { continue };
+        let Some(d) = d.as_dict() else { continue };
+        let is_sig = match d.get_name(b"FT") {
+            Some(ft) => ft == b"Sig",
+            None => parent_sig,
+        };
+        if is_sig && d.get(b"V").and_then(|v| doc.resolve(v).ok()).is_some_and(|v| v.as_dict().is_some()) {
+            return true;
+        }
+        if let Some(kids) = d.get(b"Kids").and_then(|k| doc.resolve(k).ok()).and_then(|k| k.as_array().map(|a| a.to_vec())) {
+            stack.extend(kids.into_iter().map(|k| (k, is_sig, depth + 1)));
+        }
+    }
+    false
+}

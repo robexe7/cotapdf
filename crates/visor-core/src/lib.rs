@@ -6,6 +6,7 @@
 //! 3. repintar cuando el núcleo avise de que hay mosaicos nuevos.
 
 pub mod engine;
+pub mod guardar;
 pub mod layout;
 pub mod text;
 pub mod textedit;

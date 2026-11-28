@@ -98,6 +98,21 @@ usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce
 - Registro de errores en `%APPDATA%\MotorPDF\errores.log` (qué, dónde, con
   qué documento).
 
+## Guardar sin perder nada
+
+- Se escribe a un temporal, se fuerza al disco, se vuelve a leer y se compara
+  byte a byte; solo entonces se sustituye el original de una vez.
+- Copia de seguridad del fichero anterior en `%APPDATA%\MotorPDF\copias`
+  (las 20 más recientes, hasta 2 GB).
+- Si el PDF está abierto y bloqueado en otro programa, el original no se toca
+  y el trabajo queda en `nombre.pdf.guardando` (el aviso dice dónde).
+- Autoguardado de recuperación cada minuto si hay cambios
+  (`%APPDATA%\MotorPDFecuperacion`): si el programa se cierra de golpe, al
+  volver a abrir el PDF se ofrece recuperar el trabajo (Ctrl+Z vuelve al
+  fichero tal como estaba).
+- PDF con firma digital: se pregunta antes de la primera edición.
+- Tests con fallos provocados en cada paso del guardado.
+
 ## Editar sin esperar
 
 El dibujo de la hoja y sus anotaciones se guardan por separado: al anotar,

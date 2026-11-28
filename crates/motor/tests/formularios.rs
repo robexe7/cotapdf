@@ -104,3 +104,34 @@ fn solo_lectura_no_se_cambia() {
     let fs = fields(&d);
     assert!(fill(&d, &[(find(&fs, "expediente").id, Value::Text("x".into()))]).is_err());
 }
+
+#[test]
+fn detecta_pdfs_firmados() {
+    let pdf = |acro: &str| {
+        let objs = [
+            format!("<< /Type /Catalog /Pages 2 0 R {acro} >>"),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".to_string(),
+            "<< /FT /Sig /T (Firma1) /V 5 0 R /Rect [0 0 0 0] >>".to_string(),
+            "<< /Type /Sig /Filter /Adobe.PPKLite /Contents <00> >>".to_string(),
+            "<< /FT /Sig /T (Firma2) /Rect [0 0 0 0] >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        motor::Document::from_bytes(out).unwrap()
+    };
+    assert!(motor::forms::is_signed(&pdf("/AcroForm << /Fields [4 0 R] /SigFlags 3 >>")));
+    // Campo de firma vacío (sin firmar): no cuenta.
+    assert!(!motor::forms::is_signed(&pdf("/AcroForm << /Fields [6 0 R] >>")));
+    assert!(!motor::forms::is_signed(&pdf("")));
+}

@@ -130,6 +130,9 @@ struct App {
     area_pts: Option<(usize, Vec<Pt>)>,
     /// Punto del dibujo al que se ha enganchado el cursor al medir.
     snap: Option<(usize, Snap)>,
+    /// Autoguardado de recuperación: cuándo fue el último y con qué edición.
+    last_autosave: std::time::Instant,
+    autosaved_edits: u64,
     /// Cambiando el tamaño de la anotación seleccionada: tirador y dónde empezó.
     annot_resize: Option<(usize, (f64, f64))>,
     /// Tirador bajo el ratón (para el cursor de redimensionar).
@@ -268,7 +271,24 @@ impl App {
         let opened = visor_core::motor::sync::guard(|| Viewer::open_with_password(&path, password.as_bytes(), notify))
             .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno al abrirlo (anotado en el registro de errores)")));
         match opened {
-            Ok(v) => {
+            Ok(mut v) => {
+                v.set_backup_dir(registro::carpeta().map(|c| c.join("copias")));
+                if v.is_signed() {
+                    v.set_edit_confirm(Box::new(|| {
+                        rfd::MessageDialog::new()
+                            .set_title("PDF firmado")
+                            .set_description(
+                                "Este PDF está firmado digitalmente. Si lo cambias (anotar, medir, rellenar, \
+                                 organizar páginas...), la firma puede dejar de ser válida.\n\n¿Quieres editarlo igualmente?",
+                            )
+                            .set_buttons(rfd::MessageButtons::YesNo)
+                            .show()
+                            == rfd::MessageDialogResult::Yes
+                    }));
+                    *self.status.lk() = Some("Ojo: este PDF está firmado digitalmente; editarlo puede invalidar la firma".into());
+                }
+                self.autosaved_edits = 0;
+                self.last_autosave = std::time::Instant::now();
                 self.path = Some(path.clone());
                 self.editing = None;
                 self.layers = group_layers(&v.layers());
@@ -277,6 +297,7 @@ impl App {
                 self.panel.reset_scroll();
                 self.viewer = Some(v);
                 self.error = None;
+                self.offer_recovery(&path);
             }
             Err(visor_core::motor::Error::Password) => {
                 self.error = Some(if password.is_empty() {
@@ -1365,8 +1386,71 @@ impl App {
             return;
         }
         let msg = match v.save_to(&path) {
-            Ok(()) => format!("Guardado en {}", path.display()),
+            Ok(()) => {
+                if let Some(dir) = recovery_dir() {
+                    visor_core::guardar::borrar_recuperacion(&dir, &path);
+                }
+                match v.last_backup() {
+                    Some(_) => format!("Guardado en {} (copia de seguridad del anterior en la carpeta de copias)", path.display()),
+                    None => format!("Guardado en {}", path.display()),
+                }
+            }
             Err(e) => format!("No se pudo guardar: {e}"),
+        };
+        *self.status.lk() = Some(msg);
+    }
+
+    /// Copia de recuperación del trabajo sin guardar, cada minuto como mucho
+    /// y solo si hay cambios nuevos (en segundo plano).
+    fn autosave_tick(&mut self) {
+        let (Some(v), Some(path), Some(dir)) = (self.viewer.as_ref(), self.path.clone(), recovery_dir()) else {
+            return;
+        };
+        if !v.is_dirty() || v.edit_count() == self.autosaved_edits || self.last_autosave.elapsed() < std::time::Duration::from_secs(60) {
+            return;
+        }
+        self.autosaved_edits = v.edit_count();
+        self.last_autosave = std::time::Instant::now();
+        let data = v.document_data().to_vec();
+        std::thread::spawn(move || {
+            if let Err(e) = visor_core::guardar::guardar_recuperacion(&dir, &path, &data) {
+                registro::anotar(&format!("no se pudo autoguardar {}: {e}", path.display()));
+            }
+        });
+    }
+
+    /// Al abrir: si quedó trabajo sin guardar de una sesión que se cerró de
+    /// golpe, se ofrece recuperarlo.
+    fn offer_recovery(&mut self, path: &std::path::Path) {
+        let Some(dir) = recovery_dir() else { return };
+        let Some((rec, cuando)) = visor_core::guardar::recuperacion_pendiente(&dir, path) else { return };
+        let hace = cuando.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
+        let cuando = match hace {
+            0 => "hace un momento".to_string(),
+            1 => "hace 1 minuto".to_string(),
+            m if m < 120 => format!("hace {m} minutos"),
+            m if m < 48 * 60 => format!("hace {} horas", m / 60),
+            m => format!("hace {} días", m / (24 * 60)),
+        };
+        let r = rfd::MessageDialog::new()
+            .set_title("Recuperar cambios")
+            .set_description(format!(
+                "Este documento tiene cambios sin guardar de una sesión que se cerró de forma inesperada \
+                 (copia de {cuando}).\n\n¿Quieres recuperarlos?"
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if r != rfd::MessageDialogResult::Yes {
+            visor_core::guardar::borrar_recuperacion(&dir, path);
+            return;
+        }
+        let msg = match (std::fs::read(&rec), self.viewer.as_mut()) {
+            (Ok(bytes), Some(v)) => match v.load_recovered(bytes) {
+                Ok(()) => "Cambios recuperados: revísalos y guarda (Ctrl+S). Ctrl+Z vuelve al fichero tal como estaba".to_string(),
+                Err(e) => format!("No se pudieron recuperar los cambios: {e}"),
+            },
+            (Err(e), _) => format!("No se pudo leer la copia de recuperación: {e}"),
+            _ => return,
         };
         *self.status.lk() = Some(msg);
     }
@@ -1390,6 +1474,10 @@ impl App {
         }
         let msg = match v.save_to(&out) {
             Ok(()) => {
+                if let (Some(dir), Some(old)) = (recovery_dir(), current.as_ref()) {
+                    visor_core::guardar::borrar_recuperacion(&dir, old);
+                }
+                registro::documento(Some(&out));
                 self.path = Some(out.clone());
                 format!("Guardado como {}", out.display())
             }
@@ -1414,7 +1502,12 @@ impl App {
                 self.save();
                 !self.viewer.as_ref().is_some_and(|v| v.is_dirty())
             }
-            rfd::MessageDialogResult::No => true,
+            rfd::MessageDialogResult::No => {
+                if let (Some(dir), Some(p)) = (recovery_dir(), self.path.as_ref()) {
+                    visor_core::guardar::borrar_recuperacion(&dir, p);
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -1476,6 +1569,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
         self.wake_pending.store(false, Ordering::Release);
+        self.autosave_tick();
         self.redraw();
     }
 
@@ -1487,6 +1581,9 @@ impl ApplicationHandler<Wake> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let ok = visor_core::motor::sync::guard(|| self.window_event_inner(el, id, event)).is_some();
+        if ok {
+            self.autosave_tick();
+        }
         if !ok {
             // Lo que se estaba haciendo se suelta; el documento sigue abierto.
             self.dragging = false;
@@ -2721,9 +2818,20 @@ fn main() {
         cursor_cross: false,
         area_pts: None,
         snap: None,
+        last_autosave: std::time::Instant::now(),
+        autosaved_edits: 0,
         annot_resize: None,
         cursor_handle: None,
     };
+    {
+        let proxy = app.proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            if proxy.send_event(Wake).is_err() {
+                break;
+            }
+        });
+    }
     let _ = event_loop.run_app(&mut app);
 }
 
@@ -2797,4 +2905,9 @@ fn ctrl_edit_key(key: &Key<&str>) -> bool {
         Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Backspace | NamedKey::Delete | NamedKey::Home | NamedKey::End)
             | Key::Character("v" | "V" | "a" | "A" | "c" | "C" | "x" | "X")
     )
+}
+
+/// Carpeta de las copias de recuperación (trabajo sin guardar).
+fn recovery_dir() -> Option<PathBuf> {
+    registro::carpeta().map(|c| c.join("recuperacion"))
 }

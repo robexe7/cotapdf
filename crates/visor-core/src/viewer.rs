@@ -81,6 +81,16 @@ pub struct Viewer {
     measuring: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
     /// Identidad de las páginas (para saber si el análisis sigue valiendo).
     page_ids: Vec<motor::ObjRef>,
+    /// Carpeta de copias de seguridad al guardar (None: sin copias).
+    backup_dir: Option<std::path::PathBuf>,
+    /// Copia de seguridad del último guardado.
+    last_backup: Option<std::path::PathBuf>,
+    /// Ediciones hechas (cambia con cada edición y cada deshacer).
+    edits: u64,
+    /// El PDF lleva firma digital: antes de la primera edición se pregunta.
+    signed: bool,
+    edit_ok: bool,
+    confirm_edit: Option<Box<dyn FnMut() -> bool>>,
 }
 
 /// Lo que se sabe de una hoja para medir en ella.
@@ -194,6 +204,12 @@ impl Viewer {
             measures: Default::default(),
             measuring: Default::default(),
             page_ids: Vec::new(),
+            backup_dir: None,
+            last_backup: None,
+            edits: 0,
+            signed: false,
+            edit_ok: false,
+            confirm_edit: None,
         }
         .with_fields())
     }
@@ -526,6 +542,7 @@ impl Viewer {
     }
 
     fn with_fields(mut self) -> Viewer {
+        self.signed = motor::forms::is_signed(&self.engine.shared.doc);
         self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
         let d = &self.engine.shared.doc;
@@ -690,6 +707,7 @@ impl Viewer {
             UndoData::Full(b) => b.as_ref().clone(),
         };
         self.replace_document(bytes, prev.scope)?;
+        self.edits += 1;
         self.dirty = !self.history.is_empty();
         Ok(())
     }
@@ -711,6 +729,44 @@ impl Viewer {
                 (i, (x0, y0, x0 + pw * z, y0 + ph * z))
             })
             .collect()
+    }
+
+    /// El PDF lleva firma digital.
+    pub fn is_signed(&self) -> bool {
+        self.signed
+    }
+
+    /// Qué preguntar antes de la primera edición de un PDF firmado (true =
+    /// seguir editando).
+    pub fn set_edit_confirm(&mut self, f: Box<dyn FnMut() -> bool>) {
+        self.confirm_edit = Some(f);
+    }
+
+    /// Dónde guardar las copias de seguridad al sobrescribir un PDF.
+    pub fn set_backup_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.backup_dir = dir;
+    }
+
+    /// Copia de seguridad que dejó el último guardado (si la hubo).
+    pub fn last_backup(&self) -> Option<&Path> {
+        self.last_backup.as_deref()
+    }
+
+    /// Número de ediciones (para saber si hay algo nuevo que autoguardar).
+    pub fn edit_count(&self) -> u64 {
+        self.edits
+    }
+
+    /// El documento tal como está ahora (para autoguardarlo).
+    pub fn document_data(&self) -> &[u8] {
+        self.engine.shared.doc.data()
+    }
+
+    /// Carga una versión recuperada del documento (trabajo sin guardar de
+    /// una sesión que se cerró de golpe). Queda como cambio sin guardar y se
+    /// puede deshacer para volver al fichero tal como estaba.
+    pub fn load_recovered(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
+        self.apply_bytes(bytes, Scope::All)
     }
 
     /// Memoria que ocupa el historial de deshacer (solo las copias completas;
@@ -737,13 +793,11 @@ impl Viewer {
     /// Guarda el documento (con sus cambios) en `path`, de forma segura:
     /// primero en un fichero temporal y después se sustituye el original.
     pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {
+        // Disco forzado, comprobación, copia de seguridad y sustitución de una
+        // vez (ver guardar.rs): pase lo que pase, no se pierde nada.
         let data = self.engine.shared.doc.data();
-        let tmp = path.with_extension("pdf.guardando");
-        std::fs::write(&tmp, data)?;
-        if let Err(e) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(e);
-        }
+        let r = crate::guardar::guardar(path, data, self.backup_dir.as_deref())?;
+        self.last_backup = r.copia;
         self.dirty = false;
         // Si se ha guardado con otro nombre, a partir de ahora es ese.
         if let Some(n) = path.file_name() {
@@ -822,6 +876,14 @@ impl Viewer {
     /// Sustituye el documento por una versión modificada (con deshacer).
     /// `scope` = qué ha tocado la edición (para conservar lo demás).
     fn apply_bytes(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
+        // PDF firmado: la primera edición se confirma (puede invalidar la firma).
+        if self.signed && !self.edit_ok {
+            let ok = self.confirm_edit.as_mut().map(|f| f()).unwrap_or(true);
+            if !ok {
+                return Err(motor::Error::invalid("cancelado (el PDF está firmado digitalmente)"));
+            }
+            self.edit_ok = true;
+        }
         let old = self.engine.shared.doc.data();
         // Lo normal: la edición solo añadió al final; deshacer = recortar.
         let data = if bytes.len() > old.len() && bytes[..old.len()] == *old {
@@ -830,6 +892,7 @@ impl Viewer {
             UndoData::Full(Arc::new(old.to_vec()))
         };
         self.replace_document(bytes, scope.clone())?;
+        self.edits += 1;
         self.history.push(Undo { data, scope });
         if self.history.len() > UNDO_LEVELS {
             self.history.remove(0);
