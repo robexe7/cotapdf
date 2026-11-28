@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod guardar;
 pub mod layout;
+pub mod panel_medidas;
 pub mod text;
 pub mod textedit;
 pub mod viewer;

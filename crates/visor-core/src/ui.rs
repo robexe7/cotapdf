@@ -1087,8 +1087,7 @@ pub enum Tool {
     Arrow,
     Cover,
     Measure,
-    Area,
-    Calibrate,
+    MeasureList,
     Search,
     Layers,
 }
@@ -1115,10 +1114,9 @@ impl Tool {
             Tool::Ellipse => "Elipse: arrastra sobre la página",
             Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
             Tool::Cover => "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF",
-            Tool::Measure => "Medir distancia: arrastra entre dos puntos",
-            Tool::Area => "Medir área: clic en cada esquina e Intro para cerrar",
-            Tool::Calibrate => "Calibrar la escala: traza una medida conocida",
+            Tool::Measure => "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala",
             Tool::Search => "Buscar (Ctrl+F)",
+            Tool::MeasureList => "Lista de medidas: grupos, totales y exportar a Excel (M)",
             Tool::Layers => "Capas (L)",
         }
     }
@@ -1135,6 +1133,8 @@ pub struct ToolbarState {
     pub has_layers: bool,
     pub thumbs_on: bool,
     pub layers_on: bool,
+    /// Panel de la lista de medidas abierto.
+    pub measures_on: bool,
     pub search_on: bool,
     /// Número de página que se está escribiendo (si se está escribiendo).
     pub goto: Option<String>,
@@ -1159,6 +1159,11 @@ impl Toolbar {
             .iter()
             .find(|(_, r, on)| *on && x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
             .map(|(t, _, _)| *t)
+    }
+
+    /// Dónde quedó un botón (para abrir su desplegable debajo).
+    pub fn rect_of(&self, t: Tool) -> Option<IRect> {
+        self.items.iter().find(|(x, _, _)| *x == t).map(|(_, r, _)| *r)
     }
 
     fn item_at(&self, x: f64, y: f64) -> Option<&(Tool, IRect, bool)> {
@@ -1374,21 +1379,12 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             cv.poly(&[(cx - s + t, cy), (cx - s * 0.5, cy - s * 0.3), (cx - s * 0.5, cy + s * 0.3)], c);
             cv.poly(&[(cx + s - t, cy), (cx + s * 0.5, cy - s * 0.3), (cx + s * 0.5, cy + s * 0.3)], c);
         }
-        Tool::Area => {
-            let outer = [(cx - s * 0.9, cy + s * 0.8), (cx - s * 0.6, cy - s * 0.8), (cx + s * 0.9, cy - s * 0.5), (cx + s * 0.6, cy + s * 0.8)];
-            cv.poly(&outer, c);
-            let k = 0.55;
-            let inner: Vec<(f32, f32)> = outer.iter().map(|&(x, y)| (cx + (x - cx) * k, cy + (y - cy) * k)).collect();
-            cv.poly(&inner, BAR);
-            cv.fill((cx - t * 0.8) as i32, (cy - t * 0.8) as i32, (cx + t * 0.8) as i32, (cy + t * 0.8) as i32, c);
-        }
-        Tool::Calibrate => {
-            // Regla con marcas.
-            frame(cv, cx - s, cy - s * 0.4, cx + s, cy + s * 0.4, t, c);
-            for i in 1..5 {
-                let x = cx - s + i as f32 * s * 0.4;
-                let len = if i % 2 == 0 { 0.45 } else { 0.25 };
-                cv.fill(x as i32, (cy - s * 0.4) as i32, (x + t).ceil() as i32, (cy - s * 0.4 + s * len) as i32, c);
+        Tool::MeasureList => {
+            // Lista: viñetas y renglones.
+            for k in [-1.0f32, 0.0, 1.0] {
+                let y = cy + k * s * 0.6;
+                cv.fill((cx - s) as i32, (y - t * 0.7) as i32, (cx - s + t * 1.6).ceil() as i32, (y + t * 0.9).ceil() as i32, c);
+                cv.fill((cx - s * 0.45) as i32, (y - t / 2.0) as i32, (cx + s) as i32, (y + t / 2.0).ceil() as i32, c);
             }
         }
         Tool::PageField => {}
@@ -1485,9 +1481,9 @@ pub fn draw_toolbar(
     push(&mut x, Tool::Arrow, d, bw);
     push(&mut x, Tool::Cover, d, bw);
     sep(&mut x, cv);
-    push(&mut x, Tool::Measure, d, bw);
-    push(&mut x, Tool::Area, d, bw);
-    push(&mut x, Tool::Calibrate, d, bw);
+    // Medir con su desplegable (▾).
+    push(&mut x, Tool::Measure, d, bw + (10.0 * scale) as i32);
+    push(&mut x, Tool::MeasureList, d, bw);
     // A la derecha: buscar y capas.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
@@ -1505,6 +1501,7 @@ pub fn draw_toolbar(
         let active = match t {
             Tool::Thumbs => st.thumbs_on,
             Tool::Layers => st.layers_on,
+            Tool::MeasureList => st.measures_on,
             Tool::Search => st.search_on,
             _ => st.placing == Some(*t),
         };
@@ -1548,7 +1545,13 @@ pub fn draw_toolbar(
         } else {
             TEXT
         };
-        let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+        let (mut cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
+        if *t == Tool::Measure {
+            // Flechita del desplegable a la derecha.
+            cx -= 5.0 * scale;
+            let (ax, ay, k) = (r.2 as f32 - 8.0 * scale, cy + 1.0 * scale, 3.2 * scale);
+            cv.poly(&[(ax - k, ay - k * 0.6), (ax + k, ay - k * 0.6), (ax, ay + k * 0.6)], col);
+        }
         icon(cv, *t, cx, cy, s, col);
         if *t == Tool::Save && st.dirty {
             // Punto de "cambios sin guardar".

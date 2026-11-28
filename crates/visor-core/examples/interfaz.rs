@@ -77,6 +77,7 @@ fn main() {
         has_layers: false,
         thumbs_on: true,
         layers_on: false,
+        measures_on: false,
         search_on: false,
         goto: None,
         placing: Some(visor_core::ui::Tool::Measure),

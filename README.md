@@ -80,10 +80,16 @@ botón Tapar (rectángulo blanco sin borde: tapa a la vista, pero lo de debajo s
 clic en una anotación para seleccionarla, arrastrar para moverla, Supr para
 borrarla, «Comentario» para escribirle una nota; al pasar el ratón por una
 nota se ve su texto ·
-medir: botón Medir (arrastrar entre dos puntos), Área (clic en cada esquina;
-Intro o clic en la primera cierra, Retroceso quita la última, Esc descarta) y
-Calibrar (trazar una medida conocida y escribir cuánto mide); la medida se
-ve en directo junto al cursor; arriba a la izquierda, la escala que se está
+medir: botón **Medir ▾** con Distancia (arrastrar entre dos puntos), Longitud
+con tramos (clic en cada punto; Intro o clic otra vez en el último termina),
+Área y Perímetro (clic en cada esquina; Intro o clic en la primera cierra),
+Contar elementos (un clic en cada uno: círculos numerados), Calibrar (trazar
+una medida conocida y escribir cuánto mide) y el **grupo** de las medidas
+nuevas («Solados», «Puertas»...: cada grupo con su color); Retroceso quita el
+último punto y Esc descarta; la medida se ve en directo junto al cursor;
+botón **Lista de medidas** (o tecla M): todas las medidas por grupos con sus
+totales (de la hoja o de todo el documento), clic para ir a una, «···» para
+cambiarle el nombre o el grupo, y **Exportar a Excel (CSV)**; arriba a la izquierda, la escala que se está
 usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
 △ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
 
@@ -212,7 +218,12 @@ fichero de cero (test `edicion_rapida`).
       guarda en el PDF. **Imán**: el cursor se engancha a extremos, cruces,
       puntos medios y líneas del dibujo (rejilla espacial: microsegundos con
       más de un millón de trazos); Mayús mide a 0/45/90°; Alt suelta el imán.
-      Cotas y áreas con su medida escrita, que Acrobat reconoce como medidas.
+      **Medidas como datos**: distancia, longitud con tramos, área,
+      perímetro y conteo, con grupo, nombre y escala guardados en el PDF;
+      siguen siendo medidas estándar que Acrobat reconoce, y también se leen
+      las que hacen otros programas. Calibrar una hoja recalcula lo ya
+      medido en ella (un solo Ctrl+Z lo deshace). Totales por grupo, hoja y
+      documento, y CSV para el Excel en español (punto y coma, coma decimal).
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
       elegir colores y grosores.

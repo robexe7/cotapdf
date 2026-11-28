@@ -87,6 +87,9 @@ pub struct Viewer {
     last_backup: Option<std::path::PathBuf>,
     /// Ediciones hechas (cambia con cada edición y cada deshacer).
     edits: u64,
+    /// Grupo de las medidas nuevas y caché de la lista de medidas.
+    measure_group: String,
+    measure_cache: std::sync::Mutex<Option<(u64, Arc<Vec<(usize, motor::medidas::Measure)>>)>>,
     /// El PDF lleva firma digital: antes de la primera edición se pregunta.
     signed: bool,
     edit_ok: bool,
@@ -115,6 +118,27 @@ enum UndoData {
 struct Undo {
     data: UndoData,
     scope: Scope,
+}
+
+/// Color de un grupo de medidas (siempre el mismo para el mismo nombre).
+pub fn group_color(group: &str) -> [f32; 3] {
+    const PALETTE: [[f32; 3]; 10] = [
+        [0.85, 0.15, 0.15],
+        [0.10, 0.55, 0.20],
+        [0.55, 0.20, 0.70],
+        [0.90, 0.45, 0.00],
+        [0.00, 0.55, 0.60],
+        [0.75, 0.10, 0.50],
+        [0.45, 0.35, 0.10],
+        [0.20, 0.30, 0.80],
+        [0.40, 0.55, 0.00],
+        [0.60, 0.25, 0.25],
+    ];
+    if group.trim().is_empty() {
+        return motor::measure::MEASURE_RGB;
+    }
+    let h = group.trim().to_lowercase().bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
+    PALETTE[h as usize % PALETTE.len()]
 }
 
 /// Tinte de los campos rellenables (como hace Acrobat).
@@ -207,6 +231,8 @@ impl Viewer {
             backup_dir: None,
             last_backup: None,
             edits: 0,
+            measure_group: String::new(),
+            measure_cache: Default::default(),
             signed: false,
             edit_ok: false,
             confirm_edit: None,
@@ -1149,6 +1175,14 @@ impl Viewer {
             Calibration::Ratio(n) => Scale::ratio(n),
         };
         let bytes = motor::measure::set_page_scale(&self.engine.shared.doc, page, &s)?;
+        // Las medidas ya hechas en la hoja se recalculan con la nueva escala
+        // (en la misma edición: un solo deshacer lo devuelve todo).
+        let doc = Document::from_bytes(bytes)?;
+        let bytes = if motor::medidas::list(&doc, page).iter().any(|m| m.kind != motor::medidas::Kind::Count) {
+            motor::medidas::rescale(&doc, page, &s)?
+        } else {
+            doc.data().to_vec()
+        };
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
         Ok(s)
     }
@@ -1165,20 +1199,80 @@ impl Viewer {
 
     /// Cota entre dos puntos de la página. `px` = puntos por píxel de pantalla.
     pub fn add_distance(&mut self, page: usize, a: Pt, b: Pt, px: f64) -> motor::Result<String> {
-        let s = self.measure_scale(page, a);
-        let label = s.fmt_distance(((b.x - a.x) as f64).hypot((b.y - a.y) as f64));
-        let bytes = motor::measure::add_distance(&self.engine.shared.doc, page, a, b, &s, px)?;
-        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
-        Ok(label)
+        self.add_measure(page, motor::medidas::Kind::Distance, &[a, b], px)
     }
 
     /// Área de un polígono de la página.
     pub fn add_area(&mut self, page: usize, pts: &[Pt], px: f64) -> motor::Result<String> {
-        let s = self.measure_scale(page, pts[0]);
-        let label = s.fmt_area(motor::measure::polygon_area(pts));
-        let bytes = motor::measure::add_area(&self.engine.shared.doc, page, pts, &s, px)?;
+        self.add_measure(page, motor::medidas::Kind::Area, pts, px)
+    }
+
+    /// Añade una medida del tipo `kind` en el grupo actual, con la escala de
+    /// la zona. Devuelve el texto de la medida ("3,45 m", "Puertas: 4"...).
+    pub fn add_measure(&mut self, page: usize, kind: motor::medidas::Kind, pts: &[Pt], px: f64) -> motor::Result<String> {
+        use motor::medidas::{Kind, NewMeasure};
+        let first = *pts.first().ok_or_else(|| motor::Error::invalid("faltan puntos"))?;
+        let s = self.measure_scale(page, first);
+        let doc = &self.engine.shared.doc;
+        let number = if kind == Kind::Count { motor::medidas::next_count(doc, page, &self.measure_group) } else { 1 };
+        let group = self.measure_group.clone();
+        let m = NewMeasure { kind, points: pts, scale: &s, px, group: &group, name: "", color: group_color(&group), number };
+        let bytes = motor::medidas::add(doc, page, &m)?;
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
-        Ok(label)
+        let (_, _, label) = motor::medidas::evaluate(kind, pts, &s);
+        Ok(match kind {
+            Kind::Count if group.is_empty() => format!("Conteo: {number}"),
+            Kind::Count => format!("{group}: {number}"),
+            _ => label,
+        })
+    }
+
+    /// Grupo en el que se guardan las medidas nuevas ("Solados", "Muros"...).
+    pub fn measure_group(&self) -> &str {
+        &self.measure_group
+    }
+
+    pub fn set_measure_group(&mut self, g: &str) {
+        self.measure_group = g.trim().to_string();
+    }
+
+    /// Todas las medidas del documento (hoja, medida). Se calcula una vez por
+    /// versión del documento.
+    pub fn all_measures(&self) -> Arc<Vec<(usize, motor::medidas::Measure)>> {
+        let mut c = self.measure_cache.lk();
+        if let Some((v, list)) = c.as_ref() {
+            if *v == self.edits {
+                return list.clone();
+            }
+        }
+        let doc = &self.engine.shared.doc;
+        let list: Vec<(usize, motor::medidas::Measure)> = (0..doc.page_count())
+            .filter(|&p| doc.page(p).ok().is_some_and(|pg| pg.dict.get(b"Annots").is_some()))
+            .flat_map(|p| motor::medidas::list(doc, p).into_iter().map(move |m| (p, m)))
+            .collect();
+        let list = Arc::new(list);
+        *c = Some((self.edits, list.clone()));
+        list
+    }
+
+    /// Cambia el grupo y/o el nombre de una medida.
+    pub fn set_measure_meta(&mut self, page: usize, id: motor::ObjRef, group: Option<&str>, name: Option<&str>) -> motor::Result<()> {
+        let bytes = motor::medidas::set_meta(&self.engine.shared.doc, page, id, group, name)?;
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))
+    }
+
+    /// CSV de todas las medidas (para Excel en español).
+    pub fn measures_csv(&self) -> String {
+        motor::medidas::csv(&self.all_measures())
+    }
+
+    /// Lleva la vista a una caja de una página (para ir a una medida de la lista).
+    pub fn show_rect(&mut self, page: usize, r: [f64; 4]) {
+        self.goto_page(page);
+        if let Some(b) = self.page_rect_box(page, r) {
+            let (cx, cy) = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
+            self.scroll_by(cx - self.w as f64 / 2.0, cy - self.h as f64 / 2.0);
+        }
     }
 
     /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.

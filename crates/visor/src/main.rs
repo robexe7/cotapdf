@@ -27,6 +27,9 @@ use visor_core::ui::{
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource};
+use visor_core::motor::medidas::{Kind as MKind, Measure};
+use visor_core::motor::ObjRef;
+use visor_core::panel_medidas::{build_rows, MeasureAction, MeasurePanel, Row as MRow};
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
@@ -99,6 +102,15 @@ struct App {
     field_edit: Option<(usize, usize, TextEdit)>,
     /// Desplegable abierto de un campo: (campo, menú).
     field_menu: Option<(usize, Menu)>,
+    /// Desplegable «Medir ▾» abierto.
+    measure_menu: Option<Menu>,
+    /// Escribiendo el grupo de las medidas nuevas, o el nombre o el grupo
+    /// de una medida de la lista.
+    group_input: Option<(MInput, TextEdit)>,
+    /// Panel «Medidas» (a la derecha, en lugar del de capas).
+    mpanel: MeasurePanel,
+    /// Opciones de una medida de la lista: (hoja, medida, menú).
+    measure_edit: Option<(usize, ObjRef, Menu)>,
     /// Colocando algo en la página con el próximo clic.
     place: Option<Place>,
     /// Escribiendo texto libre: (página, punto PDF, punto en pantalla, texto).
@@ -185,9 +197,24 @@ enum Place {
     Pen,
     Shape(Shape),
     Cover,
+    /// Distancia entre dos puntos (arrastrando).
     Measure,
-    Area,
+    /// Medida de varios puntos con clics: tramos, área o perímetro.
+    Path(MKind),
+    /// Contar elementos: un clic en cada uno.
+    Count,
     Calibrate,
+}
+
+/// Qué se escribe en la barra de medidas.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MInput {
+    /// Grupo de las medidas nuevas.
+    Group,
+    /// Nombre de una medida.
+    Name(usize, ObjRef),
+    /// Grupo de una medida.
+    Regroup(usize, ObjRef),
 }
 
 /// Ancho con que se coloca la firma, en puntos.
@@ -295,6 +322,8 @@ impl App {
                 // Los documentos con capas (planos) abren con el panel a la vista.
                 self.panel.open = !self.layers.is_empty();
                 self.panel.reset_scroll();
+                self.mpanel.reset_scroll();
+                self.measure_edit = None;
                 self.viewer = Some(v);
                 self.error = None;
                 self.offer_recovery(&path);
@@ -368,7 +397,7 @@ impl App {
         } else {
             0
         };
-        let pw = self.panel.width(scale).min(w / 2);
+        let pw = if self.mpanel.open { self.mpanel.width(scale) } else { self.panel.width(scale) }.min(w / 2);
         Zones {
             left,
             top,
@@ -398,7 +427,7 @@ impl App {
 
     /// ¿Está el ratón sobre el panel de capas?
     fn over_panel(&self) -> bool {
-        self.panel.open && self.mouse.x >= self.view_width() && self.mouse.y >= self.zones().top as f64
+        (self.panel.open || self.mpanel.open) && self.mouse.x >= self.view_width() && self.mouse.y >= self.zones().top as f64
     }
 
     fn over_thumbs(&self) -> bool {
@@ -417,7 +446,7 @@ impl App {
     fn toggle_place(&mut self, p: Place, msg: &str) {
         self.annot_sel = None;
         self.area_pts = None;
-        if matches!(p, Place::Measure | Place::Area | Place::Calibrate) {
+        if matches!(p, Place::Measure | Place::Path(_) | Place::Calibrate) {
             if let Some(v) = self.viewer.as_ref() {
                 let c = v.current_page();
                 for pg in [c, c + 1, c.saturating_sub(1)] {
@@ -438,14 +467,120 @@ impl App {
 
     /// Herramienta de medir activa.
     fn measuring(&self) -> bool {
-        matches!(self.place, Some(Place::Measure | Place::Area | Place::Calibrate))
+        matches!(self.place, Some(Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate))
+    }
+
+    /// Opciones del desplegable «Medir ▾».
+    fn measure_menu_items(&self) -> (Vec<String>, Option<usize>) {
+        let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
+        let items = vec![
+            "Distancia  (arrastra entre dos puntos)".to_string(),
+            "Longitud con tramos  (clic en cada punto)".to_string(),
+            "Área  (clic en cada esquina)".to_string(),
+            "Perímetro  (clic en cada esquina)".to_string(),
+            "Contar elementos  (clic en cada uno)".to_string(),
+            "Calibrar la escala de la hoja".to_string(),
+            if group.is_empty() { "Grupo de las medidas: ninguno…".to_string() } else { format!("Grupo de las medidas: {group}…") },
+            if self.mpanel.open { "Ocultar la lista de medidas".to_string() } else { "Lista de medidas y totales (M)".to_string() },
+        ];
+        let sel = match self.place {
+            Some(Place::Measure) => Some(0),
+            Some(Place::Path(MKind::Polyline)) => Some(1),
+            Some(Place::Path(MKind::Area)) => Some(2),
+            Some(Place::Path(MKind::Perimeter)) => Some(3),
+            Some(Place::Count) => Some(4),
+            Some(Place::Calibrate) => Some(5),
+            _ => None,
+        };
+        (items, sel)
+    }
+
+    /// Abre (o cierra) el desplegable «Medir ▾» bajo su botón.
+    fn open_measure_menu(&mut self) {
+        if self.measure_menu.take().is_some() {
+            return;
+        }
+        let z = self.zones();
+        let scale = self.scale();
+        let Some(r) = self.toolbar.as_ref().and_then(|tb| tb.rect_of(Tool::Measure)) else { return };
+        let (l, t) = (z.left as f64, z.top as f64);
+        let anchor = (r.0 as f64 - l, r.1 as f64 - t, r.2 as f64 - l, r.3 as f64 - t);
+        let (items, sel) = self.measure_menu_items();
+        if let Some(text) = self.ui_text.as_ref() {
+            self.measure_menu = Some(Menu::layout(text, items, anchor, (z.vw as i32, z.vh as i32), sel, scale));
+        }
+    }
+
+    /// Elige una opción del desplegable «Medir ▾».
+    fn measure_menu_pick(&mut self, i: usize) {
+        let hint = self.scale_hint();
+        match i {
+            0 => self.toggle_place(Place::Measure, &format!("Arrastra entre dos puntos para medir · {hint} · Esc para terminar")),
+            1 => self.toggle_place(
+                Place::Path(MKind::Polyline),
+                &format!("Clic en cada punto; Intro o clic otra vez en el último para terminar · {hint}"),
+            ),
+            2 => self.toggle_place(
+                Place::Path(MKind::Area),
+                &format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}"),
+            ),
+            3 => self.toggle_place(
+                Place::Path(MKind::Perimeter),
+                &format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}"),
+            ),
+            4 => {
+                let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
+                let msg = if group.is_empty() {
+                    "Clic en cada elemento para contarlo · Consejo: pon un grupo («Puertas», «Enchufes»...) para contar cada cosa aparte".to_string()
+                } else {
+                    format!("Contando «{group}»: clic en cada uno · Ctrl+Z deshace · Esc para terminar")
+                };
+                self.toggle_place(Place::Count, &msg)
+            }
+            5 => self.toggle_place(
+                Place::Calibrate,
+                "Traza una línea sobre una medida conocida (una cota, una puerta...) y escribe cuánto mide",
+            ),
+            6 => {
+                let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
+                let mut te = TextEdit::new(group);
+                te.select_all();
+                self.group_input = Some((MInput::Group, te));
+                self.search_open = false;
+            }
+            7 => self.toggle_measures(),
+            _ => {}
+        }
+    }
+
+    /// Nombre del modo de medir activo (para la etiqueta de arriba).
+    fn measure_mode(&self) -> &'static str {
+        match self.place {
+            Some(Place::Measure) => "Distancia",
+            Some(Place::Path(k)) => k.label(),
+            Some(Place::Count) => "Contar",
+            Some(Place::Calibrate) => "Calibrar",
+            _ => "Medir",
+        }
+    }
+
+    /// Cuenta un elemento en (lx, ly).
+    fn add_count(&mut self, lx: f64, ly: f64) {
+        let px = self.scale() as f64;
+        let Some(v) = self.viewer.as_mut() else { return };
+        let Some((page, p)) = v.page_point(lx, ly) else { return };
+        let msg = match v.add_measure(page, MKind::Count, &[p], px / v.zoom()) {
+            Ok(l) => format!("{l} · Ctrl+Z deshace · Esc para terminar"),
+            Err(e) => format!("No se pudo contar: {e}"),
+        };
+        *self.status.lk() = Some(msg);
     }
 
     /// Busca a qué engancharse bajo el ratón (si se está midiendo; Alt lo evita).
     fn update_snap(&mut self) -> bool {
         let before = self.snap.map(|(p, s)| (p, s.pt, s.kind));
         self.snap = None;
-        if self.measuring() && !self.mods.alt_key() && !self.mods.shift_key() {
+        if self.measuring() && self.place != Some(Place::Count) && !self.mods.alt_key() && !self.mods.shift_key() {
             let (lx, ly) = self.local();
             let r = 10.0 * self.scale() as f64;
             if let Some(v) = self.viewer.as_ref() {
@@ -493,11 +628,17 @@ impl App {
         describe_scale(&v.measure_scale(page, p))
     }
 
-    /// Cierra el área que se está midiendo y la añade.
+    /// Termina la medida de varios puntos (tramos, área o perímetro) y la añade.
     fn finish_area(&mut self) {
+        let kind = match self.place {
+            Some(Place::Path(k)) => k,
+            _ => MKind::Area,
+        };
         let Some((page, pts)) = self.area_pts.take() else { return };
-        if pts.len() < 3 {
-            *self.status.lk() = Some("Un área necesita al menos tres esquinas".into());
+        if pts.len() < kind.min_points() {
+            let m = if kind == MKind::Polyline { "Hacen falta al menos dos puntos" } else { "Hacen falta al menos tres esquinas" };
+            *self.status.lk() = Some(m.into());
+            self.area_pts = Some((page, pts));
             return;
         }
         let px = self.scale() as f64;
@@ -509,8 +650,8 @@ impl App {
                 Some("Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo".into());
             return;
         }
-        let msg = match v.add_area(page, &pts, px / v.zoom()) {
-            Ok(l) => format!("Área: {l} · Ctrl+Z deshace · Esc para terminar"),
+        let msg = match v.add_measure(page, kind, &pts, px / v.zoom()) {
+            Ok(l) => format!("{}: {l} · Ctrl+Z deshace · Esc para terminar", kind.label()),
             Err(e) => format!("No se pudo medir: {e}"),
         };
         *self.status.lk() = Some(msg);
@@ -906,6 +1047,7 @@ impl App {
                 }
             }
             Tool::Layers => self.toggle_panel(),
+            Tool::MeasureList => self.toggle_measures(),
             Tool::AddText => {
                 self.annot_sel = None;
                 self.place = Some(Place::Text);
@@ -921,18 +1063,7 @@ impl App {
                 "Tapar: arrastra un rectángulo blanco (luego puedes moverlo y cambiar su tamaño). \
                  Ojo: tapa a la vista, pero lo de debajo sigue en el PDF y se puede copiar o buscar",
             ),
-            Tool::Measure => {
-                let msg = format!("Arrastra entre dos puntos para medir · {} · Esc para terminar", self.scale_hint());
-                self.toggle_place(Place::Measure, &msg)
-            }
-            Tool::Area => {
-                let msg = format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {}", self.scale_hint());
-                self.toggle_place(Place::Area, &msg)
-            }
-            Tool::Calibrate => self.toggle_place(
-                Place::Calibrate,
-                "Traza una línea sobre una medida conocida (una cota, una puerta...) y escribe cuánto mide",
-            ),
+            Tool::Measure => self.open_measure_menu(),
             Tool::Sign => {
                 if self.signature.is_some() {
                     self.place = Some(Place::Sign);
@@ -947,6 +1078,10 @@ impl App {
     }
 
     fn panel_click(&mut self) {
+        if self.mpanel.open {
+            self.measure_panel_click();
+            return;
+        }
         let scale = self.scale();
         let pw = self.panel.width(scale) as f32;
         let top = self.zones().top as f64;
@@ -1010,6 +1145,55 @@ impl App {
             if key.as_ref() == Key::Named(NamedKey::Escape) {
                 self.pad = None;
             }
+            self.redraw();
+            return;
+        }
+        // Escribiendo el grupo de las medidas.
+        if let Some((what, mut text)) = self.group_input.take() {
+            if ctrl && !ctrl_edit_key(&key.as_ref()) {
+                self.group_input = Some((what, text));
+            } else {
+                match key.as_ref() {
+                    Key::Named(NamedKey::Enter) => {
+                        if let Some(v) = self.viewer.as_mut() {
+                            let t = text.text().trim();
+                            let msg = match what {
+                                MInput::Group => {
+                                    v.set_measure_group(t);
+                                    let g = v.measure_group().to_string();
+                                    if g.is_empty() {
+                                        "Las medidas nuevas van sin grupo".into()
+                                    } else {
+                                        format!("Las medidas nuevas van al grupo «{g}» (con su propio color)")
+                                    }
+                                }
+                                MInput::Name(page, id) => match v.set_measure_meta(page, id, None, Some(t)) {
+                                    Ok(()) => "Nombre cambiado. Ctrl+Z deshace".into(),
+                                    Err(e) => format!("No se pudo cambiar: {e}"),
+                                },
+                                MInput::Regroup(page, id) => match v.set_measure_meta(page, id, Some(t), None) {
+                                    Ok(()) if t.is_empty() => "La medida queda sin grupo. Ctrl+Z deshace".into(),
+                                    Ok(()) => format!("Medida movida al grupo «{t}». Ctrl+Z deshace"),
+                                    Err(e) => format!("No se pudo cambiar: {e}"),
+                                },
+                            };
+                            *self.status.lk() = Some(msg);
+                        }
+                    }
+                    Key::Named(NamedKey::Escape) => {}
+                    k => {
+                        edit_key(&mut text, k, ctrl, self.mods.shift_key(), false);
+                        self.group_input = Some((what, text));
+                    }
+                }
+                self.redraw();
+                return;
+            }
+        }
+        // Desplegable «Medir ▾» abierto: Esc lo cierra.
+        if (self.measure_menu.is_some() || self.measure_edit.is_some()) && key.as_ref() == Key::Named(NamedKey::Escape) {
+            self.measure_menu = None;
+            self.measure_edit = None;
             self.redraw();
             return;
         }
@@ -1257,6 +1441,7 @@ impl App {
                 _ => {}
             },
             Key::Character(c) if c == "l" || c == "L" => self.toggle_panel(),
+            Key::Character(c) if c == "m" || c == "M" => self.toggle_measures(),
             Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => {
                 if self.goto.len() < 9 {
                     self.goto.push_str(c);
@@ -1540,8 +1725,107 @@ impl App {
 
     fn toggle_panel(&mut self) {
         if !self.layers.is_empty() {
-            self.panel.open = !self.panel.open;
+            self.panel.open = !self.panel.open || self.mpanel.open;
+            self.mpanel.open = false;
         }
+    }
+
+    /// Abre o cierra el panel «Medidas» (ocupa el sitio del de capas).
+    fn toggle_measures(&mut self) {
+        if self.viewer.is_none() {
+            return;
+        }
+        self.mpanel.open = !self.mpanel.open;
+        self.measure_edit = None;
+        if self.mpanel.open {
+            self.mpanel.reset_scroll();
+        }
+    }
+
+    /// Medidas del documento y filas del panel (todas o las de la hoja).
+    fn measure_rows(&self) -> (Arc<Vec<(usize, Measure)>>, Vec<MRow>) {
+        let Some(v) = self.viewer.as_ref() else { return (Arc::new(Vec::new()), Vec::new()) };
+        let ms = v.all_measures();
+        let rows = build_rows(&ms, self.mpanel.only_page.then(|| v.current_page()));
+        (ms, rows)
+    }
+
+    fn measure_panel_click(&mut self) {
+        let scale = self.scale();
+        let pw = self.mpanel.width(scale) as f32;
+        let top = self.zones().top as f64;
+        let (x, y) = ((self.mouse.x - self.view_width()) as f32, (self.mouse.y - top) as f32);
+        let (ms, rows) = self.measure_rows();
+        let Some(action) = self.mpanel.click(x, y, &rows, pw, scale) else { return };
+        match action {
+            MeasureAction::Scope(only) => {
+                self.mpanel.only_page = only;
+                self.mpanel.reset_scroll();
+            }
+            MeasureAction::Export => self.export_measures(),
+            MeasureAction::Go(i) => {
+                let Some((page, m)) = ms.get(i).cloned() else { return };
+                let Some(v) = self.viewer.as_mut() else { return };
+                v.show_rect(page, m.rect);
+                self.annot_sel = v.annotations(page).iter().find(|a| a.id == m.id).cloned().map(|a| (page, a));
+                let what = if m.name.is_empty() { m.kind.label().to_string() } else { m.name.clone() };
+                let value = if m.kind == MKind::Count { String::new() } else { format!(": {}", m.label) };
+                *self.status.lk() = Some(format!("Hoja {} · {what}{value} · Supr la borra", page + 1));
+            }
+            MeasureAction::Edit(i, ry) => {
+                let Some((page, m)) = ms.get(i).cloned() else { return };
+                let z = self.zones();
+                let row = 26.0 * scale as f64;
+                let anchor = (z.vw as f64 - 4.0, ry as f64, z.vw as f64, ry as f64 + row);
+                let items = vec!["Cambiar el nombre…".to_string(), "Mover a otro grupo…".to_string()];
+                if let Some(t) = self.ui_text.as_ref() {
+                    self.measure_edit = Some((page, m.id, Menu::layout(t, items, anchor, (z.vw as i32, z.vh as i32), None, scale)));
+                }
+            }
+        }
+    }
+
+    /// Abre la barra para cambiar el nombre o el grupo de una medida.
+    fn start_meta_input(&mut self, page: usize, id: ObjRef, group: bool) {
+        let Some(v) = self.viewer.as_ref() else { return };
+        let ms = v.all_measures();
+        let Some((_, m)) = ms.iter().find(|(p, m)| *p == page && m.id == id) else { return };
+        let mut te = TextEdit::new(if group { m.group.clone() } else { m.name.clone() });
+        te.select_all();
+        let what = if group { MInput::Regroup(page, id) } else { MInput::Name(page, id) };
+        self.group_input = Some((what, te));
+        self.search_open = false;
+    }
+
+    /// Guarda las medidas que se ven en el panel como CSV para Excel.
+    fn export_measures(&mut self) {
+        let Some(v) = self.viewer.as_ref() else { return };
+        let page = self.mpanel.only_page.then(|| v.current_page());
+        let ms: Vec<(usize, Measure)> = v.all_measures().iter().filter(|(p, _)| page.is_none_or(|c| *p == c)).cloned().collect();
+        if ms.is_empty() {
+            *self.status.lk() = Some("No hay medidas que exportar".into());
+            return;
+        }
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "documento".into());
+        let name = match page {
+            Some(p) => format!("{stem} - medidas hoja {}.csv", p + 1),
+            None => format!("{stem} - medidas.csv"),
+        };
+        let mut dlg = rfd::FileDialog::new().add_filter("Excel (CSV)", &["csv"]).set_file_name(&name);
+        if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        let Some(out) = dlg.save_file() else { return };
+        let msg = match std::fs::write(&out, visor_core::motor::medidas::csv(&ms)) {
+            Ok(()) => format!("Exportadas {} medidas a {} (se abre con Excel)", ms.len(), out.display()),
+            Err(e) => format!("No se pudo exportar: {e}"),
+        };
+        *self.status.lk() = Some(msg);
     }
 }
 
@@ -1615,6 +1899,8 @@ impl App {
                 let local = Some(self.local());
                 let measure_pt = local.map(|(x, y)| self.measure_point(x, y)).unwrap_or((0.0, 0.0));
                 let measuring = self.measuring();
+                let mode = self.measure_mode();
+                let mrows = if self.mpanel.open { self.measure_rows().1 } else { Vec::new() };
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
                     return;
                 };
@@ -1661,7 +1947,7 @@ impl App {
                 }
                 let cross = matches!(
                     self.place,
-                    Some(Place::Pen | Place::Shape(_) | Place::Cover | Place::Measure | Place::Area | Place::Calibrate)
+                    Some(Place::Pen | Place::Shape(_) | Place::Cover | Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate)
                 );
                 if cross != self.cursor_cross {
                     self.cursor_cross = cross;
@@ -1700,6 +1986,25 @@ impl App {
                             edit.selection(),
                             "Texto nuevo",
                             "Intro aplica · Esc cancela",
+                            false,
+                            local,
+                            scale,
+                        ));
+                    } else if let (Some((what, edit)), Some(t)) = (&self.group_input, self.ui_text.as_mut()) {
+                        let (ph, hint) = match what {
+                            MInput::Group => ("Grupo de las medidas nuevas (Solados, Muros, Puertas...)", "Intro aplica · vacío = sin grupo · Esc cancela"),
+                            MInput::Name(..) => ("Nombre de la medida (Salón, Muro norte...)", "Intro aplica · Esc cancela"),
+                            MInput::Regroup(..) => ("Grupo de esta medida", "Intro aplica · vacío = sin grupo · Esc cancela"),
+                        };
+                        self.top_bar = Some(draw_input_bar_at(
+                            &mut cv,
+                            t,
+                            vw as i32,
+                            edit.text(),
+                            edit.cursor(),
+                            edit.selection(),
+                            ph,
+                            hint,
                             false,
                             local,
                             scale,
@@ -1774,7 +2079,7 @@ impl App {
                                 }
                             }
                         }
-                        if let (Some((page, pts)), Place::Area) = (&self.area_pts, place) {
+                        if let (Some((page, pts)), Place::Path(kind)) = (&self.area_pts, place) {
                             let mut sp: Vec<(f32, f32)> = pts
                                 .iter()
                                 .filter_map(|p| v.page_to_screen(*page, *p))
@@ -1789,17 +2094,19 @@ impl App {
                                 }
                             }
                             if sp.len() >= 2 {
-                                let mut closed = sp.clone();
-                                closed.push(sp[0]);
-                                draw_stroke(&mut cv, &closed, w, 0x1F6FE0);
+                                let mut line = sp.clone();
+                                if kind != MKind::Polyline {
+                                    line.push(sp[0]);
+                                }
+                                draw_stroke(&mut cv, &line, w, 0x1F6FE0);
                             }
                             for &(x, y) in &sp[..pts.len().min(sp.len())] {
                                 let r = 3.5 * scale;
                                 cv.fill((x - r) as i32, (y - r) as i32, (x + r) as i32, (y + r) as i32, 0x1F6FE0);
                             }
-                            if let (Some(_), true) = (local, all.len() >= 3) {
+                            if let (Some(_), true) = (local, all.len() >= kind.min_points()) {
                                 let s = v.measure_scale(*page, all[0]);
-                                let label = s.fmt_area(visor_core::motor::measure::polygon_area(&all));
+                                let (_, _, label) = visor_core::motor::medidas::evaluate(kind, &all, &s);
                                 draw_tag(&mut cv, t, measure_pt.0, measure_pt.1, &label, scale);
                             }
                         }
@@ -1851,7 +2158,13 @@ impl App {
                                 l
                             };
                             let top = if self.top_bar.is_some() { 52.0 } else { 10.0 };
-                            draw_badge(&mut cv, t, 10.0 * scale as f64, top * scale as f64, &format!("Medir · {label}"), scale);
+                            let group = v.measure_group();
+                            let badge = if group.is_empty() {
+                                format!("{mode} · {label}")
+                            } else {
+                                format!("{mode} · Grupo «{group}» · {label}")
+                            };
+                            draw_badge(&mut cv, t, 10.0 * scale as f64, top * scale as f64, &badge, scale);
                         }
                     }
                     // Trazo o forma que se está dibujando.
@@ -1938,6 +2251,12 @@ impl App {
                         }
                     }
                     if let (Some((_, m)), Some(t)) = (&self.field_menu, self.ui_text.as_mut()) {
+                        m.draw(&mut cv, t, local, scale);
+                    }
+                    if let (Some(m), Some(t)) = (&self.measure_menu, self.ui_text.as_mut()) {
+                        m.draw(&mut cv, t, local, scale);
+                    }
+                    if let (Some((_, _, m)), Some(t)) = (&self.measure_edit, self.ui_text.as_mut()) {
                         m.draw(&mut cv, t, local, scale);
                     }
                     // Páginas que el PDF trae dañadas: aviso en su lugar.
@@ -2072,7 +2391,12 @@ impl App {
                     let px0 = (z.left + z.vw) as f64;
                     let m = (self.mouse.x >= px0)
                         .then(|| ((self.mouse.x - px0) as f32, (self.mouse.y - z.top as f64) as f32));
-                    self.panel.draw(&mut cv, 0, &self.layers, m, scale);
+                    if self.mpanel.open {
+                        let n = mrows.iter().filter(|r| matches!(r, MRow::Item { .. })).count();
+                        self.mpanel.draw(&mut cv, 0, &mrows, n, m, scale);
+                    } else {
+                        self.panel.draw(&mut cv, 0, &self.layers, m, scale);
+                    }
                     for row in 0..vh {
                         let o = (row + z.top as usize) * fw + (z.left + z.vw) as usize;
                         buf[o..o + pw].copy_from_slice(&pb[row * pw..(row + 1) * pw]);
@@ -2092,7 +2416,8 @@ impl App {
                             can_undo: v.can_undo(),
                             has_layers: !self.layers.is_empty(),
                             thumbs_on: self.thumbs.open,
-                            layers_on: self.panel.open,
+                            layers_on: self.panel.open && !self.mpanel.open,
+                            measures_on: self.mpanel.open,
                             search_on: self.search_open,
                             goto: (self.goto_focus || !self.goto.is_empty()).then(|| self.goto.clone()),
                             placing: self.place.map(|p| match p {
@@ -2104,9 +2429,7 @@ impl App {
                                 Place::Shape(Shape::Ellipse) => Tool::Ellipse,
                                 Place::Shape(_) => Tool::Arrow,
                                 Place::Cover => Tool::Cover,
-                                Place::Measure => Tool::Measure,
-                                Place::Area => Tool::Area,
-                                Place::Calibrate => Tool::Calibrate,
+                                Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate => Tool::Measure,
                             }),
                         },
                         None => ToolbarState {
@@ -2119,6 +2442,7 @@ impl App {
                             has_layers: false,
                             thumbs_on: false,
                             layers_on: false,
+                            measures_on: false,
                             search_on: false,
                             goto: None,
                             placing: None,
@@ -2163,7 +2487,12 @@ impl App {
                 if self.over_panel() {
                     let h = self.zones().vh;
                     let scale = self.scale();
-                    self.panel.wheel(dy as f32, self.layers.len(), h, scale);
+                    if self.mpanel.open {
+                        let (_, rows) = self.measure_rows();
+                        self.mpanel.wheel(dy as f32, &rows, h, scale);
+                    } else {
+                        self.panel.wheel(dy as f32, self.layers.len(), h, scale);
+                    }
                     self.redraw();
                     return;
                 }
@@ -2372,7 +2701,7 @@ impl App {
                     }
                 }
                 // Resaltado de la fila bajo el ratón.
-                if self.panel.open
+                if (self.panel.open || self.mpanel.open)
                     && (position.x >= self.view_width() || self.mouse.x >= self.view_width())
                 {
                     self.redraw();
@@ -2420,6 +2749,23 @@ impl App {
                             self.redraw();
                             return;
                         }
+                    }
+                }
+                // Desplegable «Medir ▾»: un clic elige o lo cierra.
+                if left_down {
+                    if let Some(m) = self.measure_menu.take() {
+                        if let Some(i) = m.hit(lx, ly) {
+                            self.measure_menu_pick(i);
+                        }
+                        self.redraw();
+                        return;
+                    }
+                    if let Some((page, id, m)) = self.measure_edit.take() {
+                        if let Some(i) = m.hit(lx, ly) {
+                            self.start_meta_input(page, id, i == 1);
+                        }
+                        self.redraw();
+                        return;
                     }
                 }
                 // Panel de firma.
@@ -2496,7 +2842,12 @@ impl App {
                             self.redraw();
                             return;
                         }
-                        Some(Place::Area) => {
+                        Some(Place::Count) => {
+                            self.add_count(lx, ly);
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Path(kind)) => {
                             let near = 10.0 * self.scale() as f64;
                             let mut finish = false;
                             let (ex, ey) = self.measure_point(lx, ly);
@@ -2505,8 +2856,12 @@ impl App {
                                 if let Some((page, p)) = page.and_then(|pg| v.page_point_on(pg, ex, ey).map(|p| (pg, p))) {
                                     match self.area_pts.as_mut() {
                                         Some((pg, pts)) if *pg == page => {
-                                            let first = v.page_to_screen(page, pts[0]);
-                                            if pts.len() >= 3 && first.is_some_and(|f| (f.0 - ex).hypot(f.1 - ey) < near) {
+                                            // Cerrar: clic en la primera esquina (área,
+                                            // perímetro) o de nuevo en el último punto.
+                                            let on = |q: Pt| v.page_to_screen(page, q).is_some_and(|f| (f.0 - ex).hypot(f.1 - ey) < near);
+                                            let closes = kind != MKind::Polyline && pts.len() >= 3 && on(pts[0]);
+                                            let ends = pts.len() >= kind.min_points() && pts.last().is_some_and(|&q| on(q));
+                                            if closes || ends {
                                                 finish = true;
                                             } else {
                                                 pts.push(p);
@@ -2648,7 +3003,8 @@ impl App {
                     if tb.contains(lx, ly) {
                         match tb.hit(lx, ly) {
                             Some(BarButton::Close) => {
-                                if self.editing.take().is_none() {
+                                if self.group_input.take().is_some() {
+                                } else if self.editing.take().is_none() {
                                     self.search_open = false;
                                     self.query.clear();
                                     if let Some(v) = &mut self.viewer {
@@ -2802,6 +3158,10 @@ fn main() {
         thumb_press: None,
         field_edit: None,
         field_menu: None,
+        measure_menu: None,
+        group_input: None,
+        mpanel: MeasurePanel::new(),
+        measure_edit: None,
         place: None,
         text_input: None,
         editor_box: None,
