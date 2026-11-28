@@ -1,0 +1,52 @@
+[package]
+name = "movil"
+description = "Cota PDF para tablet y móvil (Android; iPad después), sobre el mismo núcleo que el escritorio."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+# cdylib: la biblioteca que carga Android; rlib: para los ejemplos de escritorio.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+visor-core = { path = "../visor-core" }
+winit = { version = "0.30", features = ["android-native-activity"] }
+softbuffer = "0.4"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+jni = "0.21"
+
+# --- Empaquetado para Android (cargo apk build -p movil --release) ---
+
+[package.metadata.android]
+package = "com.cotapdf.app"
+apk_name = "CotaPDF"
+build_targets = ["aarch64-linux-android"]
+resources = "res"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Cota PDF"
+icon = "@mipmap/ic_launcher"
+theme = "@android:style/Theme.DeviceDefault.NoActionBar"
+
+[package.metadata.android.application.activity]
+# Girar la tablet o cambiar el tamaño no reinicia la app (no se pierde el documento).
+config_changes = "orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|density|uiMode"
+launch_mode = "singleTask"
+orientation = "unspecified"
+
+# «Abrir con» para los PDF (desde Archivos, Drive, Gmail, WhatsApp...).
+[[package.metadata.android.application.activity.intent_filter]]
+actions = ["android.intent.action.VIEW"]
+categories = ["android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"]
+data = [
+    { scheme = "content", mime_type = "application/pdf" },
+    { scheme = "file", mime_type = "application/pdf" },
+]
