@@ -22,14 +22,14 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_badge, draw_stroke, draw_tag, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
-use visor_core::motor::measure::{Scale, ScaleSource};
+use visor_core::motor::measure::{Scale, ScaleSource, Trust};
 use visor_core::motor::medidas::{Kind as MKind, Measure};
 use visor_core::motor::ObjRef;
-use visor_core::panel_medidas::{build_rows, describe, MeasureAction, MeasurePanel, Row as MRow};
+use visor_core::panel_medidas::{build_rows, describe, MeasureAction, MeasurePanel, Row as MRow, ScaleLine};
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
@@ -104,6 +104,14 @@ struct App {
     field_menu: Option<(usize, Menu)>,
     /// Desplegable «Medir ▾» abierto.
     measure_menu: Option<Menu>,
+    /// Etiqueta de la escala al medir y su botón «Es correcta» (en la vista).
+    badge_rect: Option<IRect>,
+    badge_btn: Option<IRect>,
+    /// La etiqueta del fotograma anterior (para saber si el ratón va hacia ella).
+    last_badge: Option<IRect>,
+    /// Punto de la hoja cuya escala muestra la etiqueta (el último bajo el
+    /// ratón: al ir a pulsar «Es correcta» no cambia).
+    scale_at: Option<(usize, Pt)>,
     /// Escribiendo el grupo de las medidas nuevas, o el nombre o el grupo
     /// de una medida de la lista.
     group_input: Option<(MInput, TextEdit)>,
@@ -152,6 +160,26 @@ struct App {
 }
 
 /// Cómo se describe una escala al usuario.
+/// Color de cada fiabilidad de escala.
+fn trust_color(t: Trust) -> u32 {
+    match t {
+        Trust::Verified => 0x3DBE6B,
+        Trust::Pdf => 0x5B9BFF,
+        Trust::Detected => 0xE8A93C,
+        Trust::None => 0xE5574A,
+    }
+}
+
+/// Qué se le dice al usuario de cada fiabilidad.
+fn trust_text(t: Trust) -> &'static str {
+    match t {
+        Trust::Verified => "verificada",
+        Trust::Pdf => "del PDF",
+        Trust::Detected => "sin confirmar",
+        Trust::None => "calibra para medir en metros",
+    }
+}
+
 fn describe_scale(s: &Scale) -> String {
     match s.source {
         ScaleSource::Pdf if s.ratio.is_empty() => "escala del PDF".into(),
@@ -483,6 +511,13 @@ impl App {
             if group.is_empty() { "Grupo de las medidas: ninguno…".to_string() } else { format!("Grupo de las medidas: {group}…") },
             if self.mpanel.open { "Ocultar la lista de medidas".to_string() } else { "Lista de medidas y totales (M)".to_string() },
         ];
+        let mut items = items;
+        if let (Some(v), Some((page, at))) = (self.viewer.as_ref(), self.scale_at) {
+            let s = v.measure_scale(page, at);
+            if page < v.page_count() && s.trust() == Trust::Detected {
+                items.push(format!("La escala {} es correcta (confirmarla)", s.ratio));
+            }
+        }
         let sel = match self.place {
             Some(Place::Measure) => Some(0),
             Some(Place::Path(MKind::Polyline)) => Some(1),
@@ -549,8 +584,28 @@ impl App {
                 self.search_open = false;
             }
             7 => self.toggle_measures(),
+            8 => {
+                if let Some((page, at)) = self.scale_at {
+                    self.confirm_scale_here(page, at);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// «Es correcta»: la escala detectada en ese punto pasa a verificada.
+    fn confirm_scale_here(&mut self, page: usize, at: Pt) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        let zones = v.has_zones(page);
+        let msg = match v.confirm_scale(page, at) {
+            Ok(s) => format!(
+                "Escala {} confirmada {}. Se guarda en el PDF · Ctrl+Z deshace",
+                s.ratio,
+                if zones { "para este dibujo de la hoja" } else { "para toda la hoja" }
+            ),
+            Err(e) => format!("No se pudo confirmar: {e}"),
+        };
+        *self.status.lk() = Some(msg);
     }
 
     /// Nombre del modo de medir activo (para la etiqueta de arriba).
@@ -650,7 +705,9 @@ impl App {
                 Some("Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo".into());
             return;
         }
+        let paper = v.measure_scale(page, pts[0]).trust() == Trust::None;
         let msg = match v.add_measure(page, kind, &pts, px / v.zoom()) {
+            Ok(l) if paper => format!("{}: {l} de papel. Esta hoja no tiene escala: Medir ▾ → Calibrar para medir en metros", kind.label()),
             Ok(l) => format!("{}: {l} · Ctrl+Z deshace · Esc para terminar", kind.label()),
             Err(e) => format!("No se pudo medir: {e}"),
         };
@@ -668,7 +725,7 @@ impl App {
         if let Some(v) = self.viewer.as_mut() {
             if let TextTarget::Calibrate(len) = target {
                 let msg = match visor_core::motor::measure::parse_calibration(&text) {
-                    Some(c) => match v.calibrate(page, len, c) {
+                    Some(c) => match v.calibrate(page, at, len, c) {
                         Ok(s) => {
                             self.place = Some(Place::Measure);
                             format!(
@@ -723,7 +780,9 @@ impl App {
                     Some("Un momento: aún estoy leyendo la escala de esta hoja. Vuelve a medir en un segundo".into());
                 return;
             }
+            let paper = v.measure_scale(page, pa).trust() == Trust::None;
             let msg = match v.add_distance(page, pa, pb, px / v.zoom()) {
+                Ok(l) if paper => format!("Medida: {l} de papel. Esta hoja no tiene escala: Medir ▾ → Calibrar para medir en metros"),
                 Ok(l) => format!("Medida: {l} · Ctrl+Z deshace · Esc para terminar"),
                 Err(e) => format!("No se pudo medir: {e}"),
             };
@@ -1742,6 +1801,62 @@ impl App {
         }
     }
 
+    /// Línea de escalas del documento para el panel (y pone en marcha el
+    /// repaso de todas las hojas si hace falta).
+    fn scale_line(&self) -> ScaleLine {
+        let Some(v) = self.viewer.as_ref() else { return ScaleLine::default() };
+        v.scan_scales();
+        let s = v.scale_summary();
+        let (done, total) = v.scan_progress();
+        let count = |t: Trust| s.pages[t as usize].len();
+        let hojas = |n: usize| if n == 1 { "hoja" } else { "hojas" };
+        let mut parts = Vec::new();
+        for (t, one, many) in [
+            (Trust::Verified, "verificada", "verificadas"),
+            (Trust::Pdf, "del PDF", "del PDF"),
+            (Trust::Detected, "sin confirmar", "sin confirmar"),
+            (Trust::None, "sin escala", "sin escala"),
+        ] {
+            match count(t) {
+                0 => {}
+                1 => parts.push(format!("1 {one}")),
+                n => parts.push(format!("{n} {many}")),
+            }
+        }
+        let mut text = if parts.is_empty() { String::new() } else { format!("Hojas: {}", parts.join(" · ")) };
+        if done < total {
+            text = format!("Revisando escalas… {done} de {total} {}", hojas(total));
+        }
+        let worst = [Trust::None, Trust::Detected, Trust::Pdf, Trust::Verified].into_iter().find(|&t| count(t) > 0);
+        ScaleLine { text, color: worst.map(trust_color).unwrap_or(0x8C8F95), review: !s.to_check().is_empty() }
+    }
+
+    /// Lleva a la siguiente hoja con la escala por revisar.
+    fn review_next(&mut self) {
+        let Some(v) = self.viewer.as_mut() else { return };
+        let list = v.scale_summary().to_check();
+        let cur = v.current_page();
+        let Some(&page) = list.iter().find(|&&p| p > cur).or(list.first()) else {
+            *self.status.lk() = Some("Todas las hojas analizadas tienen la escala verificada o del PDF".into());
+            return;
+        };
+        v.goto_page(page);
+        let at = v.page_center(page);
+        let s = v.measure_scale(page, at);
+        self.scale_at = Some((page, at));
+        let left = list.len();
+        let msg = if s.trust() == Trust::None {
+            format!("Hoja {}: sin escala. Si tiene un plano, Medir ▾ → Calibrar · quedan {left} por revisar", page + 1)
+        } else {
+            format!(
+                "Hoja {}: {} sin confirmar. Si es correcta, pulsa «Es correcta» al medir (o Medir ▾) · quedan {left} por revisar",
+                page + 1,
+                describe_scale(&s)
+            )
+        };
+        *self.status.lk() = Some(msg);
+    }
+
     /// Medidas del documento y filas del panel (todas o las de la hoja).
     fn measure_rows(&self) -> (Arc<Vec<(usize, Measure)>>, Vec<MRow>) {
         let Some(v) = self.viewer.as_ref() else { return (Arc::new(Vec::new()), Vec::new()) };
@@ -1763,6 +1878,7 @@ impl App {
                 self.mpanel.reset_scroll();
             }
             MeasureAction::Export => self.export_measures(),
+            MeasureAction::Review => self.review_next(),
             MeasureAction::Go(i) => {
                 let Some((page, m)) = ms.get(i).cloned() else { return };
                 let Some(v) = self.viewer.as_mut() else { return };
@@ -1901,6 +2017,7 @@ impl App {
                 let measuring = self.measuring();
                 let mode = self.measure_mode();
                 let mrows = if self.mpanel.open { self.measure_rows().1 } else { Vec::new() };
+                let mscales = if self.mpanel.open { self.scale_line() } else { ScaleLine::default() };
                 let (Some(win), Some(surface)) = (&self.window, &mut self.surface) else {
                     return;
                 };
@@ -1958,6 +2075,8 @@ impl App {
                 self.action_bar = None;
                 self.editor_box = None;
                 self.top_bar = None;
+                self.badge_rect = None;
+                self.badge_btn = None;
                 {
                     let mut cv = Canvas {
                         px: &mut self.view_buf,
@@ -2145,17 +2264,31 @@ impl App {
                         }
                         // Escala de la hoja bajo el ratón (siempre a la vista al medir).
                         if measuring {
-                            let at = local.and_then(|(x, y)| v.page_point(x, y)).unwrap_or((v.current_page(), Pt::new(0.0, 0.0)));
-                            let label = if v.page_measure(at.0).is_none() {
+                            // El punto de la escala: el de debajo del ratón, salvo
+                            // si va hacia la etiqueta (para pulsar «Es correcta»).
+                            let on_badge = local.is_some_and(|(x, y)| {
+                                self.last_badge.is_some_and(|r| x as i32 >= r.0 - 8 && x as i32 <= r.2 + 140 && y as i32 >= r.1 - 8 && y as i32 <= r.3 + 8)
+                            });
+                            if let Some(h) = local.filter(|_| !on_badge).and_then(|(x, y)| v.page_point(x, y)) {
+                                self.scale_at = Some(h);
+                            }
+                            let at = self
+                                .scale_at
+                                .filter(|(p, _)| *p < v.page_count())
+                                .unwrap_or((v.current_page(), Pt::new(0.0, 0.0)));
+                            let (label, trust) = if v.page_measure(at.0).is_none() {
                                 v.want_measure(at.0);
-                                "Analizando la hoja…".to_string()
+                                ("Analizando la hoja…".to_string(), None)
                             } else {
                                 let s = v.measure_scale(at.0, at.1);
                                 let mut l = describe_scale(&s);
-                                if s.guessed {
-                                    l.push_str(" · calibra si no cuadra");
+                                if let Some(w) = s.warning() {
+                                    l.push_str(&format!(" · ojo: {w}"));
                                 }
-                                l
+                                if v.has_zones(at.0) && s.trust() != Trust::None {
+                                    l.push_str(" · hoja con dibujos a distinta escala");
+                                }
+                                (l, Some(s.trust()))
                             };
                             let top = if self.top_bar.is_some() { 52.0 } else { 10.0 };
                             let group = v.measure_group();
@@ -2164,7 +2297,26 @@ impl App {
                             } else {
                                 format!("{mode} · Grupo «{group}» · {label}")
                             };
-                            draw_badge(&mut cv, t, 10.0 * scale as f64, top * scale as f64, &badge, scale);
+                            let (tt, color) = match trust {
+                                Some(tr) => (trust_text(tr), trust_color(tr)),
+                                None => ("", 0x8C8F95),
+                            };
+                            let button = (trust == Some(Trust::Detected)).then_some("Es correcta");
+                            let (r, b) = draw_scale_badge(
+                                &mut cv,
+                                t,
+                                10.0 * scale as f64,
+                                top * scale as f64,
+                                &badge,
+                                tt,
+                                color,
+                                button,
+                                local,
+                                scale,
+                            );
+                            self.badge_rect = Some(r);
+                            self.badge_btn = b;
+                            self.last_badge = Some(r);
                         }
                     }
                     // Trazo o forma que se está dibujando.
@@ -2393,7 +2545,7 @@ impl App {
                         .then(|| ((self.mouse.x - px0) as f32, (self.mouse.y - z.top as f64) as f32));
                     if self.mpanel.open {
                         let n = mrows.iter().filter(|r| matches!(r, MRow::Item { .. })).count();
-                        self.mpanel.draw(&mut cv, 0, &mrows, n, m, scale);
+                        self.mpanel.draw(&mut cv, 0, &mrows, n, &mscales, m, scale);
                     } else {
                         self.panel.draw(&mut cv, 0, &self.layers, m, scale);
                     }
@@ -2758,6 +2910,17 @@ impl App {
                             self.measure_menu_pick(i);
                         }
                         self.redraw();
+                        return;
+                    }
+                    let inside = |r: Option<IRect>| r.is_some_and(|r| (lx as i32) >= r.0 && (lx as i32) < r.2 && (ly as i32) >= r.1 && (ly as i32) < r.3);
+                    if inside(self.badge_btn) {
+                        if let Some((page, at)) = self.scale_at {
+                            self.confirm_scale_here(page, at);
+                        }
+                        self.redraw();
+                        return;
+                    }
+                    if inside(self.badge_rect) {
                         return;
                     }
                     if let Some((page, id, m)) = self.measure_edit.take() {
@@ -3159,6 +3322,10 @@ fn main() {
         field_edit: None,
         field_menu: None,
         measure_menu: None,
+        badge_rect: None,
+        badge_btn: None,
+        last_badge: None,
+        scale_at: None,
         group_input: None,
         mpanel: MeasurePanel::new(),
         measure_edit: None,

@@ -10,7 +10,7 @@ use crate::annot::{appearance, attach, base_annot, pt_op, real, rgb_op, set_ap, 
 use crate::document::{text_string, Document};
 use crate::error::{Error, Result};
 use crate::measure::{
-    centroid, fmt_num, grow, helv_resources, label_rgb, measure_dict, polygon_area, Scale, ScaleSource,
+    centroid, fmt_num, grow, helv_resources, label_rgb, measure_dict, polygon_area, Scale, ScaleSource, Trust,
 };
 use crate::object::{Dict, ObjRef, Object};
 use crate::render::geom::Pt;
@@ -101,6 +101,9 @@ pub struct Measure {
     pub ours: bool,
     /// Número de un conteo dentro de su grupo (1, 2, 3...); 0 en las demás.
     pub number: usize,
+    /// Cuánto fiarse de la escala con que se midió (un conteo no depende
+    /// de la escala: siempre «verificada»).
+    pub trust: Trust,
 }
 
 /// Lo necesario para crear una medida.
@@ -329,6 +332,7 @@ fn annot_dict(m: &NewMeasure, rect: [f64; 4], text: &str, page_id: ObjRef) -> Di
     our.insert(b"PorPt".to_vec(), Object::Real(m.scale.per_pt));
     our.insert(b"Unidad".to_vec(), Object::String(crate::forms::pdf_text(&m.scale.unit)));
     our.insert(b"Escala".to_vec(), Object::String(crate::forms::pdf_text(&m.scale.ratio)));
+    our.insert(b"Confianza".to_vec(), Object::Name(m.scale.trust().key().as_bytes().to_vec()));
     d.insert(KEY.to_vec(), Object::Dict(our));
     d
 }
@@ -395,6 +399,12 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
         };
         let (value, unit, label) = evaluate(kind, &points, &scale);
         let number = if kind == Kind::Count { our.get_int(b"Numero").unwrap_or(1).max(1) as usize } else { 0 };
+        let trust = if kind == Kind::Count {
+            Trust::Verified
+        } else {
+            // Las medidas de antes de guardar la fiabilidad: sin confirmar.
+            our.get_name(b"Confianza").and_then(Trust::from_key).unwrap_or(Trust::Detected)
+        };
         return Some(Measure {
             id,
             kind,
@@ -409,6 +419,7 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
             rect,
             ours: true,
             number,
+            trust,
         });
     }
     // Medida estándar de otro programa: /Measure con su factor X.
@@ -444,6 +455,7 @@ fn read(doc: &Document, id: ObjRef, d: &Dict) -> Option<Measure> {
         rect,
         ours: false,
         number: 0,
+        trust: Trust::Pdf,
     })
 }
 
@@ -506,8 +518,14 @@ fn rebuild(doc: &Document, up: &mut Update, page: usize, old: &Measure, scale: &
 /// La página cambió de escala: sus medidas (de este programa o estándar)
 /// se recalculan con la nueva. Las de conteo no dependen de la escala.
 pub fn rescale(doc: &Document, page: usize, scale: &Scale) -> Result<Vec<u8>> {
+    rescale_where(doc, page, &|_| true, scale)
+}
+
+/// Como [`rescale`], solo para las medidas que cumplen `keep` (las de una
+/// zona de la hoja).
+pub fn rescale_where(doc: &Document, page: usize, keep: &dyn Fn(&Measure) -> bool, scale: &Scale) -> Result<Vec<u8>> {
     writable(doc)?;
-    let ms: Vec<Measure> = list(doc, page).into_iter().filter(|m| m.kind != Kind::Count).collect();
+    let ms: Vec<Measure> = list(doc, page).into_iter().filter(|m| m.kind != Kind::Count && keep(m)).collect();
     let mut up = Update::new(doc);
     for m in &ms {
         rebuild(doc, &mut up, page, m, scale, Meta { group: &m.group, name: &m.name, color: m.color, number: None })?;
@@ -534,7 +552,8 @@ pub fn set_meta(
             per_pt: o.get(b"PorPt").and_then(|v| v.as_f64()).unwrap_or(25.4 / 72.0),
             unit: o.get(b"Unidad").and_then(|v| v.as_string()).map(text_string).unwrap_or_default(),
             ratio: m.ratio.clone(),
-            source: ScaleSource::Pdf,
+            // Se conserva la fiabilidad que tenía.
+            source: m.trust.source(),
             guessed: false,
         },
         None => {
@@ -601,17 +620,19 @@ fn csv_field(s: &str) -> String {
 /// CSV que abre tal cual el Excel en español: separado por punto y coma,
 /// coma decimal y con BOM UTF-8 (para los acentos). `ms` = (hoja, medida).
 pub fn csv(ms: &[(usize, Measure)]) -> String {
-    let mut s = String::from("\u{FEFF}Hoja;Grupo;Nombre;Tipo;Valor;Unidad;Escala\r\n");
+    let mut s = String::from("\u{FEFF}Hoja;Grupo;Nombre;Tipo;Valor;Unidad;Escala;Fiabilidad\r\n");
     for (page, m) in ms {
+        let trust = if m.kind == Kind::Count { "" } else { m.trust.label() };
         s.push_str(&format!(
-            "{};{};{};{};{};{};{}\r\n",
+            "{};{};{};{};{};{};{};{}\r\n",
             page + 1,
             csv_field(&m.group),
             csv_field(&m.name),
             m.kind.label(),
             fmt_num(m.value, if m.kind == Kind::Count { 0 } else { 3 }),
             csv_field(&m.unit),
-            csv_field(&m.ratio)
+            csv_field(&m.ratio),
+            trust
         ));
     }
     s.push_str("\r\nTotales\r\nGrupo;Cantidad;Total;Unidad\r\n");

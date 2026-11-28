@@ -15,6 +15,10 @@ pub const PT_PER_M: f64 = 72.0 / 0.0254;
 
 /// Nombre de la zona de escala que escribimos al calibrar una hoja.
 const CALIBRATED: &str = "Calibrada";
+/// En una zona calibrada de un plano con dibujos a distinta escala: dónde
+/// está la escala del dibujo a la que se refiere (la zona exacta es la de
+/// esa escala; el recuadro /BBox es aproximado, para otros programas).
+const ZONE: &[u8] = b"CotaPDFZona";
 
 /// De dónde sale la escala.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,6 +33,57 @@ pub enum ScaleSource {
     Text,
     /// Sin escala: se mide el papel.
     Paper,
+}
+
+/// Cuánto fiarse de una escala (de peor a mejor).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Trust {
+    /// Sin escala: se mide el papel.
+    None,
+    /// Encontrada en el dibujo (barra o rótulo) o con la unidad supuesta:
+    /// probablemente bien, pero nadie la ha confirmado.
+    Detected,
+    /// Declarada por el propio PDF, con su unidad.
+    Pdf,
+    /// Calibrada o confirmada por el usuario.
+    Verified,
+}
+
+impl Trust {
+    /// Para el usuario.
+    pub fn label(self) -> &'static str {
+        match self {
+            Trust::Verified => "Verificada",
+            Trust::Pdf => "Del PDF",
+            Trust::Detected => "Sin confirmar",
+            Trust::None => "Sin escala",
+        }
+    }
+
+    /// Como se guarda en el PDF.
+    pub fn key(self) -> &'static str {
+        match self {
+            Trust::Verified => "Verificada",
+            Trust::Pdf => "PDF",
+            Trust::Detected => "Detectada",
+            Trust::None => "SinEscala",
+        }
+    }
+
+    pub fn from_key(k: &[u8]) -> Option<Trust> {
+        [Trust::Verified, Trust::Pdf, Trust::Detected, Trust::None].into_iter().find(|t| t.key().as_bytes() == k)
+    }
+
+    /// Origen de escala equivalente (para rehacer una medida con la misma
+    /// fiabilidad que tenía).
+    pub fn source(self) -> ScaleSource {
+        match self {
+            Trust::Verified => ScaleSource::Calibrated,
+            Trust::Pdf => ScaleSource::Pdf,
+            Trust::Detected => ScaleSource::Bar,
+            Trust::None => ScaleSource::Paper,
+        }
+    }
 }
 
 /// Escala de medida.
@@ -49,6 +104,44 @@ impl Scale {
     /// Sin escala: milímetros sobre el papel.
     pub fn paper() -> Scale {
         Scale { per_pt: 25.4 / 72.0, unit: "mm".into(), ratio: "papel".into(), source: ScaleSource::Paper, guessed: false }
+    }
+
+    /// Cuánto fiarse de ella.
+    pub fn trust(&self) -> Trust {
+        match self.source {
+            ScaleSource::Calibrated => Trust::Verified,
+            ScaleSource::Pdf if !self.guessed => Trust::Pdf,
+            ScaleSource::Pdf | ScaleSource::Bar | ScaleSource::Text => Trust::Detected,
+            ScaleSource::Paper => Trust::None,
+        }
+    }
+
+    /// Aviso si hay algo que no encaja (el rótulo contradice a la barra, la
+    /// unidad es supuesta...).
+    pub fn warning(&self) -> Option<String> {
+        if self.source == ScaleSource::Calibrated {
+            return None;
+        }
+        if let Some(i) = self.ratio.find("(el rótulo dice") {
+            return Some(format!("la barra y el rótulo no coinciden {}", &self.ratio[i..]));
+        }
+        if self.guessed {
+            return Some(if self.unit == "ud" {
+                "el PDF no dice la unidad: calibra para medir en metros".into()
+            } else {
+                "el PDF no dice la unidad: se suponen milímetros".into()
+            });
+        }
+        None
+    }
+
+    /// La misma escala, confirmada por el usuario ("es correcta").
+    pub fn confirmed(&self) -> Scale {
+        let ratio = match self.ratio.find(" (") {
+            Some(i) => self.ratio[..i].to_string(),
+            None => self.ratio.clone(),
+        };
+        Scale { per_pt: self.per_pt, unit: self.unit.clone(), ratio, source: ScaleSource::Calibrated, guessed: false }
     }
 
     /// Escala 1:n con el dibujo a su tamaño de papel; mide en metros.
@@ -129,6 +222,11 @@ pub fn parse_calibration(s: &str) -> Option<Calibration> {
 /// Escala que el PDF declara para el punto `p` de la página (/VP con un
 /// /Measure rectilíneo). Si hay varias zonas, gana la última que lo contenga.
 pub fn scale_at(doc: &Document, page: usize, p: Pt) -> Option<Scale> {
+    viewport_at(doc, page, p).map(|v| v.0)
+}
+
+/// Como [`scale_at`], con el recuadro de la zona (si lo tiene).
+pub fn viewport_at(doc: &Document, page: usize, p: Pt) -> Option<(Scale, Option<[f64; 4]>)> {
     let pg = doc.page(page).ok()?;
     let vp = doc.resolve(pg.dict.get(b"VP")?).ok()?;
     let mut found = None;
@@ -140,7 +238,12 @@ pub fn scale_at(doc: &Document, page: usize, p: Pt) -> Option<Scale> {
                 .and_then(|r| r.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()))
                 .unwrap_or_default()
         };
+        if d.get(ZONE).is_some() {
+            // Zona de un dibujo concreto: se busca por su escala (zone_scales).
+            continue;
+        }
         let b = nums(d.get(b"BBox"));
+        let mut bbox = None;
         if b.len() == 4 {
             let (x0, x1) = (b[0].min(b[2]), b[0].max(b[2]));
             let (y0, y1) = (b[1].min(b[3]), b[1].max(b[3]));
@@ -148,6 +251,7 @@ pub fn scale_at(doc: &Document, page: usize, p: Pt) -> Option<Scale> {
             if x < x0 || x > x1 || y < y0 || y > y1 {
                 continue;
             }
+            bbox = Some([x0, y0, x1, y1]);
         }
         let Some(m) = d.get(b"Measure").and_then(|o| doc.resolve(o).ok()) else { continue };
         let Some(m) = m.as_dict() else { continue };
@@ -162,15 +266,47 @@ pub fn scale_at(doc: &Document, page: usize, p: Pt) -> Option<Scale> {
         let ratio = m.get(b"R").and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
         let ratio = ratio.trim().to_string();
         let ours = d.get(b"Name").and_then(|o| o.as_string()) == Some(CALIBRATED.as_bytes());
-        found = Some(if ours {
+        let s = if ours {
             Scale { per_pt: c, unit: unit.trim().to_string(), ratio, source: ScaleSource::Calibrated, guessed: false }
         } else if unit.trim().is_empty() {
             unitless(c, ratio)
         } else {
             Scale { per_pt: c, unit: unit.trim().to_string(), ratio, source: ScaleSource::Pdf, guessed: false }
-        });
+        };
+        found = Some((s, bbox));
     }
     found
+}
+
+/// Zonas calibradas o confirmadas de dibujos concretos de la hoja: (dónde
+/// está la escala del dibujo, escala). La última de cada sitio manda.
+pub fn zone_scales(doc: &Document, page: usize) -> Vec<(Pt, Scale)> {
+    let Ok(pg) = doc.page(page) else { return Vec::new() };
+    let Some(vp) = pg.dict.get(b"VP").and_then(|o| doc.resolve(o).ok()) else { return Vec::new() };
+    let Some(arr) = vp.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for v in arr {
+        let Ok(v) = doc.resolve(v) else { continue };
+        let Some(d) = v.as_dict() else { continue };
+        let Some(z) = d.get(ZONE).and_then(|o| doc.resolve(o).ok()) else { continue };
+        let a: Vec<f64> = z.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+        if a.len() != 2 {
+            continue;
+        }
+        let Some(m) = d.get(b"Measure").and_then(|o| doc.resolve(o).ok()) else { continue };
+        let Some(m) = m.as_dict() else { continue };
+        let Some(x) = m.get(b"X").and_then(|o| doc.resolve(o).ok()) else { continue };
+        let Some(fd) = x.as_array().and_then(|a| a.first()).and_then(|o| doc.resolve(o).ok()) else { continue };
+        let Some(fd) = fd.as_dict() else { continue };
+        let Some(c) = fd.get(b"C").and_then(|o| o.as_f64()).filter(|c| *c > 0.0) else { continue };
+        let unit = fd.get(b"U").and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
+        let ratio = m.get(b"R").and_then(|o| o.as_string()).map(text_string).unwrap_or_default();
+        out.push((
+            Pt::new(a[0] as f32, a[1] as f32),
+            Scale { per_pt: c, unit: unit.trim().to_string(), ratio: ratio.trim().to_string(), source: ScaleSource::Calibrated, guessed: false },
+        ));
+    }
+    out
 }
 
 /// Escalas de plano habituales.
@@ -783,14 +919,32 @@ pub fn pick(found: &[Detected], p: Pt) -> Option<&Detected> {
 /// Guarda en la hoja la escala calibrada (como zona /VP que cubre toda la
 /// página), para que al volver a abrir el PDF, aquí o en Acrobat, ya mida bien.
 pub fn set_page_scale(doc: &Document, page: usize, scale: &Scale) -> Result<Vec<u8>> {
+    set_zone_scale(doc, page, None, scale)
+}
+
+/// Zona de una hoja: su recuadro y, si es la de un dibujo concreto de un
+/// plano con varias escalas, dónde está la escala de ese dibujo.
+pub type Zone = ([f64; 4], Option<Pt>);
+
+/// Como [`set_page_scale`], pero solo para una zona de la hoja (`bbox`, en
+/// puntos de la página): en un plano con dibujos a distinta escala, cada
+/// zona guarda la suya. Las calibraciones nuestras que caen dentro de la
+/// zona se sustituyen; las de otras zonas se conservan.
+pub fn set_zone_scale(doc: &Document, page: usize, zone: Option<Zone>, scale: &Scale) -> Result<Vec<u8>> {
     writable(doc)?;
     let pg = doc.page(page)?;
     let mb = pg.media_box;
+    let b = zone.map(|z| z.0).unwrap_or([mb.x0, mb.y0, mb.x1, mb.y1]);
+    let anchor = zone.and_then(|z| z.1);
+    let b = [b[0].min(b[2]), b[1].min(b[3]), b[0].max(b[2]), b[1].max(b[3])];
     let mut vp = Dict::new();
     vp.insert(b"Type".to_vec(), Object::Name(b"Viewport".to_vec()));
-    vp.insert(b"BBox".to_vec(), Object::Array(vec![real(mb.x0), real(mb.y0), real(mb.x1), real(mb.y1)]));
+    vp.insert(b"BBox".to_vec(), Object::Array(vec![real(b[0]), real(b[1]), real(b[2]), real(b[3])]));
     vp.insert(b"Name".to_vec(), Object::String(CALIBRATED.as_bytes().to_vec()));
     vp.insert(b"Measure".to_vec(), Object::Dict(measure_dict(scale)));
+    if let Some(a) = anchor {
+        vp.insert(ZONE.to_vec(), Object::Array(vec![real(a.x as f64), real(a.y as f64)]));
+    }
     // Se quitan calibraciones nuestras anteriores y se pone la nueva al
     // final (manda la última zona que contiene el punto).
     let mut list: Vec<Object> = match pg.dict.get(b"VP") {
@@ -798,11 +952,37 @@ pub fn set_page_scale(doc: &Document, page: usize, scale: &Scale) -> Result<Vec<
         None => Vec::new(),
     };
     list.retain(|o| {
-        let name = doc
-            .resolve(o)
-            .ok()
-            .and_then(|d| d.as_dict().and_then(|d| d.get(b"Name")).and_then(|n| n.as_string()).map(|n| n.to_vec()));
-        name.as_deref() != Some(CALIBRATED.as_bytes())
+        let Ok(r) = doc.resolve(o) else { return true };
+        let Some(d) = r.as_dict() else { return true };
+        if d.get(b"Name").and_then(|n| n.as_string()) != Some(CALIBRATED.as_bytes()) {
+            return true;
+        }
+        // La misma zona de dibujo, calibrada antes: se sustituye.
+        let old_anchor: Vec<f64> = d
+            .get(ZONE)
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|r| r.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()))
+            .unwrap_or_default();
+        if let (Some(a), [x, y]) = (anchor, old_anchor.as_slice()) {
+            if (a.x as f64 - x).hypot(a.y as f64 - y) < 1.0 {
+                return false;
+            }
+        }
+        // Una calibración nuestra anterior: se quita si cae dentro de la nueva.
+        let ob: Vec<f64> = d
+            .get(b"BBox")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|r| r.as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect()))
+            .unwrap_or_default();
+        if ob.len() != 4 {
+            return false;
+        }
+        let tol = 1.0;
+        let inside = ob[0].min(ob[2]) >= b[0] - tol
+            && ob[1].min(ob[3]) >= b[1] - tol
+            && ob[0].max(ob[2]) <= b[2] + tol
+            && ob[1].max(ob[3]) <= b[3] + tol;
+        !inside
     });
     list.push(Object::Dict(vp));
     let mut pd = pg.dict.clone();

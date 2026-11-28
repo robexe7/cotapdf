@@ -662,7 +662,7 @@ pub const TEXT_ACTIONS: [(SelAction, &str); 6] = [
 /// Botones de la barra al seleccionar una anotación.
 pub const ANNOT_ACTIONS: [(SelAction, &str); 2] = [(SelAction::Comment, "Comentario"), (SelAction::Delete, "Borrar")];
 
-type IRect = (i32, i32, i32, i32);
+pub type IRect = (i32, i32, i32, i32);
 
 /// Barra flotante ya colocada en pantalla.
 pub struct ActionBar {
@@ -1402,6 +1402,52 @@ pub fn draw_badge(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str,
     cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x1B3A6B);
     cv.fill(x0 as i32, y0 as i32, (x0 + 3.0 * scale) as i32, (y0 + h) as i32, 0x4C8BF5);
     text.draw(cv, x0 + pad + 2.0 * scale, y0 + pad + size * 0.8, label, size, 0xFFFFFF);
+}
+
+/// Etiqueta de la escala al medir: el texto, la fiabilidad en su color y,
+/// si se puede confirmar, un botón (p. ej. «Es correcta»). Devuelve el
+/// recuadro de la etiqueta y el del botón.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_scale_badge(
+    cv: &mut Canvas,
+    text: &mut Text,
+    x: f64,
+    y: f64,
+    label: &str,
+    trust: &str,
+    color: u32,
+    button: Option<&str>,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> (IRect, Option<IRect>) {
+    let size = 13.0 * scale;
+    let pad = 8.0 * scale;
+    let gap = 10.0 * scale;
+    let tw = text.width(trust, size);
+    let bw = button.map(|b| text.width(b, size) + 2.0 * pad).unwrap_or(0.0);
+    let max = cv.w as f32 - x as f32 - 12.0 * scale - tw - bw - 3.0 * pad - gap;
+    let label = text.fit(label, size, max.max(60.0 * scale));
+    let lw = text.width(&label, size);
+    let h = size + 2.0 * pad;
+    let (x0, y0) = (x as f32, y as f32);
+    let w = pad + 2.0 * scale + lw + gap + tw + pad;
+    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x202329);
+    cv.fill(x0 as i32, y0 as i32, (x0 + 4.0 * scale) as i32, (y0 + h) as i32, color);
+    let base = y0 + pad + size * 0.8;
+    text.draw(cv, x0 + pad + 2.0 * scale, base, &label, size, 0xFFFFFF);
+    text.draw(cv, x0 + pad + 2.0 * scale + lw + gap, base, trust, size, color);
+    let rect = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
+    let btn = button.map(|b| {
+        let bx0 = x0 + w + 6.0 * scale;
+        let r = (bx0 as i32, y0 as i32, (bx0 + bw) as i32, (y0 + h) as i32);
+        let over = mouse.is_some_and(|(mx, my)| {
+            (mx as i32) >= r.0 && (mx as i32) < r.2 && (my as i32) >= r.1 && (my as i32) < r.3
+        });
+        cv.fill(r.0, r.1, r.2, r.3, if over { 0xF2C068 } else { color });
+        text.draw(cv, bx0 + pad, base, b, size, 0x1A1A1A);
+        r
+    });
+    (rect, btn)
 }
 
 /// Etiqueta oscura junto al cursor (la medida mientras se dibuja).

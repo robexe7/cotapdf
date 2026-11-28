@@ -57,14 +57,14 @@ fn medir_en_grupos_calibrar_y_exportar() {
     assert_ne!(all[1].1.color, all[3].1.color);
 
     // Calibrar: esos 200 pt son 5 m. La cota ya hecha pasa a medir 5 m.
-    v.calibrate(0, 200.0, Calibration::Length(5.0)).unwrap();
+    v.calibrate(0, p(200.0, 100.0), 200.0, Calibration::Length(5.0)).unwrap();
     let all = v.all_measures();
     assert_eq!(all[0].1.label, "5,00 m");
     assert_eq!(all[1].1.kind, Kind::Count, "los conteos siguen");
     // Un solo deshacer devuelve la escala y la medida de antes.
     v.undo().unwrap();
     assert_ne!(v.all_measures()[0].1.label, "5,00 m");
-    v.calibrate(0, 200.0, Calibration::Length(5.0)).unwrap();
+    v.calibrate(0, p(200.0, 100.0), 200.0, Calibration::Length(5.0)).unwrap();
 
     // Nombre y grupo desde la lista.
     let id = v.all_measures()[0].1.id;

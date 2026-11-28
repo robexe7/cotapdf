@@ -159,9 +159,37 @@ fn csv_para_excel_en_espanol() {
     let csv = medidas::csv(&ms);
     assert!(csv.starts_with('\u{FEFF}'), "con BOM para los acentos");
     let lines: Vec<&str> = csv.trim_start_matches('\u{FEFF}').lines().collect();
-    assert_eq!(lines[0], "Hoja;Grupo;Nombre;Tipo;Valor;Unidad;Escala");
+    assert_eq!(lines[0], "Hoja;Grupo;Nombre;Tipo;Valor;Unidad;Escala;Fiabilidad");
     // Campo con ; y comillas, entre comillas; coma decimal.
-    assert_eq!(lines[1], "1;\"Muros; exteriores\";\"Muro \"\"A\"\"\";Distancia;2,500;m;1:100");
+    assert_eq!(lines[1], "1;\"Muros; exteriores\";\"Muro \"\"A\"\"\";Distancia;2,500;m;1:100;Verificada");
     assert!(csv.contains("\"Muros; exteriores\";2;4,000;m"), "{csv}");
     assert!(csv.contains("Puertas;1;1;ud"), "{csv}");
+}
+
+#[test]
+fn fiabilidad_de_la_escala() {
+    use motor::measure::{ScaleSource, Trust};
+    // Una escala detectada en el dibujo, con el rótulo en contra.
+    let mut det = Scale::ratio(100.0);
+    det.source = ScaleSource::Bar;
+    det.ratio = "1:100 (el rótulo dice 1:50)".into();
+    assert_eq!(det.trust(), Trust::Detected);
+    assert!(det.warning().unwrap().contains("no coinciden"));
+    let ok = det.confirmed();
+    assert_eq!((ok.trust(), ok.ratio.as_str(), ok.warning()), (Trust::Verified, "1:100", None));
+    assert_eq!(Scale::paper().trust(), Trust::None);
+    assert!(Trust::None < Trust::Detected && Trust::Detected < Trust::Pdf && Trust::Pdf < Trust::Verified);
+
+    // La medida recuerda con qué fiabilidad se hizo, también al renombrarla.
+    let d = Document::from_bytes(pdf()).unwrap();
+    let m = NewMeasure { kind: Kind::Distance, points: &[p(10.0, 10.0), p(200.0, 10.0)], scale: &det, px: 1.0, group: "", name: "", color: [0.0, 0.0, 1.0], number: 1 };
+    let d = Document::from_bytes(medidas::add(&d, 0, &m).unwrap()).unwrap();
+    let id = medidas::list(&d, 0)[0].id;
+    assert_eq!(medidas::list(&d, 0)[0].trust, Trust::Detected);
+    let d = Document::from_bytes(medidas::set_meta(&d, 0, id, None, Some("Fachada"), None).unwrap()).unwrap();
+    assert_eq!(medidas::list(&d, 0)[0].trust, Trust::Detected, "renombrar no la confirma");
+    assert!(medidas::csv(&[(0, medidas::list(&d, 0)[0].clone())]).contains(";Sin confirmar"));
+    // Confirmar la escala la deja verificada.
+    let d = Document::from_bytes(medidas::rescale(&d, 0, &ok).unwrap()).unwrap();
+    assert_eq!(medidas::list(&d, 0)[0].trust, Trust::Verified);
 }

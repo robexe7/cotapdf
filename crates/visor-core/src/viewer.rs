@@ -16,7 +16,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use motor::annot::{AnnotInfo, Markup, Shape};
-use motor::measure::{Calibration, Scale, ScaleSource};
+use motor::measure::{Calibration, Scale, ScaleSource, Trust, Zone};
+use std::sync::atomic::Ordering;
 use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, Scope, TileKey, TILE};
@@ -79,6 +80,11 @@ pub struct Viewer {
     /// y las que se están analizando.
     measures: Arc<std::sync::Mutex<std::collections::HashMap<usize, Arc<PageMeasure>>>>,
     measuring: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    /// Repaso de las escalas de todas las hojas en segundo plano: si está en
+    /// marcha y para qué versión del análisis (cambia al rehacerlo).
+    scan_running: Arc<std::sync::atomic::AtomicBool>,
+    scan_gen: Arc<AtomicU64>,
+    summary_cache: std::sync::Mutex<Option<((u64, usize), ScaleSummary)>>,
     /// Identidad de las páginas (para saber si el análisis sigue valiendo).
     page_ids: Vec<motor::ObjRef>,
     /// Carpeta de copias de seguridad al guardar (None: sin copias).
@@ -103,6 +109,27 @@ pub struct PageMeasure {
     pub geom: std::sync::OnceLock<motor::snap::Geometry>,
     /// Escalas encontradas en el dibujo (barras y rótulos), por zonas.
     pub scales: Vec<motor::measure::Detected>,
+}
+
+/// Escalas de todo el documento, hoja a hoja.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScaleSummary {
+    /// Hojas por fiabilidad (la peor de sus zonas): índice = `Trust as usize`
+    /// (0 sin escala, 1 sin confirmar, 2 del PDF, 3 verificada).
+    pub pages: [Vec<usize>; 4],
+    /// Hojas con dibujos a distinta escala.
+    pub zoned: Vec<usize>,
+    /// Hojas aún por analizar.
+    pub pending: usize,
+}
+
+impl ScaleSummary {
+    /// Hojas que conviene revisar (sin confirmar o sin escala), en orden.
+    pub fn to_check(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = self.pages[0].iter().chain(&self.pages[1]).copied().collect();
+        v.sort_unstable();
+        v
+    }
 }
 
 /// Cómo volver a la versión anterior del documento.
@@ -227,6 +254,9 @@ impl Viewer {
             annots: Default::default(),
             measures: Default::default(),
             measuring: Default::default(),
+            scan_running: Default::default(),
+            scan_gen: Default::default(),
+            summary_cache: Default::default(),
             page_ids: Vec::new(),
             backup_dir: None,
             last_backup: None,
@@ -878,11 +908,13 @@ impl Viewer {
             (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
         if ids != self.page_ids || relayout || scope == Scope::All {
             self.measures.lk().clear();
+            self.scan_gen.fetch_add(1, Ordering::SeqCst);
         } else if let Scope::Content(pages) = &scope {
             let mut m = self.measures.lk();
             for p in pages {
                 m.remove(p);
             }
+            self.scan_gen.fetch_add(1, Ordering::SeqCst);
         }
         self.page_ids = ids;
         self.page_layers.clear();
@@ -1088,19 +1120,110 @@ impl Viewer {
     /// unidad; la detectada en el dibujo para esa zona (barra de escala
     /// gráfica o rótulo); la del PDF con unidad supuesta; mm de papel.
     pub fn measure_scale(&self, page: usize, p: Pt) -> Scale {
-        let vp = motor::measure::scale_at(&self.engine.shared.doc, page, p);
+        let doc = &self.engine.shared.doc;
+        let pm = self.page_measure(page);
+        if pm.is_none() {
+            self.want_measure(page);
+        }
+        let det = pm.as_ref().and_then(|m| motor::measure::pick(&m.scales, p).cloned());
+        // En un plano con dibujos a distinta escala, la zona de ese dibujo
+        // calibrada o confirmada por el usuario.
+        if let Some(d) = &det {
+            let near = |a: Pt| ((a.x - d.at.x) as f64).hypot((a.y - d.at.y) as f64) < 1.0;
+            if let Some((_, s)) = motor::measure::zone_scales(doc, page).into_iter().rev().find(|(a, _)| near(*a)) {
+                return s;
+            }
+        }
+        let vp = motor::measure::scale_at(doc, page, p);
         if let Some(s) = vp.as_ref().filter(|s| s.source == ScaleSource::Calibrated || !s.guessed) {
             return s.clone();
         }
-        match self.page_measure(page) {
-            Some(m) => {
-                if let Some(d) = motor::measure::pick(&m.scales, p) {
-                    return d.scale.clone();
-                }
-            }
-            None => self.want_measure(page),
+        if let Some(d) = det {
+            return d.scale;
         }
         vp.unwrap_or_else(Scale::paper)
+    }
+
+    /// Zona de la hoja a la que pertenece `p` para calibrar o confirmar: la
+    /// del PDF (si la escala sale de una zona suya), o la del dibujo en un
+    /// plano con dibujos a distinta escala. None: toda la hoja.
+    pub fn scale_zone(&self, page: usize, p: Pt) -> Option<Zone> {
+        let doc = &self.engine.shared.doc;
+        let pg = doc.page(page).ok()?;
+        let mb = pg.media_box;
+        let s = self.measure_scale(page, p);
+        if s.source == ScaleSource::Pdf {
+            let (_, b) = motor::measure::viewport_at(doc, page, p)?;
+            let b = b?;
+            let (pw, ph) = (mb.x1 - mb.x0, mb.y1 - mb.y0);
+            let whole = (b[2] - b[0]) >= pw * 0.98 && (b[3] - b[1]) >= ph * 0.98;
+            return (!whole).then_some((b, None));
+        }
+        if !self.has_zones(page) {
+            return None;
+        }
+        let m = self.page_measure(page)?;
+        let mine = motor::measure::pick(&m.scales, p)?.clone();
+        // Recuadro aproximado de la zona (para otros programas): las partes
+        // de la hoja más cerca de esta escala que de las demás.
+        let n = 48;
+        let (dx, dy) = ((mb.x1 - mb.x0) / n as f64, (mb.y1 - mb.y0) / n as f64);
+        let mut b: Option<[f64; 4]> = None;
+        for i in 0..n {
+            for j in 0..n {
+                let (cx, cy) = (mb.x0 + (i as f64 + 0.5) * dx, mb.y0 + (j as f64 + 0.5) * dy);
+                if motor::measure::pick(&m.scales, Pt::new(cx as f32, cy as f32)).is_some_and(|d| d.at == mine.at) {
+                    let c = [cx - dx / 2.0, cy - dy / 2.0, cx + dx / 2.0, cy + dy / 2.0];
+                    b = Some(match b {
+                        None => c,
+                        Some(o) => [o[0].min(c[0]), o[1].min(c[1]), o[2].max(c[2]), o[3].max(c[3])],
+                    });
+                }
+            }
+        }
+        Some((b?, Some(mine.at)))
+    }
+
+    /// Pone la escala `s` en la zona de `at` (o en toda la hoja) y recalcula
+    /// las medidas de esa zona, en una sola edición.
+    fn set_scale_at(&mut self, page: usize, at: Pt, s: Scale) -> motor::Result<Scale> {
+        let zone = self.scale_zone(page, at);
+        let bytes = motor::measure::set_zone_scale(&self.engine.shared.doc, page, zone, &s)?;
+        let doc = Document::from_bytes(bytes)?;
+        // Las medidas ya hechas en esa zona se recalculan con la nueva escala
+        // (en la misma edición: un solo deshacer lo devuelve todo).
+        let scales = self.page_measure(page).map(|m| m.scales.clone()).unwrap_or_default();
+        let in_zone = |m: &motor::medidas::Measure| match zone {
+            None => true,
+            Some((b, None)) => {
+                let (cx, cy) = ((m.rect[0] + m.rect[2]) / 2.0, (m.rect[1] + m.rect[3]) / 2.0);
+                cx >= b[0] && cx <= b[2] && cy >= b[1] && cy <= b[3]
+            }
+            Some((_, Some(a))) => {
+                let c = Pt::new(((m.rect[0] + m.rect[2]) / 2.0) as f32, ((m.rect[1] + m.rect[3]) / 2.0) as f32);
+                motor::measure::pick(&scales, c).is_some_and(|d| d.at == a)
+            }
+        };
+        let bytes = if motor::medidas::list(&doc, page).iter().any(|m| m.kind != motor::medidas::Kind::Count && in_zone(m)) {
+            motor::medidas::rescale_where(&doc, page, &in_zone, &s)?
+        } else {
+            doc.data().to_vec()
+        };
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
+        Ok(s)
+    }
+
+    /// «Es correcta»: la escala detectada en `p` pasa a verificada (se guarda
+    /// en el PDF, solo para esa zona si la hoja tiene varias).
+    pub fn confirm_scale(&mut self, page: usize, p: Pt) -> motor::Result<Scale> {
+        let s = self.measure_scale(page, p);
+        if s.trust() == Trust::None {
+            return Err(motor::Error::invalid("esta hoja no tiene escala que confirmar: calíbrala"));
+        }
+        if s.trust() == Trust::Verified {
+            return Ok(s);
+        }
+        self.set_scale_at(page, p, s.confirmed())
     }
 
     /// La hoja ya está analizada (escalas detectadas y geometría para el imán).
@@ -1108,9 +1231,11 @@ impl Viewer {
         self.measures.lk().get(&page).cloned()
     }
 
-    /// Pide analizar la hoja en segundo plano (si no lo está ya).
+    /// Pide analizar la hoja en segundo plano (si no lo está ya): primero las
+    /// escalas y luego el índice para el imán.
     pub fn want_measure(&self, page: usize) {
-        if self.measures.lk().contains_key(&page) || !self.measuring.lk().insert(page) {
+        let have = self.measures.lk().get(&page).cloned();
+        if have.as_ref().is_some_and(|m| m.geom.get().is_some()) || !self.measuring.lk().insert(page) {
             return;
         }
         let shared = self.engine.shared.clone();
@@ -1130,24 +1255,41 @@ impl Viewer {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
-            if let (Some(list), Some(text)) = (list, texts.load(&shared.doc, page)) {
-                // 1. La escala: solo hacen falta las líneas junto a los números
-                //    de las posibles barras de escala (milisegundos).
-                let long = shared.doc.page(page).map(|p| {
-                    let (w, h) = p.size();
-                    w.max(h)
-                });
-                let scales = motor::sync::guard(|| {
-                    motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), long.unwrap_or(842.0))
-                })
-                .unwrap_or_default();
-                let m = Arc::new(PageMeasure { geom: std::sync::OnceLock::new(), scales });
-                measures.lk().insert(page, m.clone());
-                notify();
-                // 2. El imán: índice de todas las líneas (en un plano enorme,
-                //    unas décimas de segundo; para entonces el ratón aún va de camino).
-                if let Some(g) = motor::sync::guard(|| motor::snap::Geometry::from_display_list(&list)) {
-                    let _ = m.geom.set(g);
+            let Some(list) = list else {
+                measuring.lk().remove(&page);
+                return;
+            };
+            let m = match have {
+                Some(m) => m,
+                None => {
+                    let Some(text) = texts.load(&shared.doc, page) else {
+                        measuring.lk().remove(&page);
+                        return;
+                    };
+                    // 1. La escala: solo hacen falta las líneas junto a los
+                    //    números de las posibles barras de escala (milisegundos).
+                    let long = shared.doc.page(page).map(|p| {
+                        let (w, h) = p.size();
+                        w.max(h)
+                    });
+                    let scales = motor::sync::guard(|| {
+                        motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), long.unwrap_or(842.0))
+                    })
+                    .unwrap_or_default();
+                    let m = Arc::new(PageMeasure { geom: std::sync::OnceLock::new(), scales });
+                    measures.lk().entry(page).or_insert(m).clone()
+                }
+            };
+            notify();
+            // 2. El imán: índice de todas las líneas (en un plano enorme,
+            //    unas décimas de segundo; para entonces el ratón aún va de camino).
+            if m.geom.get().is_none() {
+                match motor::sync::guard(|| motor::snap::Geometry::from_display_list(&list)) {
+                    Some(g) => {
+                        let _ = m.geom.set(g);
+                    }
+                    // Si falla, la hoja se queda sin imán (no se reintenta).
+                    None => return,
                 }
             }
             measuring.lk().remove(&page);
@@ -1155,10 +1297,119 @@ impl Viewer {
         });
     }
 
+    /// Repasa en segundo plano las escalas de todas las hojas (una a una, sin
+    /// tocar la caché del dibujo), para el resumen del documento.
+    pub fn scan_scales(&self) {
+        let n = self.page_count();
+        if self.measures.lk().len() >= n || self.scan_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let gen = self.scan_gen.load(Ordering::SeqCst);
+        let shared = self.engine.shared.clone();
+        let measures = self.measures.clone();
+        let measuring = self.measuring.clone();
+        let running = self.scan_running.clone();
+        let scan_gen = self.scan_gen.clone();
+        let notify = self.notify.clone();
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            for page in 0..n {
+                if scan_gen.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                if measures.lk().contains_key(&page) || measuring.lk().contains(&page) {
+                    continue;
+                }
+                let scales = motor::sync::guard(|| {
+                    let p = shared.doc.page(page).ok()?;
+                    let (list, text) = motor::render::build_content_and_text(&shared.doc, &p).ok()?;
+                    let (w, h) = p.size();
+                    Some(motor::measure::detect_scales(&text, &motor::snap::ListSegments(&list), w.max(h)))
+                })
+                .flatten()
+                .unwrap_or_default();
+                if scan_gen.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                measures
+                    .lk()
+                    .entry(page)
+                    .or_insert_with(|| Arc::new(PageMeasure { geom: std::sync::OnceLock::new(), scales }));
+                if last.elapsed() > Duration::from_millis(250) {
+                    last = Instant::now();
+                    notify();
+                }
+            }
+            running.store(false, Ordering::SeqCst);
+            notify();
+        });
+    }
+
+    /// Centro de una hoja, en puntos de la página.
+    pub fn page_center(&self, page: usize) -> Pt {
+        match self.engine.shared.doc.page(page) {
+            Ok(p) => Pt::new(((p.media_box.x0 + p.media_box.x1) / 2.0) as f32, ((p.media_box.y0 + p.media_box.y1) / 2.0) as f32),
+            Err(_) => Pt::new(0.0, 0.0),
+        }
+    }
+
+    /// Hojas ya analizadas y total.
+    pub fn scan_progress(&self) -> (usize, usize) {
+        let n = self.page_count();
+        (self.measures.lk().keys().filter(|&&p| p < n).count(), n)
+    }
+
+    /// La hoja tiene dibujos a distinta escala (según lo detectado).
+    pub fn has_zones(&self, page: usize) -> bool {
+        self.page_measure(page).is_some_and(|m| {
+            let Some(f) = m.scales.first() else { return false };
+            m.scales.iter().any(|d| d.scale.unit != f.scale.unit || (d.scale.per_pt / f.scale.per_pt - 1.0).abs() >= 0.01)
+        })
+    }
+
+    /// Fiabilidad de la escala de una hoja: la peor de sus zonas (None si aún
+    /// no está analizada).
+    pub fn page_trust(&self, page: usize) -> Option<Trust> {
+        let m = self.page_measure(page)?;
+        let pg = self.engine.shared.doc.page(page).ok()?;
+        let mb = pg.media_box;
+        let mut pts = vec![Pt::new(((mb.x0 + mb.x1) / 2.0) as f32, ((mb.y0 + mb.y1) / 2.0) as f32)];
+        pts.extend(m.scales.iter().map(|d| d.at));
+        pts.into_iter().map(|p| self.measure_scale(page, p).trust()).min()
+    }
+
+    /// Resumen de las escalas del documento (de lo analizado hasta ahora).
+    /// Se calcula una vez por versión del documento y hojas analizadas.
+    pub fn scale_summary(&self) -> ScaleSummary {
+        let key = (self.edits, self.scan_progress().0);
+        if let Some((k, s)) = self.summary_cache.lk().as_ref() {
+            if *k == key {
+                return s.clone();
+            }
+        }
+        let s = self.compute_scale_summary();
+        *self.summary_cache.lk() = Some((key, s.clone()));
+        s
+    }
+
+    fn compute_scale_summary(&self) -> ScaleSummary {
+        let mut out = ScaleSummary::default();
+        for page in 0..self.page_count() {
+            match self.page_trust(page) {
+                Some(t) => out.pages[t as usize].push(page),
+                None => out.pending += 1,
+            }
+            if self.has_zones(page) {
+                out.zoned.push(page);
+            }
+        }
+        out
+    }
+
     /// Punto del dibujo al que engancharse cerca de `p` (radio en puntos).
     pub fn snap(&self, page: usize, p: Pt, radius: f32) -> Option<motor::snap::Snap> {
-        match self.page_measure(page) {
-            Some(m) => m.geom.get().and_then(|g| g.snap(p, radius)),
+        match self.page_measure(page).and_then(|m| m.geom.get().map(|g| g.snap(p, radius))) {
+            Some(s) => s,
             None => {
                 self.want_measure(page);
                 None
@@ -1169,22 +1420,14 @@ impl Viewer {
     /// Calibra la escala de la hoja: `pts` puntos de la página miden lo
     /// escrito (una longitud o una escala 1:n). Se guarda en el propio PDF
     /// (con deshacer) para que al reabrirlo ya mida bien.
-    pub fn calibrate(&mut self, page: usize, pts: f64, c: Calibration) -> motor::Result<Scale> {
+    /// `at` es un punto de la línea trazada: en un plano con dibujos a
+    /// distinta escala, solo se calibra la zona de ese dibujo.
+    pub fn calibrate(&mut self, page: usize, at: Pt, pts: f64, c: Calibration) -> motor::Result<Scale> {
         let s = match c {
             Calibration::Length(m) => Scale::calibrated(pts, m),
             Calibration::Ratio(n) => Scale::ratio(n),
         };
-        let bytes = motor::measure::set_page_scale(&self.engine.shared.doc, page, &s)?;
-        // Las medidas ya hechas en la hoja se recalculan con la nueva escala
-        // (en la misma edición: un solo deshacer lo devuelve todo).
-        let doc = Document::from_bytes(bytes)?;
-        let bytes = if motor::medidas::list(&doc, page).iter().any(|m| m.kind != motor::medidas::Kind::Count) {
-            motor::medidas::rescale(&doc, page, &s)?
-        } else {
-            doc.data().to_vec()
-        };
-        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
-        Ok(s)
+        self.set_scale_at(page, at, s)
     }
 
     /// Punto de la pantalla de un punto de la página.

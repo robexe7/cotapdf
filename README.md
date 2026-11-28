@@ -89,7 +89,13 @@ nuevas («Solados», «Puertas»...: cada grupo con su color); Retroceso quita e
 último punto y Esc descarta; la medida se ve en directo junto al cursor;
 botón **Lista de medidas** (o tecla M): todas las medidas por grupos con sus
 totales (de la hoja o de todo el documento), clic para ir a una, «···» para
-cambiarle el nombre o el grupo, y **Exportar a Excel (CSV)**; arriba a la izquierda, la escala que se está
+cambiarle el nombre o el grupo, y **Exportar a Excel (CSV)**; arriba, cuántas
+hojas tienen la escala verificada, del PDF, sin confirmar o sin escala, y
+«Revisar» lleva a la siguiente por confirmar;
+la etiqueta de arriba dice con qué escala se mide y si fiarse de ella, por
+colores (verde verificada, azul del PDF, ámbar sin confirmar, rojo sin
+escala), con un botón **Es correcta** para confirmar la detectada y avisos si
+el rótulo y la barra no coinciden o la hoja tiene dibujos a distinta escala; arriba a la izquierda, la escala que se está
 usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
 △ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
 
@@ -224,6 +230,13 @@ fichero de cero (test `edicion_rapida`).
       las que hacen otros programas. Calibrar una hoja recalcula lo ya
       medido en ella (un solo Ctrl+Z lo deshace). Totales por grupo, hoja y
       documento, y CSV para el Excel en español (punto y coma, coma decimal).
+- [x] **Fiabilidad de la escala:** cada zona sabe si su escala está
+      verificada (calibrada o confirmada), viene del PDF, está detectada sin
+      confirmar o no existe. En un plano con dibujos a distinta escala,
+      confirmar o calibrar uno no toca los demás (se guarda por zona en el
+      PDF, con un recuadro aproximado para otros programas). Cada medida
+      guarda con qué fiabilidad se hizo (columna «Fiabilidad» en el Excel).
+      Repaso de todas las hojas en segundo plano para el resumen.
 - [ ] **Fase 3 (resto):** reflujo de párrafos, incrustar subconjuntos de
       fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
       elegir colores y grosores.

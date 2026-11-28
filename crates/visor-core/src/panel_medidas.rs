@@ -1,7 +1,7 @@
 //! Panel «Medidas»: la lista de todas las medidas, agrupadas, con sus
 //! totales, para ir a cada una y exportarlas a Excel.
 
-use motor::measure::fmt_num;
+use motor::measure::{fmt_num, Trust};
 use motor::medidas::{totals, Kind, Measure};
 
 use crate::ui::{Canvas, Text};
@@ -20,7 +20,9 @@ pub enum Row {
     /// Cabecera de un grupo, con sus totales ("12,40 m² · 5 ud").
     Group { name: String, color: u32, count: usize, totals: String },
     /// Una medida: `idx` es su posición en la lista de medidas.
-    Item { idx: usize, title: String, value: String, color: u32 },
+    Item { idx: usize, title: String, value: String, color: u32, trust: Trust },
+    /// Aviso arriba de la lista ("2 medidas con escala sin confirmar").
+    Warning(String),
     /// Suma de todo lo que se ve.
     Total { totals: String },
     /// Aviso cuando no hay nada.
@@ -38,6 +40,17 @@ pub enum MeasureAction {
     /// Abrir las opciones (nombre, grupo) de la medida `idx`; la y es la
     /// de la fila, relativa al panel.
     Edit(usize, f32),
+    /// Ir a la siguiente hoja con la escala por revisar.
+    Review,
+}
+
+/// Línea de las escalas del documento en la cabecera del panel.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScaleLine {
+    pub text: String,
+    pub color: u32,
+    /// Hay hojas por revisar (se muestra «Revisar ›»).
+    pub review: bool,
 }
 
 /// Color de pantalla de un color del PDF.
@@ -94,6 +107,13 @@ pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
     }
     groups.sort_by_key(|g| (g.is_empty(), g.to_lowercase()));
     let mut rows = Vec::new();
+    let unsure = shown.iter().filter(|&&i| ms[i].1.trust <= Trust::Detected).count();
+    if unsure > 0 {
+        rows.push(Row::Warning(match unsure {
+            1 => "1 medida con escala sin confirmar (en ámbar)".into(),
+            n => format!("{n} medidas con escala sin confirmar (en ámbar)"),
+        }));
+    }
     for g in groups {
         let items: Vec<usize> = shown.iter().copied().filter(|&i| ms[i].1.group == g).collect();
         let first = &ms[items[0]].1;
@@ -108,7 +128,7 @@ pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
             let what = describe(m);
             let title = if page.is_some() { what } else { format!("H{} · {what}", p + 1) };
             let value = if m.kind == Kind::Count { "1 ud".to_string() } else { m.label.clone() };
-            rows.push(Row::Item { idx: i, title, value, color: rgb(m.color) });
+            rows.push(Row::Item { idx: i, title, value, color: rgb(m.color), trust: m.trust });
         }
     }
     rows.push(Row::Total { totals: totals_text(shown.iter().map(|&i| &ms[i].1)) });
@@ -145,7 +165,7 @@ impl MeasurePanel {
 
     /// (alto de la cabecera, alto de fila, tamaño de letra)
     fn metrics(scale: f32) -> (f32, f32, f32) {
-        (108.0 * scale, 26.0 * scale, 13.0 * scale)
+        (160.0 * scale, 26.0 * scale, 13.0 * scale)
     }
 
     fn row_h(r: &Row, row: f32) -> f32 {
@@ -192,13 +212,21 @@ impl MeasurePanel {
         [(pad, a0, half - 2.0 * scale, a1), (half + 2.0 * scale, a0, w - pad, a1), (pad, b0, w - pad, b1)]
     }
 
+    /// Botón «Revisar ›» de la línea de escalas.
+    fn review_button(w: f32, scale: f32) -> (f32, f32, f32, f32) {
+        let pad = 14.0 * scale;
+        (pad, 126.0 * scale, w - pad, 150.0 * scale)
+    }
+
     /// Clic en (x, y) relativo a la esquina del panel.
     pub fn click(&self, x: f32, y: f32, rows: &[Row], w: f32, scale: f32) -> Option<MeasureAction> {
         let (head, _, _) = Self::metrics(scale);
         if y < head {
             let b = Self::buttons(w, scale);
             let inside = |r: (f32, f32, f32, f32)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
-            return if inside(b[0]) {
+            return if inside(Self::review_button(w, scale)) {
+                Some(MeasureAction::Review)
+            } else if inside(b[0]) {
                 Some(MeasureAction::Scope(false))
             } else if inside(b[1]) {
                 Some(MeasureAction::Scope(true))
@@ -218,7 +246,17 @@ impl MeasurePanel {
 
     /// Dibuja el panel ocupando las columnas [x0, x0 + ancho) de `cv`.
     /// `mouse` es la posición del ratón relativa al panel, si está encima.
-    pub fn draw(&mut self, cv: &mut Canvas, x0: i32, rows: &[Row], count: usize, mouse: Option<(f32, f32)>, scale: f32) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        cv: &mut Canvas,
+        x0: i32,
+        rows: &[Row],
+        count: usize,
+        scales: &ScaleLine,
+        mouse: Option<(f32, f32)>,
+        scale: f32,
+    ) {
         let pw = self.width(scale) as i32;
         let h = cv.h as i32;
         let (head, row, size) = Self::metrics(scale);
@@ -260,7 +298,7 @@ impl MeasurePanel {
                         b.draw(cv, tx, base, &nm, size, TEXT);
                     }
                 }
-                Row::Item { title, value, color, .. } => {
+                Row::Item { title, value, color, trust, .. } => {
                     if hover == Some(i) {
                         cv.fill(x0 + 1, ry as i32, x0 + pw, (ry + rh) as i32, HOVER);
                     }
@@ -271,7 +309,12 @@ impl MeasurePanel {
                     let edit_x = fx + pw as f32 - 30.0 * scale;
                     if let Some(t) = self.text.as_mut() {
                         let vw = t.width(value, size);
-                        t.draw(cv, edit_x - vw, base, value, size, TEXT);
+                        let vc = match trust {
+                            Trust::None => 0xE5574A,
+                            Trust::Detected => 0xE8A93C,
+                            _ => TEXT,
+                        };
+                        t.draw(cv, edit_x - vw, base, value, size, vc);
                         let tx = dx + d + 10.0 * scale;
                         let tt = t.fit(title, size, edit_x - vw - tx - 10.0 * scale);
                         t.draw(cv, tx, base, &tt, size, 0xC8CACE);
@@ -294,6 +337,13 @@ impl MeasurePanel {
                     if let Some(t) = self.text.as_mut() {
                         let tot = t.fit(totals, 12.5 * scale, right - fx - pad);
                         t.draw(cv, fx + pad, base + row * 0.8, &tot, 12.5 * scale, 0xB8D0F0);
+                    }
+                }
+                Row::Warning(msg) => {
+                    cv.fill(x0 + 1, ry as i32, x0 + pw, (ry + rh) as i32, 0x3A3222);
+                    if let Some(t) = self.text.as_mut() {
+                        let m = t.fit(msg, 12.5 * scale, right - fx - pad);
+                        t.draw(cv, fx + pad, ry + rh / 2.0 + 12.5 * scale * 0.36, &m, 12.5 * scale, 0xE8A93C);
                     }
                 }
                 Row::Empty(msg) => {
@@ -340,6 +390,20 @@ impl MeasurePanel {
                 let col = if on { 0x9CC2FF } else { TEXT };
                 t.draw(cv, fx + (b.0 + b.2 - lw) / 2.0, (b.1 + b.3) / 2.0 + ls * 0.36, label, ls, col);
             }
+            // Escalas del documento y «Revisar ›».
+            let rb = Self::review_button(pw as f32, scale);
+            let ls = 12.0 * scale;
+            let line = t.fit(&scales.text, ls, pw as f32 - 2.0 * pad - 14.0 * scale);
+            let ly = 112.0 * scale;
+            cv.fill((fx + pad) as i32, (ly - 7.0 * scale) as i32, (fx + pad + 8.0 * scale) as i32, (ly + 1.0 * scale) as i32, scales.color);
+            t.draw(cv, fx + pad + 14.0 * scale, ly, &line, ls, 0xC8CACE);
+            if scales.review {
+                let over = mouse.is_some_and(|(mx, my)| mx >= rb.0 && mx < rb.2 && my >= rb.1 && my < rb.3);
+                cv.fill((fx + rb.0) as i32, rb.1 as i32, (fx + rb.2) as i32, rb.3 as i32, if over { 0xF2C068 } else { 0xE8A93C });
+                let label = "Revisar las hojas con la escala sin confirmar ›";
+                let lw = t.width(label, ls);
+                t.draw(cv, fx + (rb.0 + rb.2 - lw) / 2.0, (rb.1 + rb.3) / 2.0 + ls * 0.36, label, ls, 0x1A1A1A);
+            }
         }
     }
 }
@@ -365,6 +429,7 @@ mod tests {
             rect: [0.0; 4],
             ours: true,
             number: if kind == Kind::Count { 1 } else { 0 },
+            trust: if name == "?" { Trust::Detected } else { Trust::Verified },
         }
     }
 
@@ -394,6 +459,9 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item { .. })).count(), 3);
         assert!(matches!(&rows[rows.len() - 1], Row::Total { totals } if totals == "4,50 m² · 2,50 m · 1 ud"));
         assert!(matches!(build_rows(&ms, Some(7))[0], Row::Empty(_)));
+        // Medidas con la escala sin confirmar: aviso arriba.
+        let ms2 = vec![(0, m(Kind::Distance, "", "?", 2.5, "m", "2,50 m"))];
+        assert_eq!(build_rows(&ms2, None)[0], Row::Warning("1 medida con escala sin confirmar (en ámbar)".into()));
     }
 
     #[test]
@@ -409,5 +477,6 @@ mod tests {
         assert_eq!(p.click(330.0, y, &rows, 340.0, s), Some(MeasureAction::Edit(0, head + row * 1.9)));
         assert_eq!(p.click(300.0, 80.0, &rows, 340.0, s), Some(MeasureAction::Export));
         assert_eq!(p.click(250.0, 50.0, &rows, 340.0, s), Some(MeasureAction::Scope(true)));
+        assert_eq!(p.click(300.0, 135.0, &rows, 340.0, s), Some(MeasureAction::Review));
     }
 }

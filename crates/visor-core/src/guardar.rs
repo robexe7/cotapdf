@@ -212,7 +212,11 @@ pub fn recuperacion_pendiente(dir: &Path, original: &Path) -> Option<(PathBuf, S
     }
     let cuando = std::fs::metadata(&pdf).ok()?.modified().ok()?;
     let del_fichero = std::fs::metadata(original).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-    (cuando > del_fichero).then_some((pdf, cuando))
+    // Misma hora también vale: en discos que guardan la hora con poca
+    // precisión (USB en FAT: 2 s) la copia y el fichero pueden coincidir. Al
+    // guardar se borra la recuperación, así que solo hay que descartar la que
+    // es más vieja que el fichero (lo cambió otro programa después).
+    (cuando >= del_fichero).then_some((pdf, cuando))
 }
 
 /// Ya no hace falta la recuperación (se guardó o se descartó).
@@ -312,6 +316,11 @@ mod tests {
         assert_eq!(std::fs::read(pdf).unwrap(), b"CAMBIOS SIN GUARDAR");
         // Otro documento no la ve.
         assert!(recuperacion_pendiente(&rec, &d.join("otro.pdf")).is_none());
+        // Si otro programa cambia el fichero después, la copia ya no vale.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&f, b"CAMBIADO POR OTRO").unwrap();
+        assert!(recuperacion_pendiente(&rec, &f).is_none());
+        guardar_recuperacion(&rec, &f, b"OTRA VEZ").unwrap();
         borrar_recuperacion(&rec, &f);
         assert!(recuperacion_pendiente(&rec, &f).is_none());
         let _ = std::fs::remove_dir_all(&d);

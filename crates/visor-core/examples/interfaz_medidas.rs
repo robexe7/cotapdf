@@ -73,16 +73,33 @@ fn main() {
     let menu = Menu::layout(&text, items, anchor, (vw as i32, vh as i32), Some(2), scale);
     {
         let mut cv = Canvas { px: &mut view, w: vw as usize, h: vh as usize };
+        visor_core::ui::draw_scale_badge(
+            &mut cv,
+            &mut text,
+            10.0,
+            10.0,
+            "Área · Grupo «Solados» · escala 1:100 (escala gráfica del plano)",
+            "sin confirmar",
+            0xE8A93C,
+            Some("Es correcta"),
+            None,
+            scale,
+        );
         menu.draw(&mut cv, &mut text, Some((anchor.0 + 40.0, menu.rect.1 as f64 + 26.0 * 3.5)), scale);
     }
     // Panel a la derecha.
     let ms = v.all_measures();
     let rows = build_rows(&ms, None);
     let n = rows.iter().filter(|r| matches!(r, Row::Item { .. })).count();
+    let line = visor_core::panel_medidas::ScaleLine {
+        text: "Hojas: 1 verificada · 2 sin confirmar · 1 sin escala".into(),
+        color: 0xE8A93C,
+        review: true,
+    };
     let mut pb = vec![0u32; (pw * vh) as usize];
     {
         let mut cv = Canvas { px: &mut pb, w: pw as usize, h: vh as usize };
-        panel.draw(&mut cv, 0, &rows, n, Some((200.0, 108.0 + 26.0 * 1.9 + 13.0)), scale);
+        panel.draw(&mut cv, 0, &rows, n, &line, Some((200.0, 160.0 + 26.0 * 3.9 + 13.0)), scale);
     }
     for row in 0..vh as usize {
         let o = (row + top as usize) * W as usize;
