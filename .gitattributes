@@ -11,3 +11,4 @@
 *.t1    binary
 *.ico   binary
 *.exe   binary
+*.rgba  binary

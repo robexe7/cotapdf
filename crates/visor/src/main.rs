@@ -1,4 +1,4 @@
-//! Visor PDF de escritorio.
+//! Cota PDF: visor y editor de PDF de escritorio.
 //!
 //!   visor [fichero.pdf]
 //!
@@ -380,11 +380,11 @@ impl App {
         let t = match (&self.viewer, &self.error) {
             (_, Some(e)) if self.locked.is_some() => {
                 format!(
-                    "Motor PDF — {e} — {}",
+                    "Cota PDF — {e} — {}",
                     "•".repeat(self.password.chars().count())
                 )
             }
-            (_, Some(e)) => format!("Motor PDF — {e}"),
+            (_, Some(e)) => format!("Cota PDF — {e}"),
             (Some(v), None) => {
                 let real = 96.0 / 72.0 * w.scale_factor();
                 let mut t = format!(
@@ -403,7 +403,7 @@ impl App {
                 }
                 t
             }
-            (None, None) => "Motor PDF — arrastra un PDF aquí o pulsa Ctrl+O".into(),
+            (None, None) => "Cota PDF — arrastra un PDF aquí o pulsa Ctrl+O".into(),
         };
         w.set_title(&t);
     }
@@ -1737,7 +1737,7 @@ impl App {
             return true;
         }
         let r = rfd::MessageDialog::new()
-            .set_title("Motor PDF")
+            .set_title("Cota PDF")
             .set_description("Hay cambios sin guardar. ¿Quieres guardarlos?")
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show();
@@ -1950,9 +1950,17 @@ impl ApplicationHandler<Wake> for App {
         if self.window.is_some() {
             return;
         }
+        // Icono de la ventana y de la barra de tareas (el del .exe va en build.rs).
+        let icon = winit::window::Icon::from_rgba(include_bytes!("../icono_64.rgba").to_vec(), 64, 64).ok();
         let attrs = Window::default_attributes()
-            .with_title("Motor PDF")
+            .with_title("Cota PDF")
+            .with_window_icon(icon.clone())
             .with_inner_size(LogicalSize::new(1400.0, 900.0));
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_taskbar_icon(icon)
+        };
         let window = Arc::new(
             el.create_window(attrs)
                 .expect("no se pudo crear la ventana"),

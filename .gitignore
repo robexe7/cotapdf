@@ -2,3 +2,5 @@
 /samples/
 *.pdb
 .DS_Store
+/instalador/preparado/
+/instalador/salida/

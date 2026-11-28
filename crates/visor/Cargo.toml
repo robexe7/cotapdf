@@ -14,3 +14,6 @@ softbuffer = "0.4"
 rfd = "0.15"
 # Portapapeles para copiar texto (MIT/Apache).
 arboard = "3.4"
+
+[build-dependencies]
+embed-resource = "3.0.12"
