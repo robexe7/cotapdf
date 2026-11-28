@@ -478,6 +478,15 @@ pub fn render_tile(
     pix
 }
 
+/// Pinta `list` encima de `base` (un mosaico ya pintado en (x, y) al mismo
+/// zoom): así las anotaciones se mezclan con el dibujo de debajo igual que si
+/// se hubiera pintado todo junto.
+pub fn render_tile_over(list: &DisplayList, page: &Page, zoom: f64, x: u32, y: u32, base: &mut Pixmap) {
+    let (m, _, _) = page_matrix(page, zoom);
+    let m = m.then(&Matrix::translate(-(x as f64), -(y as f64)));
+    paint(list, &m, base);
+}
+
 /// Renderiza la página completa dividiéndola en mosaicos repartidos entre
 /// `threads` hilos.
 /// Píxeles máximos de una página pintada entera (unos 256 MB en RGBA).

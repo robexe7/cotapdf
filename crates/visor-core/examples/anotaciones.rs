@@ -56,7 +56,7 @@ fn main() {
 
     // Mover el rectángulo 30 puntos a la derecha.
     let t1 = Instant::now();
-    v.move_annot(rect.id, 30.0, 0.0).unwrap();
+    v.move_annot(page, rect.id, 30.0, 0.0).unwrap();
     println!("Mover: {:.1} ms", t1.elapsed().as_secs_f64() * 1e3);
     let moved = v.annotations(page).iter().find(|a| a.id == rect.id).unwrap().rect;
     assert!((moved[0] - rect.rect[0] - 30.0).abs() < 0.1);

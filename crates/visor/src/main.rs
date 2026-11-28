@@ -524,7 +524,7 @@ impl App {
             let r = match target {
                 TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| "Texto añadido"),
                 TextTarget::Note => v.add_note(page, at, &text).map(|_| "Nota añadida"),
-                TextTarget::Comment(id) => v.set_annot_contents(id, &text).map(|_| "Comentario guardado"),
+                TextTarget::Comment(id) => v.set_annot_contents(page, id, &text).map(|_| "Comentario guardado"),
                 TextTarget::Calibrate(_) => return,
             };
             let msg = match r {
@@ -605,7 +605,7 @@ impl App {
         let (Some(p0), Some(p1)) = (v.page_point_on(page, start.0, start.1), v.page_point_on(page, end.0, end.1)) else {
             return;
         };
-        if let Err(e) = v.move_annot(a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
+        if let Err(e) = v.move_annot(page, a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
             *self.status.lk() = Some(format!("No se pudo mover: {e}"));
         }
     }
@@ -632,7 +632,7 @@ impl App {
             return;
         };
         let rect = [p0.x.min(p1.x) as f64, p0.y.min(p1.y) as f64, p0.x.max(p1.x) as f64, p0.y.max(p1.y) as f64];
-        if let Err(e) = v.resize_annot(a.id, rect) {
+        if let Err(e) = v.resize_annot(page, a.id, rect) {
             *self.status.lk() = Some(format!("No se pudo cambiar el tamaño: {e}"));
         }
     }

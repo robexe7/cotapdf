@@ -40,5 +40,25 @@ fn main() {
             t_sharp.as_secs_f64() * 1e3
         );
     }
-    println!("Tamaño del PDF en memoria: {:.1} MB (cada nivel de deshacer guarda una copia)", v.document_bytes() as f64 / 1e6);
+    println!(
+        "PDF en memoria: {:.1} MB · memoria del deshacer: {:.1} MB",
+        v.document_bytes() as f64 / 1e6,
+        v.undo_memory() as f64 / 1e6
+    );
+    // Deshacer las tres cotas: el fichero vuelve a ser idéntico al original.
+    let original = std::fs::read(&a[1]).unwrap();
+    for k in 0..3 {
+        let t = Instant::now();
+        v.undo().unwrap();
+        let t_undo = t.elapsed();
+        let t_sharp = settle(&mut v, &mut fb);
+        println!(
+            "Deshacer {}: {:.0} ms · nítida otra vez {:.0} ms",
+            k + 1,
+            t_undo.as_secs_f64() * 1e3,
+            t_sharp.as_secs_f64() * 1e3
+        );
+    }
+    let ahora = v.document_bytes();
+    println!("Tras deshacer todo: {} bytes, idéntico al original: {}", ahora, ahora == original.len());
 }

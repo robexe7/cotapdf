@@ -23,7 +23,7 @@ pub mod transparency;
 pub mod truetype;
 pub mod type1;
 
-pub use content::{build_display_list, build_display_list_and_text, extract_text};
+pub use content::{build_annotations, build_content_and_text, build_display_list, build_display_list_and_text, extract_text};
 pub use display::DisplayList;
-pub use paint::{page_matrix, paint, render_page_parallel, render_tile};
+pub use paint::{page_matrix, paint, render_page_parallel, render_tile, render_tile_over};
 pub use pixmap::Pixmap;

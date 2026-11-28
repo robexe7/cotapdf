@@ -1,0 +1,105 @@
+//! Edición rápida: al anotar, el visor conserva el dibujo de la hoja y solo
+//! pinta las anotaciones encima. El resultado tiene que ser idéntico, píxel a
+//! píxel, a abrir el fichero guardado desde cero; y deshacer tiene que volver
+//! exactamente a la imagen y al fichero de antes, sin guardar copias.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use motor::annot::Shape;
+use motor::render::geom::Pt;
+use visor_core::Viewer;
+
+fn pdf() -> Vec<u8> {
+    // Una hoja con algo de dibujo (para que las anotaciones caigan encima).
+    let content = b"0 0 0.8 rg 40 40 200 120 re f 0.9 0.4 0 RG 3 w 30 300 m 270 200 l S \
+                    0 0.6 0 rg 150 220 m 250 280 l 200 330 l h f";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Contents 4 0 R >>".to_vec(),
+        [format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(), &content[..], b"\nendstream"].concat(),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(o);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let x = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+    for o in offs {
+        out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+    out
+}
+
+const W: u32 = 700;
+const H: u32 = 820;
+
+/// Pinta hasta que todo esté nítido y devuelve la imagen.
+fn frame(v: &mut Viewer) -> Vec<u32> {
+    let mut fb = vec![0u32; (W * H) as usize];
+    let t0 = Instant::now();
+    loop {
+        let again = v.render(&mut fb, W, H);
+        if again.is_none() && v.sharp() && v.idle() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(20), "no termina de pintar");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Un fotograma más con todo ya en la caché.
+    v.render(&mut fb, W, H);
+    fb
+}
+
+fn open(path: &Path) -> Viewer {
+    let mut v = Viewer::open(path, Box::new(|| {})).unwrap();
+    v.resize(W, H);
+    v
+}
+
+#[test]
+fn anotar_rapido_pinta_igual_que_abrir_de_cero_y_deshacer_vuelve_atras() {
+    let dir = std::env::temp_dir().join(format!("motorpdf-edicion-rapida-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("hoja.pdf");
+    std::fs::write(&orig, pdf()).unwrap();
+
+    let mut v = open(&orig);
+    let antes = frame(&mut v);
+
+    // Anotaciones de varios tipos encima del dibujo.
+    v.add_note(0, Pt::new(60.0, 300.0), "Revisar").unwrap();
+    v.add_shape(0, Shape::Rect, Pt::new(30.0, 30.0), Pt::new(150.0, 100.0)).unwrap();
+    v.add_cover(0, Pt::new(180.0, 50.0), Pt::new(230.0, 140.0)).unwrap();
+    v.add_distance(0, Pt::new(20.0, 180.0), Pt::new(280.0, 180.0), 1.0).unwrap();
+    let rapido = frame(&mut v);
+    assert_ne!(rapido, antes, "las anotaciones no se ven");
+
+    // Lo mismo abriendo el fichero guardado desde cero (todo pintado junto).
+    let guardado = dir.join("guardado.pdf");
+    v.save_to(&guardado).unwrap();
+    let mut v2 = open(&guardado);
+    let de_cero = frame(&mut v2);
+    let distintos = rapido.iter().zip(&de_cero).filter(|(a, b)| a != b).count();
+    assert_eq!(distintos, 0, "{distintos} píxeles distintos entre la edición rápida y abrir de cero");
+
+    // Deshacer las cuatro: misma imagen y mismo fichero que al principio, y
+    // el historial no guarda copias del PDF.
+    assert_eq!(v.undo_memory(), 0);
+    for _ in 0..4 {
+        v.undo().unwrap();
+    }
+    assert!(!v.can_undo());
+    assert_eq!(v.document_bytes(), pdf().len());
+    let deshecho = frame(&mut v);
+    let distintos = deshecho.iter().zip(&antes).filter(|(a, b)| a != b).count();
+    assert_eq!(distintos, 0, "{distintos} píxeles distintos tras deshacer");
+    drop((v, v2));
+    let _ = std::fs::remove_dir_all(&dir);
+}

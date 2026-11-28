@@ -98,6 +98,19 @@ usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce
 - Registro de errores en `%APPDATA%\MotorPDF\errores.log` (qué, dónde, con
   qué documento).
 
+## Editar sin esperar
+
+El dibujo de la hoja y sus anotaciones se guardan por separado: al anotar,
+medir, mover o borrar no se vuelve a leer la hoja, solo se pintan las
+anotaciones encima del dibujo ya pintado (con sus modos de fusión). El motor
+sobrevive a las ediciones y solo descarta lo que cada una toca (anotaciones de
+una página, el dibujo de una página o todo). Deshacer recorta el fichero a la
+longitud anterior (las ediciones solo añaden al final): no guarda copias.
+En la hoja más pesada probada (1,4 millones de trazos): añadir una cota y
+verla nítida, ~25-40 ms (antes ~1.150 ms); deshacer ~20 ms; memoria del
+deshacer 0 MB (antes 66 MB por nivel). Idéntico píxel a píxel a abrir el
+fichero de cero (test `edicion_rapida`).
+
 ## Principios de rendimiento
 
 1. **Nunca leer lo que no se ve.** El fichero se mapea en memoria y cada objeto

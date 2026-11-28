@@ -19,7 +19,7 @@ use motor::annot::{AnnotInfo, Markup, Shape};
 use motor::measure::{Calibration, Scale, ScaleSource};
 use motor::Document;
 
-use crate::engine::{Bitmap, Budgets, Engine, Job, TileKey, TILE};
+use crate::engine::{Bitmap, Budgets, Engine, Job, Scope, TileKey, TILE};
 use crate::layout::Layout;
 use crate::text::{Search, Selection, TextCache};
 use motor::render::geom::Pt;
@@ -66,7 +66,7 @@ pub struct Viewer {
     search_cancel: Arc<AtomicU64>,
     selection: Option<Selection>,
     /// Versiones anteriores del documento (para deshacer ediciones).
-    history: Vec<Arc<Vec<u8>>>,
+    history: Vec<Undo>,
     /// Hay cambios sin guardar.
     dirty: bool,
     /// Páginas cuyas miniaturas se ven (para pedirlas en segundo plano).
@@ -90,6 +90,21 @@ pub struct PageMeasure {
     pub geom: std::sync::OnceLock<motor::snap::Geometry>,
     /// Escalas encontradas en el dibujo (barras y rótulos), por zonas.
     pub scales: Vec<motor::measure::Detected>,
+}
+
+/// Cómo volver a la versión anterior del documento.
+enum UndoData {
+    /// La edición solo añadió al final del fichero (lo normal: guardado
+    /// incremental): basta con recortar a esta longitud. No ocupa memoria.
+    Prefix(usize),
+    /// Copia completa (si alguna edición reescribiera el fichero).
+    Full(Arc<Vec<u8>>),
+}
+
+/// Un nivel de deshacer: cómo volver y qué tocó la edición.
+struct Undo {
+    data: UndoData,
+    scope: Scope,
 }
 
 /// Tinte de los campos rellenables (como hace Acrobat).
@@ -564,13 +579,7 @@ impl Viewer {
     /// Rellena campos (con deshacer).
     pub fn fill_fields(&mut self, changes: &[(motor::ObjRef, motor::forms::Value)]) -> motor::Result<()> {
         let bytes = motor::forms::fill(&self.engine.shared.doc, changes)?;
-        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
-        if self.history.len() > UNDO_LEVELS {
-            self.history.remove(0);
-        }
-        self.replace_document(bytes)?;
-        self.dirty = true;
-        Ok(())
+        self.apply_bytes(bytes, Scope::AllAnnotations)
     }
 
     /// Pinta el tinte de los campos rellenables visibles.
@@ -663,13 +672,7 @@ impl Viewer {
         let len = self.texts.get(page).map(|t| t.chars.len()).unwrap_or(usize::MAX);
         let doc = &self.engine.shared.doc;
         let r = motor::edit::replace_text(doc, page, s.1, e.1.min(len), new_text)?;
-        // Para deshacer: el documento tal y como estaba.
-        self.history.push(Arc::new(doc.data().to_vec()));
-        if self.history.len() > UNDO_LEVELS {
-            self.history.remove(0);
-        }
-        self.replace_document(r.bytes)?;
-        self.dirty = true;
+        self.apply_bytes(r.bytes, Scope::Content(vec![page]))?;
         Ok(r.kind)
     }
 
@@ -682,7 +685,11 @@ impl Viewer {
         let Some(prev) = self.history.pop() else {
             return Ok(());
         };
-        self.replace_document(prev.as_ref().clone())?;
+        let bytes = match prev.data {
+            UndoData::Prefix(n) => self.engine.shared.doc.data()[..n].to_vec(),
+            UndoData::Full(b) => b.as_ref().clone(),
+        };
+        self.replace_document(bytes, prev.scope)?;
         self.dirty = !self.history.is_empty();
         Ok(())
     }
@@ -704,6 +711,18 @@ impl Viewer {
                 (i, (x0, y0, x0 + pw * z, y0 + ph * z))
             })
             .collect()
+    }
+
+    /// Memoria que ocupa el historial de deshacer (solo las copias completas;
+    /// los recortes no ocupan nada).
+    pub fn undo_memory(&self) -> usize {
+        self.history
+            .iter()
+            .map(|u| match &u.data {
+                UndoData::Full(b) => b.len(),
+                UndoData::Prefix(_) => 0,
+            })
+            .sum()
     }
 
     /// Tamaño del PDF tal como está ahora en memoria.
@@ -735,7 +754,7 @@ impl Viewer {
 
     /// Cambia el documento por otra versión (tras editar o deshacer) sin
     /// mover la vista: mismas páginas, mismo zoom y posición, mismas capas.
-    fn replace_document(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
+    fn replace_document(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
         let doc = Document::from_bytes(bytes)?;
         // La visibilidad de las capas que el usuario cambió.
         let old_layers = self.engine.shared.doc.layers();
@@ -749,8 +768,14 @@ impl Viewer {
             .map(|i| doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0)))
             .collect();
         let relayout = sizes != self.layout.sizes;
+        let scope = if relayout { Scope::All } else { scope };
         let n2 = self.notify.clone();
-        self.engine = Engine::new(doc, Budgets::default(), Box::new(move || n2()));
+        // Se conserva lo ya interpretado y pintado que la edición no toca: al
+        // anotar en un plano no se vuelve a leer la hoja.
+        self.engine = match scope {
+            Scope::All => Engine::new(doc, Budgets::default(), Box::new(move || n2())),
+            _ => self.engine.successor(doc, &scope, Box::new(move || n2())),
+        };
         if relayout {
             let p = self.current_page();
             self.layout = Layout::new(sizes);
@@ -759,7 +784,10 @@ impl Viewer {
                 self.goto_page(p.min(self.layout.len() - 1));
             }
         }
-        self.texts = Arc::new(TextCache::new());
+        // El texto solo cambia si cambió el dibujo de alguna página.
+        if matches!(scope, Scope::Content(_) | Scope::All) {
+            self.texts = Arc::new(TextCache::new());
+        }
         self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
         self.annots.lk().clear();
@@ -768,8 +796,13 @@ impl Viewer {
         // reordenado, borrado o girado, se rehace.
         let ids: Vec<motor::ObjRef> =
             (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
-        if ids != self.page_ids || relayout {
+        if ids != self.page_ids || relayout || scope == Scope::All {
             self.measures.lk().clear();
+        } else if let Scope::Content(pages) = &scope {
+            let mut m = self.measures.lk();
+            for p in pages {
+                m.remove(p);
+            }
         }
         self.page_ids = ids;
         self.page_layers.clear();
@@ -787,12 +820,20 @@ impl Viewer {
     // ------------------------------------------------------------------
 
     /// Sustituye el documento por una versión modificada (con deshacer).
-    fn apply_bytes(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
-        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
+    /// `scope` = qué ha tocado la edición (para conservar lo demás).
+    fn apply_bytes(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
+        let old = self.engine.shared.doc.data();
+        // Lo normal: la edición solo añadió al final; deshacer = recortar.
+        let data = if bytes.len() > old.len() && bytes[..old.len()] == *old {
+            UndoData::Prefix(old.len())
+        } else {
+            UndoData::Full(Arc::new(old.to_vec()))
+        };
+        self.replace_document(bytes, scope.clone())?;
+        self.history.push(Undo { data, scope });
         if self.history.len() > UNDO_LEVELS {
             self.history.remove(0);
         }
-        self.replace_document(bytes)?;
         self.dirty = true;
         Ok(())
     }
@@ -800,13 +841,13 @@ impl Viewer {
     /// Escribe texto en la página `page` con la esquina superior izquierda en `at`.
     pub fn add_text(&mut self, page: usize, at: Pt, text: &str, size: f64) -> motor::Result<()> {
         let b = motor::annot::add_free_text(&self.engine.shared.doc, page, at, text, size, [0.0, 0.0, 0.0])?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     /// Añade trazos (una firma) en coordenadas de la página.
     pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Pt>], width: f64) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, strokes, width, [0.06, 0.12, 0.35])?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     // ------------------------------------------------------------------
@@ -899,54 +940,54 @@ impl Viewer {
         let Some(b) = bytes else {
             return Err(motor::Error::invalid("no hay texto que marcar"));
         };
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations((s.0..=e.0).collect()))
     }
 
     /// Nota adhesiva con su esquina superior izquierda en `at`.
     pub fn add_note(&mut self, page: usize, at: Pt, text: &str) -> motor::Result<()> {
         let b = motor::annot::add_note(&self.engine.shared.doc, page, at, text, NOTE_COLOR)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     /// Forma entre dos puntos de la página.
     pub fn add_shape(&mut self, page: usize, kind: Shape, a: Pt, b: Pt) -> motor::Result<()> {
         let b = motor::annot::add_shape(&self.engine.shared.doc, page, kind, a, b, 1.5, DRAW_COLOR, None)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     /// Dibujo a mano alzada (un trazo).
     pub fn add_drawing(&mut self, page: usize, stroke: &[Pt]) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, &[stroke.to_vec()], 1.5, DRAW_COLOR)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     pub fn delete_annot(&mut self, page: usize, id: motor::ObjRef) -> motor::Result<()> {
         let b = motor::annot::delete(&self.engine.shared.doc, page, id)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     /// Rectángulo blanco para tapar algo (tapa a la vista; lo de debajo
     /// sigue en el PDF).
     pub fn add_cover(&mut self, page: usize, a: Pt, b: Pt) -> motor::Result<()> {
         let bytes = motor::annot::add_cover(&self.engine.shared.doc, page, a, b, [1.0, 1.0, 1.0])?;
-        self.apply_bytes(bytes)
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 
     /// Cambia el tamaño de un rectángulo o una elipse (caja en puntos de la página).
-    pub fn resize_annot(&mut self, id: motor::ObjRef, rect: [f64; 4]) -> motor::Result<()> {
+    pub fn resize_annot(&mut self, page: usize, id: motor::ObjRef, rect: [f64; 4]) -> motor::Result<()> {
         let bytes = motor::annot::set_rect(&self.engine.shared.doc, id, rect)?;
-        self.apply_bytes(bytes)
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 
     /// Mueve una anotación (dx, dy) puntos de la página.
-    pub fn move_annot(&mut self, id: motor::ObjRef, dx: f64, dy: f64) -> motor::Result<()> {
+    pub fn move_annot(&mut self, page: usize, id: motor::ObjRef, dx: f64, dy: f64) -> motor::Result<()> {
         let b = motor::annot::translate(&self.engine.shared.doc, id, dx, dy)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
-    pub fn set_annot_contents(&mut self, id: motor::ObjRef, text: &str) -> motor::Result<()> {
+    pub fn set_annot_contents(&mut self, page: usize, id: motor::ObjRef, text: &str) -> motor::Result<()> {
         let b = motor::annot::set_contents(&self.engine.shared.doc, id, text)?;
-        self.apply_bytes(b)
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     // ------------------------------------------------------------------
@@ -1045,7 +1086,7 @@ impl Viewer {
             Calibration::Ratio(n) => Scale::ratio(n),
         };
         let bytes = motor::measure::set_page_scale(&self.engine.shared.doc, page, &s)?;
-        self.apply_bytes(bytes)?;
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
         Ok(s)
     }
 
@@ -1064,7 +1105,7 @@ impl Viewer {
         let s = self.measure_scale(page, a);
         let label = s.fmt_distance(((b.x - a.x) as f64).hypot((b.y - a.y) as f64));
         let bytes = motor::measure::add_distance(&self.engine.shared.doc, page, a, b, &s, px)?;
-        self.apply_bytes(bytes)?;
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
         Ok(label)
     }
 
@@ -1073,18 +1114,13 @@ impl Viewer {
         let s = self.measure_scale(page, pts[0]);
         let label = s.fmt_area(motor::measure::polygon_area(pts));
         let bytes = motor::measure::add_area(&self.engine.shared.doc, page, pts, &s, px)?;
-        self.apply_bytes(bytes)?;
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))?;
         Ok(label)
     }
 
     /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.
     fn apply_pages(&mut self, bytes: Vec<u8>, focus: usize) -> motor::Result<()> {
-        self.history.push(Arc::new(self.engine.shared.doc.data().to_vec()));
-        if self.history.len() > UNDO_LEVELS {
-            self.history.remove(0);
-        }
-        self.replace_document(bytes)?;
-        self.dirty = true;
+        self.apply_bytes(bytes, Scope::All)?;
         if !self.layout.is_empty() {
             self.goto_page(focus.min(self.layout.len() - 1));
         }
@@ -1205,8 +1241,10 @@ impl Viewer {
     /// Vista previa de una página para su miniatura (si ya está calculada).
     pub fn thumbnail(&self, i: usize) -> Option<Arc<Bitmap>> {
         let sh = &self.engine.shared;
-        sh.tile(&Job::Preview(i, sh.gen()))
-            .or_else(|| self.old_gen.and_then(|g| sh.tile(&Job::Preview(i, g))))
+        let v = sh.annot_version(i);
+        sh.tile(&Job::Preview(i, sh.gen(), v))
+            .or_else(|| sh.tile(&Job::Preview(i, sh.gen(), v.wrapping_sub(1))))
+            .or_else(|| self.old_gen.and_then(|g| sh.tile(&Job::Preview(i, g, v))))
     }
 
     /// Las miniaturas de [a, b] se están viendo: se piden con poca prioridad.
@@ -1474,11 +1512,15 @@ impl Viewer {
                 }
 
                 // 2. Vista previa.
-                let pj = Job::Preview(i, gen);
+                let av = shared.annot_version(i);
+                let pj = Job::Preview(i, gen, av);
                 match shared.tile(&pj) {
                     Some(b) => blit(fb, fw, fh, &b, sx, sy, z / b.zoom),
                     None => {
-                        if let Some(b) = old.and_then(|g| shared.tile(&Job::Preview(i, g))) {
+                        let fallback = shared
+                            .tile(&Job::Preview(i, gen, av.wrapping_sub(1)))
+                            .or_else(|| old.and_then(|g| shared.tile(&Job::Preview(i, g, av))));
+                        if let Some(b) = fallback {
                             blit(fb, fw, fh, &b, sx, sy, z / b.zoom);
                         }
                         want_preview.push(pj)
@@ -1510,16 +1552,26 @@ impl Viewer {
                         (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
                     for ty in ty0..ty1 {
                         for tx in tx0..tx1 {
-                            let job = Job::Tile(TileKey::new(i, gen, lz, tx, ty));
+                            // Con anotaciones: el mosaico compuesto (dibujo +
+                            // anotaciones); sin ellas, el del dibujo a secas.
+                            let key = TileKey::new(i, gen, lz, tx, ty);
+                            let plain = shared.annots_empty(i) == Some(true);
+                            let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
                             let ox = sx + tx as f64 * step;
                             let oy = sy + ty as f64 * step;
                             match shared.tile(&job) {
                                 Some(b) => blit(fb, fw, fh, &b, ox, oy, s),
                                 None if request => {
-                                    // Mientras llega, lo pintado antes del cambio de capas.
-                                    let stale = old.and_then(|g| {
-                                        shared.tile(&Job::Tile(TileKey::new(i, g, lz, tx, ty)))
-                                    });
+                                    // Mientras llega: el compuesto de antes de la
+                                    // última edición, el dibujo solo o lo pintado
+                                    // antes del cambio de capas.
+                                    let stale = (!plain)
+                                        .then(|| shared.tile(&Job::Composite(key, av.wrapping_sub(1))))
+                                        .flatten()
+                                        .or_else(|| (!plain).then(|| shared.tile(&Job::Tile(key))).flatten())
+                                        .or_else(|| {
+                                            old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, tx, ty))))
+                                        });
                                     if let Some(b) = stale {
                                         blit(fb, fw, fh, &b, ox, oy, s);
                                     }
@@ -1564,15 +1616,19 @@ impl Viewer {
                 }
             }
             for &i in prefetch.iter().take(2) {
-                if i < n && !shared.has_tile(&Job::Preview(i, gen)) {
-                    jobs.push(Job::Preview(i, gen));
+                if i < n {
+                    let pj = Job::Preview(i, gen, shared.annot_version(i));
+                    if !shared.has_tile(&pj) {
+                        jobs.push(pj);
+                    }
                 }
             }
             // Miniaturas visibles, después de lo que se ve en grande.
             if let Some((a, b)) = self.thumbs_wanted {
                 for i in a..=b.min(n.saturating_sub(1)) {
-                    if !shared.has_tile(&Job::Preview(i, gen)) {
-                        jobs.push(Job::Preview(i, gen));
+                    let pj = Job::Preview(i, gen, shared.annot_version(i));
+                    if !shared.has_tile(&pj) {
+                        jobs.push(pj);
                     }
                 }
             }

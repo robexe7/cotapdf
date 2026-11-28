@@ -189,7 +189,35 @@ pub fn build_display_list_and_text(doc: &Document, page: &Page) -> Result<(Displ
     build(doc, page, true).map(|(l, t)| (l, t.unwrap_or_default()))
 }
 
+/// Solo el dibujo de la página (sin sus anotaciones), con su texto. Junto con
+/// `build_annotations` permite que al anotar no haya que volver a leer la hoja
+/// (en un plano, segundos): se repinta solo la capa de anotaciones.
+pub fn build_content_and_text(doc: &Document, page: &Page) -> Result<(DisplayList, TextPage)> {
+    build_with(doc, page, true, false).map(|(l, t)| (l, t.unwrap_or_default()))
+}
+
+/// Solo las anotaciones de la página (resaltados, notas, medidas, campos...).
+pub fn build_annotations(doc: &Document, page: &Page) -> Result<DisplayList> {
+    let mut it = Interpreter::new(doc);
+    let resources = match &page.resources {
+        Some(r) => doc.resolve(r).ok().and_then(|r| r.as_dict().cloned()),
+        None => None,
+    }
+    .unwrap_or_default();
+    it.annotations(page, &resources);
+    it.decode_images();
+    let open = it.gs.clips;
+    for _ in 0..open {
+        it.list.items.push(Item::PopClip);
+    }
+    Ok(it.list)
+}
+
 fn build(doc: &Document, page: &Page, with_text: bool) -> Result<(DisplayList, Option<TextPage>)> {
+    build_with(doc, page, with_text, true)
+}
+
+fn build_with(doc: &Document, page: &Page, with_text: bool, annots: bool) -> Result<(DisplayList, Option<TextPage>)> {
     let mut it = Interpreter::new(doc);
     if with_text {
         it.text = Some(Vec::new());
@@ -211,7 +239,9 @@ fn build(doc: &Document, page: &Page, with_text: bool) -> Result<(DisplayList, O
     // El texto es el del contenido de la página (no el de las anotaciones).
     let text = it.text.take().map(|g| text_page(page, g));
     // Anotaciones (resaltados, notas, sellos, campos de formulario...).
-    it.annotations(page, &resources);
+    if annots {
+        it.annotations(page, &resources);
+    }
     let t_run = t.elapsed();
     let t = std::time::Instant::now();
     it.decode_images();
