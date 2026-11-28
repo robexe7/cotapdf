@@ -147,7 +147,9 @@ fn pdf_bloqueado_por_otro_programa_no_pierde_el_trabajo() {
     std::fs::write(&f, &original).unwrap();
     let mut v = Viewer::open(&f, Box::new(|| {})).unwrap();
     v.add_note(0, Pt::new(50.0, 250.0), "trabajo").unwrap();
-    let bloqueo = std::fs::OpenOptions::new().read(true).share_mode(0).open(&f).unwrap();
+    // Como Acrobat: los demás pueden leerlo, pero nadie puede sustituirlo
+    // ni escribir en él (FILE_SHARE_READ).
+    let bloqueo = std::fs::OpenOptions::new().read(true).share_mode(1).open(&f).unwrap();
     let e = v.save_to(&f).unwrap_err().to_string();
     assert!(e.contains("a salvo"), "{e}");
     assert!(v.is_dirty(), "sigue marcado como sin guardar");
