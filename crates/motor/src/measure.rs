@@ -3,9 +3,9 @@
 //! anotaciones de medida (distancia y área) con su diccionario /Measure, que
 //! Acrobat reconoce como medidas.
 
-use crate::annot::{appearance, attach, base_annot, pt_op, real, rgb_op, set_ap, writable};
+use crate::annot::{real, rgb_op, writable};
 use crate::document::{text_string, Document};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::object::{Dict, Object};
 use crate::render::geom::Pt;
 use crate::writer::{write_real, write_string, Update};
@@ -208,7 +208,7 @@ pub fn polygon_area(pts: &[Pt]) -> f64 {
 }
 
 /// Centro de gravedad de un polígono (para poner la etiqueta dentro).
-fn centroid(pts: &[Pt]) -> (f64, f64) {
+pub(crate) fn centroid(pts: &[Pt]) -> (f64, f64) {
     let n = pts.len();
     let (mut a, mut cx, mut cy) = (0.0, 0.0, 0.0);
     for i in 0..n {
@@ -229,10 +229,10 @@ fn centroid(pts: &[Pt]) -> (f64, f64) {
 }
 
 /// Color de las medidas.
-const MEASURE_RGB: [f32; 3] = [0.0, 0.36, 0.85];
+pub const MEASURE_RGB: [f32; 3] = [0.0, 0.36, 0.85];
 
 /// Diccionario /Measure de una escala.
-fn measure_dict(s: &Scale) -> Dict {
+pub(crate) fn measure_dict(s: &Scale) -> Dict {
     let fmt = |u: &str, c: f64| {
         let mut f = Dict::new();
         f.insert(b"Type".to_vec(), Object::Name(b"NumberFormat".to_vec()));
@@ -253,8 +253,9 @@ fn measure_dict(s: &Scale) -> Dict {
     m
 }
 
-/// Etiqueta con fondo blanco centrada en (cx, cy). Devuelve su caja.
-fn label(c: &mut Vec<u8>, text: &str, cx: f64, cy: f64, size: f64) -> [f64; 4] {
+/// Etiqueta con fondo blanco centrada en (cx, cy), del color `rgb`.
+/// Devuelve su caja.
+pub(crate) fn label_rgb(c: &mut Vec<u8>, text: &str, cx: f64, cy: f64, size: f64, rgb: [f32; 3]) -> [f64; 4] {
     let w = crate::forms::text_width(text, size);
     let pad = size * 0.3;
     let (x0, y0) = (cx - w / 2.0 - pad, cy - size * 0.5 - pad);
@@ -265,7 +266,7 @@ fn label(c: &mut Vec<u8>, text: &str, cx: f64, cy: f64, size: f64) -> [f64; 4] {
         c.push(b' ');
     }
     c.extend_from_slice(b"re f Q\n");
-    rgb_op(c, MEASURE_RGB, b"rg");
+    rgb_op(c, rgb, b"rg");
     c.extend_from_slice(b"BT /Helv ");
     write_real(size, c);
     c.extend_from_slice(b" Tf 1 0 0 1 ");
@@ -278,7 +279,7 @@ fn label(c: &mut Vec<u8>, text: &str, cx: f64, cy: f64, size: f64) -> [f64; 4] {
     [x0, y0, x1, y1]
 }
 
-fn helv_resources(extra: Option<(&[u8], Dict)>) -> Dict {
+pub(crate) fn helv_resources(extra: Option<(&[u8], Dict)>) -> Dict {
     let mut helv = Dict::new();
     helv.insert(b"Type".to_vec(), Object::Name(b"Font".to_vec()));
     helv.insert(b"Subtype".to_vec(), Object::Name(b"Type1".to_vec()));
@@ -294,7 +295,7 @@ fn helv_resources(extra: Option<(&[u8], Dict)>) -> Dict {
     res
 }
 
-fn grow(r: &mut [f64; 4], b: [f64; 4]) {
+pub(crate) fn grow(r: &mut [f64; 4], b: [f64; 4]) {
     r[0] = r[0].min(b[0]);
     r[1] = r[1].min(b[1]);
     r[2] = r[2].max(b[2]);
@@ -305,114 +306,33 @@ fn grow(r: &mut [f64; 4], b: [f64; 4]) {
 /// por píxel de pantalla al crearla (para que trazo y letra se vean bien a
 /// ese zoom). Devuelve el PDF completo nuevo.
 pub fn add_distance(doc: &Document, page: usize, a: Pt, b: Pt, scale: &Scale, px: f64) -> Result<Vec<u8>> {
-    writable(doc)?;
-    let pg = doc.page(page)?;
-    let (ax, ay, bx, by) = (a.x as f64, a.y as f64, b.x as f64, b.y as f64);
-    let len = (bx - ax).hypot(by - ay);
-    if len < 1e-3 {
-        return Err(Error::invalid("la medida es demasiado corta"));
-    }
-    let text = scale.fmt_distance(len);
-    let (w, tick, size) = (1.5 * px, 6.0 * px, 12.0 * px);
-    // Perpendicular unitaria.
-    let (nx, ny) = (-(by - ay) / len, (bx - ax) / len);
-    let mut c = Vec::new();
-    rgb_op(&mut c, MEASURE_RGB, b"RG");
-    write_real(w, &mut c);
-    c.extend_from_slice(b" w 0 J\n");
-    pt_op(&mut c, ax, ay, b"m");
-    pt_op(&mut c, bx, by, b"l");
-    for (x, y) in [(ax, ay), (bx, by)] {
-        pt_op(&mut c, x - nx * tick, y - ny * tick, b"m");
-        pt_op(&mut c, x + nx * tick, y + ny * tick, b"l");
-    }
-    c.extend_from_slice(b"S\n");
-    // Etiqueta encima del centro de la cota.
-    let off = size * 0.9;
-    let (lx, ly) = ((ax + bx) / 2.0, (ay + by) / 2.0);
-    let (lx, ly) = if ny >= 0.0 { (lx + nx * off, ly + ny * off) } else { (lx - nx * off, ly - ny * off) };
-    let lb = label(&mut c, &text, lx, ly, size);
-    let m = tick + w;
-    let mut rect = [ax.min(bx) - m, ay.min(by) - m, ax.max(bx) + m, ay.max(by) + m];
-    grow(&mut rect, lb);
-
-    let mut up = Update::new(doc);
-    let ap = up.add(appearance(rect, &c, helv_resources(None)));
-    let mut d = base_annot(b"Line", rect, MEASURE_RGB, pg.id);
-    d.insert(b"L".to_vec(), Object::Array(vec![real(ax), real(ay), real(bx), real(by)]));
-    d.insert(b"LE".to_vec(), Object::Array(vec![Object::Name(b"Butt".to_vec()), Object::Name(b"Butt".to_vec())]));
-    d.insert(b"IT".to_vec(), Object::Name(b"LineDimension".to_vec()));
-    d.insert(b"Cap".to_vec(), Object::Bool(true));
-    d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(&text)));
-    d.insert(b"Measure".to_vec(), Object::Dict(measure_dict(scale)));
-    let mut bs = Dict::new();
-    bs.insert(b"W".to_vec(), real(w));
-    d.insert(b"BS".to_vec(), Object::Dict(bs));
-    set_ap(&mut d, ap);
-    let annot = up.add(Object::Dict(d));
-    attach(doc, &mut up, page, annot)?;
-    up.apply(doc)
+    let pts = [a, b];
+    let m = crate::medidas::NewMeasure {
+        kind: crate::medidas::Kind::Distance,
+        points: &pts,
+        scale,
+        px,
+        group: "",
+        name: "",
+        color: MEASURE_RGB,
+        number: 1,
+    };
+    crate::medidas::add(doc, page, &m)
 }
 
 /// Área del polígono `pts` (sombreada) con su medida escrita en el centro.
 pub fn add_area(doc: &Document, page: usize, pts: &[Pt], scale: &Scale, px: f64) -> Result<Vec<u8>> {
-    writable(doc)?;
-    if pts.len() < 3 {
-        return Err(Error::invalid("hacen falta al menos tres puntos"));
-    }
-    let pg = doc.page(page)?;
-    let area = polygon_area(pts);
-    if area < 1e-6 {
-        return Err(Error::invalid("el área es nula"));
-    }
-    let text = scale.fmt_area(area);
-    let (w, size) = (1.5 * px, 12.0 * px);
-    let mut c = Vec::new();
-    // Relleno translúcido y contorno.
-    c.extend_from_slice(b"q /GS0 gs ");
-    rgb_op(&mut c, MEASURE_RGB, b"rg");
-    for (i, p) in pts.iter().enumerate() {
-        pt_op(&mut c, p.x as f64, p.y as f64, if i == 0 { b"m" } else { b"l" });
-    }
-    c.extend_from_slice(b"h f Q\n");
-    rgb_op(&mut c, MEASURE_RGB, b"RG");
-    write_real(w, &mut c);
-    c.extend_from_slice(b" w 1 j\n");
-    for (i, p) in pts.iter().enumerate() {
-        pt_op(&mut c, p.x as f64, p.y as f64, if i == 0 { b"m" } else { b"l" });
-    }
-    c.extend_from_slice(b"h S\n");
-    let (cx, cy) = centroid(pts);
-    let lb = label(&mut c, &text, cx, cy, size);
-    let mut rect = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    for p in pts {
-        grow(&mut rect, [p.x as f64, p.y as f64, p.x as f64, p.y as f64]);
-    }
-    rect = [rect[0] - w, rect[1] - w, rect[2] + w, rect[3] + w];
-    grow(&mut rect, lb);
-
-    let mut gs = Dict::new();
-    gs.insert(b"ca".to_vec(), Object::Real(0.15));
-    let mut gss = Dict::new();
-    gss.insert(b"GS0".to_vec(), Object::Dict(gs));
-    let mut up = Update::new(doc);
-    let ap = up.add(appearance(rect, &c, helv_resources(Some((b"ExtGState", gss)))));
-    let mut d = base_annot(b"Polygon", rect, MEASURE_RGB, pg.id);
-    d.insert(
-        b"Vertices".to_vec(),
-        Object::Array(pts.iter().flat_map(|p| [real(p.x as f64), real(p.y as f64)]).collect()),
-    );
-    d.insert(b"IT".to_vec(), Object::Name(b"PolygonDimension".to_vec()));
-    d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(&text)));
-    d.insert(b"Measure".to_vec(), Object::Dict(measure_dict(scale)));
-    d.insert(b"IC".to_vec(), Object::Array(MEASURE_RGB.iter().map(|&v| real(v as f64)).collect()));
-    let mut bs = Dict::new();
-    bs.insert(b"W".to_vec(), real(w));
-    d.insert(b"BS".to_vec(), Object::Dict(bs));
-    set_ap(&mut d, ap);
-    let annot = up.add(Object::Dict(d));
-    attach(doc, &mut up, page, annot)?;
-    up.apply(doc)
+    let m = crate::medidas::NewMeasure {
+        kind: crate::medidas::Kind::Area,
+        points: pts,
+        scale,
+        px,
+        group: "",
+        name: "",
+        color: MEASURE_RGB,
+        number: 1,
+    };
+    crate::medidas::add(doc, page, &m)
 }
 
 // ----------------------------------------------------------------------
