@@ -1,7 +1,8 @@
-# Motor PDF
+# Cota PDF
 
-Motor PDF propio, escrito desde cero en Rust, con un objetivo: abrir PDFs
-gigantes y planos al instante, hacer zoom sin tirones y editar el texto.
+Visor y editor de PDF para planos, con motor propio escrito desde cero en
+Rust. Objetivo: abrir PDFs gigantes y planos al instante, hacer zoom sin
+tirones, editar el texto y medir mejor que nadie.
 
 ## Estructura
 
@@ -98,6 +99,28 @@ escala), con un botón **Es correcta** para confirmar la detectada y avisos si
 el rótulo y la barra no coinciden o la hoja tiene dibujos a distinta escala; arriba a la izquierda, la escala que se está
 usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
 △ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
+
+## Instalador (Windows)
+
+Un solo instalador, `CotaPDF-<versión>-instalador.exe`, para Windows 10 y 11
+de PC normal (x64) y de portátiles ARM (ARM64): copia el ejecutable nativo de
+cada equipo. Se instala para el usuario sin pedir administrador (o para
+todos, si se elige), crea el acceso en el menú Inicio (y en el escritorio si
+se marca) y se ofrece para abrir PDF en «Abrir con» y en Configuración →
+Aplicaciones predeterminadas, sin quitárselos al programa que ya los abre.
+Desinstalar lo quita todo menos los datos del usuario (`%APPDATA%\MotorPDF`:
+firma y recuperación).
+
+- **En GitHub:** pestaña Actions → «Instalador» → *Run workflow*; o etiquetar
+  una versión (`git tag v0.2.0` y subir la etiqueta), que además deja un
+  borrador en Releases con el instalador. La versión sale de `Cargo.toml`.
+- **En local:** `powershell -ExecutionPolicy Bypass -File instalador\construir.ps1`
+  (necesita Inno Setup 6.3+ y los objetivos de Rust x64 y ARM64).
+- **Icono y logo:** el diseño está en `crates/visor/icono.svg` (paredes en C y
+  la cota naranja; azul `#1764AC`, naranja `#FF9A32`). `python tools/gen_icono.py`
+  genera con esa geometría el `.ico` del programa y las imágenes del instalador.
+- **Pendiente:** firmar el instalador y el programa con un certificado de
+  firma de código; sin él, Windows avisa de «editor desconocido» al instalar.
 
 ## Robustez
 

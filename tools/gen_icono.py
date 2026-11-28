@@ -1,60 +1,107 @@
-"""Genera el icono de Cota PDF.
+"""Genera el icono de Cota PDF y las imágenes del instalador.
 
-Una hoja blanca sobre un cuadrado azul redondeado, cruzada por una cota
-naranja (línea de medida con sus topes): un PDF que se mide.
+El diseño es el de crates/visor/icono.svg (versión «COTA»): un cuadrado azul
+redondeado, unas paredes blancas en forma de C (un plano visto desde arriba
+y la C de Cota) y debajo una cota naranja (la línea con topes que marca una
+medida en un plano). Aquí se dibuja con esa misma geometría, en una
+cuadrícula de 128 y a 16 veces el tamaño final, para que salga nítido en
+todos los tamaños.
 
     python tools/gen_icono.py
 
-Escribe crates/visor/icono.ico (16 a 256 px, para el .exe y el instalador)
-y crates/visor/icono_64.rgba (64×64 en bruto, para la ventana).
+Escribe:
+  crates/visor/icono.ico        16 a 256 px, para el .exe
+  crates/visor/icono_64.rgba    64×64 en bruto, para la ventana
+  instalador/imagenes/*.bmp     imágenes del instalador (normal, 150 % y 200 %)
+  tools/icono_256.png           vista previa
+
+Las imágenes del instalador llevan texto: necesita las fuentes Segoe UI de
+Windows (en otro sistema, pon la ruta de una fuente en FUENTE_*).
 """
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-S = 1024  # se dibuja grande y se reduce (bordes suaves)
-AZUL = (37, 99, 235, 255)
-NARANJA = (245, 158, 11, 255)
-GRIS = (203, 213, 225, 255)
-BLANCO = (255, 255, 255, 255)
+AZUL = (0x17, 0x64, 0xAC)
+NARANJA = (0xFF, 0x9A, 0x32)
+BLANCO = (255, 255, 255)
+
+RAIZ = Path(__file__).resolve().parent.parent
+FUENTE_NEGRITA = "C:/Windows/Fonts/segoeuib.ttf"
+FUENTE_FINA = "C:/Windows/Fonts/segoeuisl.ttf"
+FUENTE_NORMAL = "C:/Windows/Fonts/segoeui.ttf"
+
+# Trazos del SVG (grosor 8, extremos cuadrados) como rectángulos de la
+# cuadrícula de 128: (x0, y0, x1, y1).
+PAREDES = [(39, 36, 87, 44), (79, 36, 87, 56), (39, 36, 47, 86), (39, 78, 87, 86)]
+COTA = [(35, 99, 93, 107), (35, 93, 43, 113), (85, 93, 93, 113)]
 
 
-def dibujar(size: int) -> Image.Image:
-    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    # Fondo: cuadrado redondeado.
-    d.rounded_rectangle([24, 24, S - 24, S - 24], radius=200, fill=AZUL)
-    # Hoja con la esquina doblada.
-    x0, y0, x1, y1 = 250, 170, 774, 854
-    f = 150
-    d.polygon([(x0, y0), (x1 - f, y0), (x1, y0 + f), (x1, y1), (x0, y1)], fill=BLANCO)
-    d.polygon([(x1 - f, y0), (x1 - f, y0 + f), (x1, y0 + f)], fill=GRIS)
-    # Renglones (solo se ven en los tamaños grandes).
-    if size >= 48:
-        for i, w in enumerate([300, 360, 240]):
-            y = 300 + i * 70
-            d.rounded_rectangle([x0 + 60, y, x0 + 60 + w, y + 26], radius=13, fill=GRIS)
-    # La cota: línea de medida con topes y flechas.
-    cy = 640 if size >= 48 else 560
-    t = 34 if size >= 48 else 56
-    lx0, lx1 = 200, 824
-    d.rectangle([lx0, cy - t // 2, lx1, cy + t // 2], fill=NARANJA)
-    for x in (lx0, lx1 - t):
-        d.rectangle([x, cy - 110, x + t, cy + 110], fill=NARANJA)
-    a = 90 if size >= 48 else 120
-    d.polygon([(lx0 + t, cy), (lx0 + t + a, cy - a * 0.55), (lx0 + t + a, cy + a * 0.55)], fill=NARANJA)
-    d.polygon([(lx1 - t, cy), (lx1 - t - a, cy - a * 0.55), (lx1 - t - a, cy + a * 0.55)], fill=NARANJA)
+def simbolo(d: ImageDraw.ImageDraw, ox: float, oy: float, k: float, fondo: bool) -> None:
+    """Dibuja el icono con la cuadrícula de 128 escalada `k` desde (ox, oy)."""
+    if fondo:
+        d.rounded_rectangle([ox + 2 * k, oy + 2 * k, ox + 126 * k, oy + 126 * k], radius=25 * k, fill=AZUL)
+    for rects, color in ((PAREDES, BLANCO), (COTA, NARANJA)):
+        for x0, y0, x1, y1 in rects:
+            d.rectangle([ox + x0 * k, oy + y0 * k, ox + x1 * k - 1, oy + y1 * k - 1], fill=color)
+
+
+def icono(size: int) -> Image.Image:
+    ss = 16
+    img = Image.new("RGBA", (size * ss, size * ss), (0, 0, 0, 0))
+    simbolo(ImageDraw.Draw(img), 0, 0, size * ss / 128, True)
     return img.resize((size, size), Image.LANCZOS)
 
 
+def instalador_grande(w: int, h: int) -> Image.Image:
+    """Panel izquierdo de las páginas de bienvenida y final: azul, el símbolo
+    y el nombre."""
+    ss = 4
+    img = Image.new("RGB", (w * ss, h * ss), AZUL)
+    d = ImageDraw.Draw(img)
+    k = w * ss * 0.78 / 128
+    ox = (w * ss - 128 * k) / 2
+    simbolo(d, ox, h * ss * 0.16, k, False)
+    img = img.resize((w, h), Image.LANCZOS)
+    d = ImageDraw.Draw(img)
+    s = w / 164
+    negrita = ImageFont.truetype(FUENTE_NEGRITA, round(27 * s))
+    fina = ImageFont.truetype(FUENTE_FINA, round(27 * s))
+    lema = ImageFont.truetype(FUENTE_NORMAL, round(11 * s))
+    a, b = "Cota", " PDF"
+    wa = d.textlength(a, font=negrita)
+    wb = d.textlength(b, font=fina)
+    x = (w - wa - wb) / 2
+    y = h * 0.62
+    d.text((x, y), a, font=negrita, fill=BLANCO)
+    d.text((x + wa, y), b, font=fina, fill=BLANCO)
+    t = "Planos en PDF, medidos"
+    d.text(((w - d.textlength(t, font=lema)) / 2, y + 40 * s), t, font=lema, fill=(0xCF, 0xE0, 0xF2))
+    return img
+
+
+def instalador_pequeno(n: int) -> Image.Image:
+    """Arriba a la derecha de las demás páginas: el icono sobre blanco."""
+    img = Image.new("RGB", (n, n), BLANCO)
+    ic = icono(round(n * 0.9))
+    img.paste(ic, ((n - ic.width) // 2, (n - ic.height) // 2), ic)
+    return img
+
+
 def main() -> None:
-    out = Path(__file__).resolve().parent.parent / "crates" / "visor"
+    visor = RAIZ / "crates" / "visor"
     sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
-    imgs = [dibujar(s) for s in sizes]
-    imgs[-1].save(out / "icono.ico", sizes=[(s, s) for s in sizes], append_images=imgs[:-1])
-    (out / "icono_64.rgba").write_bytes(dibujar(64).tobytes())
-    dibujar(256).save(Path(__file__).resolve().parent / "icono_256.png")
-    print("icono listo")
+    imgs = [icono(s) for s in sizes]
+    imgs[-1].save(visor / "icono.ico", sizes=[(s, s) for s in sizes], append_images=imgs[:-1])
+    (visor / "icono_64.rgba").write_bytes(icono(64).tobytes())
+    icono(256).save(RAIZ / "tools" / "icono_256.png")
+
+    out = RAIZ / "instalador" / "imagenes"
+    out.mkdir(parents=True, exist_ok=True)
+    for pct, (w, h), n in ((100, (164, 314), 55), (150, (246, 471), 83), (200, (328, 628), 110)):
+        instalador_grande(w, h).save(out / f"grande-{pct}.bmp")
+        instalador_pequeno(n).save(out / f"pequena-{pct}.bmp")
+    print("icono e imágenes del instalador listos")
 
 
 if __name__ == "__main__":

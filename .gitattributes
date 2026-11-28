@@ -12,3 +12,4 @@
 *.ico   binary
 *.exe   binary
 *.rgba  binary
+*.bmp   binary

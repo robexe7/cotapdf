@@ -40,6 +40,9 @@ MinVersion=10.0
 OutputDir=salida
 OutputBaseFilename=CotaPDF-{#AppVersion}-instalador
 SetupIconFile=..\crates\visor\icono.ico
+; Imágenes con el logo (tools\gen_icono.py): Setup elige la del tamaño de la pantalla.
+WizardImageFile=imagenes\grande-100.bmp,imagenes\grande-150.bmp,imagenes\grande-200.bmp
+WizardSmallImageFile=imagenes\pequena-100.bmp,imagenes\pequena-150.bmp,imagenes\pequena-200.bmp
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
 Compression=lzma2/max
