@@ -60,7 +60,8 @@ jobs:
 
       - name: Compilar el APK
         working-directory: crates/movil
-        run: cargo apk build --release
+        # --lib: solo la app (los ejemplos son para el escritorio).
+        run: cargo apk build --release --lib
 
       - name: Guardar el APK
         uses: actions/upload-artifact@v4
