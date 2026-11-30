@@ -96,6 +96,12 @@ def main() -> None:
     (visor / "icono_64.rgba").write_bytes(icono(64).tobytes())
     icono(256).save(RAIZ / "tools" / "icono_256.png")
 
+    # Android: icono de la app en cada densidad de pantalla.
+    for carpeta, n in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
+        d = RAIZ / "crates" / "movil" / "res" / f"mipmap-{carpeta}"
+        d.mkdir(parents=True, exist_ok=True)
+        icono(n).save(d / "ic_launcher.png")
+
     out = RAIZ / "instalador" / "imagenes"
     out.mkdir(parents=True, exist_ok=True)
     for pct, (w, h), n in ((100, (164, 314), 55), (150, (246, 471), 83), (200, (328, 628), 110)):
