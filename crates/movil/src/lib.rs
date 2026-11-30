@@ -2,12 +2,16 @@
 //!
 //! Primero Android (después iPad): la misma ventana (winit) y el mismo
 //! dibujo por software (softbuffer) que el escritorio, con el núcleo del
-//! visor de siempre. Lo nuevo es el manejo con los dedos (visor_core::gestos)
-//! y una barra grande, cómoda de tocar.
+//! visor de siempre. Lo nuevo es el manejo con los dedos (visor_core::gestos),
+//! una barra grande, cómoda de tocar, y la **biblioteca**: los planos
+//! importados desde Archivos, Drive, el correo... quedan en la app.
 //!
+//! - Biblioteca: «Importar» abre el selector del sistema; tocar un plano lo
+//!   abre; «Quitar» (dos toques) lo borra de la biblioteca.
 //! - Un dedo: desplazar (y soltar rápido sigue deslizando).
 //! - Dos dedos: pellizcar para el zoom.
 //! - Doble toque: acercar ahí; otro doble toque: volver al ancho de página.
+//! - «‹ Biblioteca» o la tecla Atrás: volver a la lista.
 //!
 //! En el escritorio se puede probar con `cargo run -p movil --example escritorio`
 //! (el ratón hace de dedo y la rueda de pellizco).
@@ -16,7 +20,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
@@ -25,6 +29,7 @@ use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "android")]
@@ -33,12 +38,37 @@ mod android;
 /// Aviso de que hay mosaicos nuevos que pintar.
 pub struct Wake;
 
+/// Lo que depende del sistema: importar y recibir documentos.
+pub trait Platform {
+    /// Abrir el selector de archivos para importar PDF a la biblioteca.
+    fn import(&mut self) -> Result<(), String> {
+        Err("Importar solo está en la tablet o el móvil".into())
+    }
+    /// Documento que hay que abrir (importado, «Abrir con», «Compartir»), o
+    /// un error para enseñar.
+    fn take(&mut self) -> Option<Result<PathBuf, String>> {
+        None
+    }
+    /// Se está copiando algo a la biblioteca.
+    fn busy(&mut self) -> bool {
+        false
+    }
+}
+
+/// Escritorio (pruebas): sin importar.
+pub struct Desktop;
+impl Platform for Desktop {}
+
 const BAR: u32 = 0x232428;
 const BG: u32 = 0x3B3E43;
+const LIST_BG: u32 = 0x2B2D31;
+const ROW_HOVER: u32 = 0x34373C;
 const TEXT: u32 = 0xE8E8EA;
 const DIM: u32 = 0x9A9DA3;
 const BUTTON: u32 = 0x34373C;
 const ACCENT: u32 = 0x1764AC;
+const ORANGE: u32 = 0xFF9A32;
+const DANGER: u32 = 0xC8463C;
 
 /// Botones de la barra.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +77,17 @@ enum Button {
     Next,
     FitPage,
     FitWidth,
+    Back,
+    Import,
+}
+
+/// Un plano de la biblioteca.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub modified: SystemTime,
 }
 
 /// Lo que se ve y cómo responde a los dedos, sin ventana (sirve igual en
@@ -59,7 +100,7 @@ pub struct Screen {
     fling: Option<Fling>,
     t0: Instant,
     scale: f64,
-    /// Aviso en lugar del documento (o encima, abajo).
+    /// Aviso abajo (o en el centro si no hay nada más).
     message: Option<String>,
     buttons: Vec<(Button, [f64; 4])>,
     view: Vec<u32>,
@@ -67,6 +108,18 @@ pub struct Screen {
     zoomed: bool,
     /// Ya se ajustó la primera vez que hubo tamaño.
     fitted: bool,
+    /// Carpeta de la biblioteca (None: sin biblioteca).
+    library: Option<PathBuf>,
+    entries: Vec<Entry>,
+    list_scroll: f64,
+    /// Filas de la lista (índice, caja, caja del botón «Quitar»).
+    rows: Vec<(usize, [f64; 4], [f64; 4])>,
+    /// Fila con «¿Quitar?» pendiente de confirmar.
+    confirm: Option<usize>,
+    /// Se está importando algo.
+    importing: bool,
+    /// Alto de la ventana (para el desplazamiento de la lista).
+    height: f64,
 }
 
 impl Screen {
@@ -84,6 +137,13 @@ impl Screen {
             view: Vec::new(),
             zoomed: false,
             fitted: false,
+            library: None,
+            entries: Vec::new(),
+            list_scroll: 0.0,
+            rows: Vec::new(),
+            confirm: None,
+            importing: false,
+            height: 0.0,
         }
     }
 
@@ -101,16 +161,75 @@ impl Screen {
         (56.0 * self.scale).round()
     }
 
+    /// Usa `dir` como biblioteca (se crea si no existe).
+    pub fn set_library(&mut self, dir: PathBuf) {
+        let _ = std::fs::create_dir_all(&dir);
+        self.library = Some(dir);
+        self.refresh_library();
+    }
+
+    /// Vuelve a leer la biblioteca (los más recientes primero).
+    pub fn refresh_library(&mut self) {
+        let Some(dir) = &self.library else { return };
+        let mut v: Vec<Entry> = std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let path = e.path();
+                        let file = path.file_name()?.to_string_lossy().to_string();
+                        if file.starts_with('.') || !file.to_lowercase().ends_with(".pdf") {
+                            return None;
+                        }
+                        let md = e.metadata().ok()?;
+                        let name = file[..file.len() - 4].to_string();
+                        Some(Entry { path, name, size: md.len(), modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        self.entries = v;
+        self.confirm = None;
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn set_importing(&mut self, busy: bool) {
+        self.importing = busy;
+    }
+
     pub fn open(&mut self, path: &Path, notify: Box<dyn Fn() + Send + Sync>) {
-        match visor_core::motor::sync::guard(|| Viewer::open(path, notify)).unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno"))) {
+        let opened = visor_core::motor::sync::guard(|| Viewer::open(path, notify))
+            .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno")));
+        match opened {
             Ok(v) => {
                 self.viewer = Some(v);
                 self.message = None;
                 self.fitted = false;
                 self.zoomed = false;
+                self.fling = None;
+                // Abrir un plano lo sube al principio de la biblioteca.
+                if self.library.as_ref().is_some_and(|d| path.starts_with(d)) {
+                    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+                        let _ = f.set_modified(SystemTime::now());
+                    }
+                }
             }
             Err(e) => self.message = Some(format!("No se pudo abrir el PDF: {e}")),
         }
+    }
+
+    /// Cierra el documento y vuelve a la biblioteca. Devuelve si había documento.
+    pub fn close(&mut self) -> bool {
+        if self.viewer.take().is_none() {
+            return false;
+        }
+        self.fling = None;
+        self.gestures.cancel();
+        self.refresh_library();
+        true
     }
 
     pub fn set_message(&mut self, m: impl Into<String>) {
@@ -124,11 +243,10 @@ impl Screen {
     /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a
     /// pintar (mosaicos pendientes, deslizamiento, pulsación larga).
     pub fn paint(&mut self, buf: &mut [u32], w: usize, h: usize) -> Option<Instant> {
-        let s = self.scale as f32;
         let bar = (self.bar_height() as usize).min(h);
         let (vw, vh) = (w, h - bar);
+        self.height = h as f64;
         buf.fill(BG);
-        // Documento.
         let mut wake = None;
         if let Some(v) = self.viewer.as_mut() {
             if vw > 0 && vh > 0 {
@@ -144,41 +262,12 @@ impl Screen {
                     buf[o..o + vw].copy_from_slice(&self.view[row * vw..(row + 1) * vw]);
                 }
             }
-        } else if let Some(t) = self.text.as_mut() {
-            let mut cv = Canvas { px: buf, w, h };
-            let cx = w as f32 / 2.0;
-            let mut y = h as f32 * 0.4;
-            let lines: Vec<String> = match &self.message {
-                Some(m) => vec![m.clone()],
-                None => vec![
-                    "Abre un plano desde Archivos, Drive o el correo:".into(),
-                    "mantén pulsado el PDF → Abrir con → Cota PDF".into(),
-                ],
-            };
-            if let Some(b) = self.bold.as_mut() {
-                let title = "Cota PDF";
-                let tw = b.width(title, 28.0 * s);
-                b.draw(&mut cv, cx - tw / 2.0, y, title, 28.0 * s, TEXT);
-            }
-            y += 44.0 * s;
-            for l in lines {
-                let l = t.fit(&l, 16.0 * s, w as f32 - 32.0 * s);
-                let lw = t.width(&l, 16.0 * s);
-                t.draw(&mut cv, cx - lw / 2.0, y, &l, 16.0 * s, DIM);
-                y += 26.0 * s;
-            }
+        } else if self.library.is_some() {
+            self.paint_library(buf, w, h, bar);
+        } else {
+            self.paint_welcome(buf, w, h);
         }
-        // Aviso encima del documento (errores al abrir otro, etc.).
-        if let (Some(m), true, Some(t)) = (&self.message, self.viewer.is_some(), self.text.as_mut()) {
-            let mut cv = Canvas { px: buf, w, h };
-            let size = 14.0 * s;
-            let m = t.fit(m, size, w as f32 - 48.0 * s);
-            let mw = t.width(&m, size);
-            let (x0, y1) = ((w as f32 - mw) / 2.0 - 14.0 * s, h as f32 - 24.0 * s);
-            let y0 = y1 - size - 20.0 * s;
-            cv.fill(x0 as i32, y0 as i32, (x0 + mw + 28.0 * s) as i32, y1 as i32, 0x1F2126);
-            t.draw(&mut cv, x0 + 14.0 * s, y1 - 10.0 * s - size * 0.2, &m, size, TEXT);
-        }
+        self.paint_message(buf, w, h);
         self.paint_bar(buf, w, h, bar);
         // Deslizamiento en curso, o pulsación larga por detectar.
         if self.fling.is_some() {
@@ -192,6 +281,124 @@ impl Screen {
         wake
     }
 
+    fn paint_welcome(&mut self, buf: &mut [u32], w: usize, h: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        let cx = w as f32 / 2.0;
+        let mut y = h as f32 * 0.4;
+        if let Some(b) = self.bold.as_mut() {
+            let tw = b.width("Cota PDF", 28.0 * s);
+            b.draw(&mut cv, cx - tw / 2.0, y, "Cota PDF", 28.0 * s, TEXT);
+        }
+        y += 44.0 * s;
+        if let Some(t) = self.text.as_mut() {
+            let l = "Abre un plano con «Abrir con» → Cota PDF";
+            let lw = t.width(l, 16.0 * s);
+            t.draw(&mut cv, cx - lw / 2.0, y, l, 16.0 * s, DIM);
+        }
+    }
+
+    /// Alto de una fila de la biblioteca.
+    fn row_height(&self) -> f64 {
+        (76.0 * self.scale).round()
+    }
+
+    fn list_max_scroll(&self) -> f64 {
+        let content = self.entries.len() as f64 * self.row_height() + 16.0 * self.scale;
+        (content - (self.height - self.bar_height())).max(0.0)
+    }
+
+    fn paint_library(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        cv.fill(0, bar as i32, w as i32, h as i32, LIST_BG);
+        self.rows.clear();
+        let rh = self.row_height() as f32;
+        let (Some(t), Some(b)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
+        if self.entries.is_empty() {
+            let cx = w as f32 / 2.0;
+            let y = h as f32 * 0.42;
+            let title = "Tu biblioteca está vacía";
+            let tw = b.width(title, 22.0 * s);
+            b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT);
+            for (k, l) in [
+                "Pulsa «Importar» para traer planos desde Archivos, Drive o Descargas.",
+                "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let l = t.fit(l, 15.0 * s, w as f32 - 40.0 * s);
+                let lw = t.width(&l, 15.0 * s);
+                t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, DIM);
+            }
+            return;
+        }
+        let pad = 16.0 * s;
+        let top = bar as f32 + 8.0 * s - self.list_scroll as f32;
+        let today = days(SystemTime::now());
+        for (i, e) in self.entries.iter().enumerate() {
+            let y0 = top + i as f32 * rh;
+            if y0 + rh < bar as f32 || y0 > h as f32 {
+                continue;
+            }
+            // Separador.
+            cv.fill(pad as i32, (y0 + rh - 1.0) as i32, w as i32 - pad as i32, (y0 + rh) as i32, 0x3A3C42);
+            // Icono: hoja con la esquina doblada y la cota.
+            let (ix, iy, iw, ih) = (pad, y0 + 14.0 * s, 36.0 * s, rh - 28.0 * s);
+            cv.fill(ix as i32, iy as i32, (ix + iw) as i32, (iy + ih) as i32, 0xF4F5F7);
+            let f = 10.0 * s;
+            cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], LIST_BG);
+            cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xC9CDD3);
+            let ly = iy + ih * 0.68;
+            cv.fill((ix + 6.0 * s) as i32, ly as i32, (ix + iw - 6.0 * s) as i32, (ly + 2.5 * s) as i32, ORANGE);
+            // «Quitar» a la derecha.
+            let confirming = self.confirm == Some(i);
+            let label = if confirming { "¿Quitar?" } else { "Quitar" };
+            let size = 14.0 * s;
+            let qw = t.width(label, size) + 28.0 * s;
+            let (qx1, qy0) = (w as f32 - pad, y0 + (rh - 40.0 * s) / 2.0);
+            let qx0 = qx1 - qw;
+            cv.fill(qx0 as i32, qy0 as i32, qx1 as i32, (qy0 + 40.0 * s) as i32, if confirming { DANGER } else { ROW_HOVER });
+            t.draw(&mut cv, qx0 + 14.0 * s, qy0 + 20.0 * s + size * 0.36, label, size, if confirming { 0xFFFFFF } else { DIM });
+            // Nombre y datos.
+            let tx = ix + iw + 16.0 * s;
+            let max = qx0 - tx - 16.0 * s;
+            let name = b.fit(&e.name, 17.0 * s, max);
+            b.draw(&mut cv, tx, y0 + rh * 0.42, &name, 17.0 * s, TEXT);
+            let d = days(e.modified);
+            let when = if d == today {
+                "hoy".to_string()
+            } else if d + 1 == today {
+                "ayer".to_string()
+            } else {
+                let (yy, mm, dd) = civil(d);
+                format!("{dd}/{mm}/{yy}")
+            };
+            let info = format!("{} · {}", size_text(e.size), when);
+            t.draw(&mut cv, tx, y0 + rh * 0.72, &info, 13.0 * s, DIM);
+            self.rows.push((i, [0.0, y0 as f64, w as f64, (y0 + rh) as f64], [qx0 as f64, qy0 as f64, qx1 as f64, (qy0 + 40.0 * s) as f64]));
+        }
+    }
+
+    fn paint_message(&mut self, buf: &mut [u32], w: usize, h: usize) {
+        let s = self.scale as f32;
+        let msg = match (&self.message, self.importing) {
+            (Some(m), _) => m.clone(),
+            (None, true) => "Importando…".to_string(),
+            _ => return,
+        };
+        let Some(t) = self.text.as_mut() else { return };
+        let mut cv = Canvas { px: buf, w, h };
+        let size = 14.0 * s;
+        let m = t.fit(&msg, size, w as f32 - 48.0 * s);
+        let mw = t.width(&m, size);
+        let (x0, y1) = ((w as f32 - mw) / 2.0 - 14.0 * s, h as f32 - 24.0 * s);
+        let y0 = y1 - size - 20.0 * s;
+        cv.fill(x0 as i32, y0 as i32, (x0 + mw + 28.0 * s) as i32, y1 as i32, 0x1F2126);
+        t.draw(&mut cv, x0 + 14.0 * s, y1 - 10.0 * s - size * 0.2, &m, size, TEXT);
+    }
+
     fn paint_bar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
         let mut cv = Canvas { px: buf, w, h };
@@ -201,44 +408,62 @@ impl Screen {
         let pad = 12.0 * s;
         let (bh, size) = (40.0 * s, 15.0 * s);
         let y0 = (bar as f32 - bh) / 2.0;
-        // A la derecha: anterior, «3 / 12», siguiente, página entera, ancho.
-        let mut x = w as f32 - pad;
         let info = self.viewer.as_ref().map(|v| (v.current_page(), v.page_count(), v.title().to_string()));
-        let Some(t) = self.text.as_mut() else { return };
-        if let Some((page, pages, title)) = info {
-            let labels: [(Button, &str); 4] = [(Button::FitWidth, "Ancho"), (Button::FitPage, "Página"), (Button::Next, "›"), (Button::Prev, "‹")];
-            for (i, (b, label)) in labels.iter().enumerate() {
-                let bw = if label.chars().count() == 1 { 44.0 * s } else { t.width(label, size) + 28.0 * s };
-                let x0 = x - bw;
-                cv.fill(x0 as i32, y0 as i32, x as i32, (y0 + bh) as i32, BUTTON);
-                let ls = if label.chars().count() == 1 { 24.0 * s } else { size };
-                let lw = t.width(label, ls);
-                t.draw(&mut cv, x0 + (bw - lw) / 2.0, y0 + bh / 2.0 + ls * 0.36, label, ls, TEXT);
-                self.buttons.push((*b, [x0 as f64, y0 as f64, x as f64, (y0 + bh) as f64]));
-                x = x0 - if i == 1 { 4.0 * s } else { 8.0 * s };
-                if i == 2 {
-                    // Entre «›» y «‹»: la página.
-                    let p = format!("{} / {}", page + 1, pages);
-                    let pw = t.width(&p, size);
-                    t.draw(&mut cv, x - pw - 8.0 * s, y0 + bh / 2.0 + size * 0.36, &p, size, TEXT);
-                    x -= pw + 16.0 * s;
+        let has_library = self.library.is_some();
+        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
+        let button = |cv: &mut Canvas, t: &mut Text, x1: f32, label: &str, bg: u32, b: Button, list: &mut Vec<(Button, [f64; 4])>| -> f32 {
+            let one = label.chars().count() == 1;
+            let bw = if one { 44.0 * s } else { t.width(label, size) + 28.0 * s };
+            let x0 = x1 - bw;
+            cv.fill(x0 as i32, y0 as i32, x1 as i32, (y0 + bh) as i32, bg);
+            let ls = if one { 24.0 * s } else { size };
+            let lw = t.width(label, ls);
+            t.draw(cv, x0 + (bw - lw) / 2.0, y0 + bh / 2.0 + ls * 0.36, label, ls, TEXT);
+            list.push((b, [x0 as f64, y0 as f64, x1 as f64, (y0 + bh) as f64]));
+            x0
+        };
+        let mut x = w as f32 - pad;
+        match info {
+            Some((page, pages, title)) => {
+                // A la derecha: ‹ «3 / 12» › · Página · Ancho.
+                x = button(&mut cv, t, x, "Ancho", BUTTON, Button::FitWidth, &mut self.buttons) - 8.0 * s;
+                x = button(&mut cv, t, x, "Página", BUTTON, Button::FitPage, &mut self.buttons) - 12.0 * s;
+                x = button(&mut cv, t, x, "›", BUTTON, Button::Next, &mut self.buttons) - 8.0 * s;
+                let p = format!("{} / {}", page + 1, pages);
+                let pw = t.width(&p, size);
+                t.draw(&mut cv, x - pw, y0 + bh / 2.0 + size * 0.36, &p, size, TEXT);
+                x -= pw + 8.0 * s;
+                x = button(&mut cv, t, x, "‹", BUTTON, Button::Prev, &mut self.buttons) - 12.0 * s;
+                // A la izquierda: volver a la biblioteca y el nombre.
+                let mut lx = pad;
+                if has_library {
+                    let label = "‹ Biblioteca";
+                    let bw = t.width(label, size) + 28.0 * s;
+                    lx = button(&mut cv, t, pad + bw, label, BUTTON, Button::Back, &mut self.buttons) + bw + 14.0 * s;
+                } else {
+                    cv.fill(pad as i32, (y0 + 8.0 * s) as i32, (pad + 4.0 * s) as i32, (y0 + bh - 8.0 * s) as i32, ACCENT);
+                    lx += 14.0 * s;
+                }
+                let max = x - lx - 8.0 * s;
+                if max > 40.0 * s {
+                    let name = t.fit(&title, size, max);
+                    t.draw(&mut cv, lx, y0 + bh / 2.0 + size * 0.36, &name, size, TEXT);
                 }
             }
-            // A la izquierda: la marca y el nombre del documento.
-            cv.fill(pad as i32, (y0 + 8.0 * s) as i32, (pad + 4.0 * s) as i32, (y0 + bh - 8.0 * s) as i32, ACCENT);
-            let max = x - pad - 20.0 * s;
-            if max > 40.0 * s {
-                let name = t.fit(&title, size, max);
-                t.draw(&mut cv, pad + 14.0 * s, y0 + bh / 2.0 + size * 0.36, &name, size, TEXT);
+            None => {
+                if has_library {
+                    button(&mut cv, t, x, "Importar", ACCENT, Button::Import, &mut self.buttons);
+                }
+                cv.fill(pad as i32, (y0 + 8.0 * s) as i32, (pad + 4.0 * s) as i32, (y0 + bh - 8.0 * s) as i32, ACCENT);
+                let title = if has_library { "Biblioteca" } else { "Cota PDF" };
+                bold.draw(&mut cv, pad + 14.0 * s, y0 + bh / 2.0 + 17.0 * s * 0.36, title, 17.0 * s, TEXT);
             }
-        } else if let Some(b) = self.bold.as_mut() {
-            b.draw(&mut cv, pad, y0 + bh / 2.0 + size * 0.36, "Cota PDF", size, TEXT);
         }
     }
 
-    /// Un dedo (o el ratón) se apoya, se mueve o se levanta. Devuelve si hay
-    /// que repintar.
-    pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> bool {
+    /// Un dedo (o el ratón) se apoya, se mueve o se levanta. Devuelve qué
+    /// pidió el usuario y si hay que repintar.
+    pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> (Option<Action>, bool) {
         let t = self.now();
         let bar = self.bar_height();
         let events = match phase {
@@ -246,11 +471,11 @@ impl Screen {
                 self.fling = None;
                 // Los botones de la barra responden al apoyar (más rápido).
                 if y < bar {
-                    if let Some(&(b, _)) = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
-                        self.button(b);
-                        return true;
-                    }
-                    return false;
+                    let hit = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|b| b.0);
+                    return match hit {
+                        Some(b) => (self.button(b), true),
+                        None => (None, false),
+                    };
                 }
                 self.gestures.down(id, x, y - bar, t)
             }
@@ -262,22 +487,62 @@ impl Screen {
             }
         };
         let any = !events.is_empty();
+        let mut action = None;
         for e in events {
-            self.gesture(e, t);
+            if let Some(a) = self.gesture(e, t) {
+                action = Some(a);
+            }
         }
-        any
+        (action, any)
     }
 
-    /// Rueda del ratón (escritorio): zoom en el punto.
+    /// Rueda del ratón (escritorio): zoom en el punto, o desplazar la lista.
     pub fn wheel(&mut self, dy: f64, x: f64, y: f64) {
         let bar = self.bar_height();
-        if let Some(v) = self.viewer.as_mut() {
-            v.zoom_at(1.0015f64.powf(dy), x, y - bar);
+        match self.viewer.as_mut() {
+            Some(v) => v.zoom_at(1.0015f64.powf(dy), x, y - bar),
+            None => self.list_scroll = (self.list_scroll - dy).clamp(0.0, self.list_max_scroll()),
         }
     }
 
-    fn gesture(&mut self, g: Gesture, t: f64) {
-        let Some(v) = self.viewer.as_mut() else { return };
+    /// La tecla Atrás: cierra el documento. Devuelve si la usó.
+    pub fn back(&mut self) -> bool {
+        if self.confirm.take().is_some() {
+            return true;
+        }
+        self.library.is_some() && self.close()
+    }
+
+    fn gesture(&mut self, g: Gesture, t: f64) -> Option<Action> {
+        let bar = self.bar_height();
+        let Some(v) = self.viewer.as_mut() else {
+            // Biblioteca.
+            match g {
+                Gesture::Pan { dy, .. } => self.list_scroll = (self.list_scroll + dy).clamp(0.0, self.list_max_scroll()),
+                Gesture::Fling { vx, vy } => self.fling = Some(Fling::new(vx, vy, t)),
+                Gesture::Tap { x, y } | Gesture::DoubleTap { x, y } => {
+                    let y = y + bar;
+                    self.message = None;
+                    let hit = self.rows.iter().find(|(_, r, _)| y >= r[1] && y < r[3]).copied();
+                    let Some((i, _, q)) = hit else {
+                        self.confirm = None;
+                        return None;
+                    };
+                    if x >= q[0] && x < q[2] && y >= q[1] && y < q[3] {
+                        if self.confirm == Some(i) {
+                            self.confirm = None;
+                            return Some(Action::Remove(self.entries[i].path.clone()));
+                        }
+                        self.confirm = Some(i);
+                        return None;
+                    }
+                    self.confirm = None;
+                    return Some(Action::Open(self.entries[i].path.clone()));
+                }
+                _ => {}
+            }
+            return None;
+        };
         match g {
             Gesture::Pan { dx, dy } => v.scroll_by(dx, dy),
             Gesture::Zoom { factor, cx, cy } => {
@@ -298,10 +563,18 @@ impl Screen {
                 self.message = None;
             }
         }
+        None
     }
 
-    fn button(&mut self, b: Button) {
-        let Some(v) = self.viewer.as_mut() else { return };
+    fn button(&mut self, b: Button) -> Option<Action> {
+        if b == Button::Import {
+            return Some(Action::Import);
+        }
+        if b == Button::Back {
+            self.close();
+            return None;
+        }
+        let v = self.viewer.as_mut()?;
         match b {
             Button::Prev => v.goto_page(v.current_page().saturating_sub(1)),
             Button::Next => {
@@ -316,7 +589,9 @@ impl Screen {
                 v.fit_width();
                 self.zoomed = false;
             }
+            Button::Back | Button::Import => {}
         }
+        None
     }
 
     /// Avanza el deslizamiento y la pulsación larga. Devuelve si hay que repintar.
@@ -326,8 +601,12 @@ impl Screen {
         if let Some(f) = self.fling.as_mut() {
             match f.step(t) {
                 Some((dx, dy)) => {
-                    if let Some(v) = self.viewer.as_mut() {
-                        v.scroll_by(dx, dy);
+                    match self.viewer.as_mut() {
+                        Some(v) => v.scroll_by(dx, dy),
+                        None => {
+                            let max = self.list_max_scroll();
+                            self.list_scroll = (self.list_scroll + dy).clamp(0.0, max);
+                        }
                     }
                     again = true;
                 }
@@ -344,10 +623,46 @@ impl Screen {
     /// La ventana cambió de tamaño.
     pub fn resized(&mut self, w: u32, h: u32) {
         let bar = self.bar_height() as u32;
+        self.height = h as f64;
         if let Some(v) = self.viewer.as_mut() {
             v.resize(w, h.saturating_sub(bar));
         }
     }
+}
+
+/// Lo que pide el usuario y hace la app (con el sistema).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    Import,
+    Open(PathBuf),
+    Remove(PathBuf),
+}
+
+/// "12,3 MB".
+fn size_text(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / (1 << 20) as f64).replace('.', ",")
+    } else {
+        format!("{} KB", n.div_ceil(1024))
+    }
+}
+
+/// Días desde 1970 (hora UTC).
+fn days(t: SystemTime) -> i64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs() as i64 / 86_400).unwrap_or(0)
+}
+
+/// Fecha (año, mes, día) de un número de días desde 1970.
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
 /// La app: ventana, superficie y pantalla.
@@ -355,12 +670,14 @@ pub struct App {
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     screen: Screen,
+    platform: Box<dyn Platform>,
     proxy: EventLoopProxy<Wake>,
     pending: Arc<AtomicBool>,
     to_open: Option<PathBuf>,
     /// Ratón como dedo (escritorio).
     mouse: (f64, f64),
     mouse_down: bool,
+    was_busy: bool,
 }
 
 impl App {
@@ -377,6 +694,62 @@ impl App {
     fn redraw(&self) {
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    fn open(&mut self, p: &Path) {
+        let notify = self.notify();
+        self.screen.open(p, notify);
+    }
+
+    /// Lo que llega del sistema: documentos importados o abiertos desde
+    /// otra app, y si sigue copiando.
+    fn poll_platform(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(r) = self.platform.take() {
+            match r {
+                Ok(p) => {
+                    self.screen.close();
+                    self.open(&p);
+                }
+                Err(e) => self.screen.set_message(e),
+            }
+            changed = true;
+        }
+        let busy = self.platform.busy();
+        if busy != self.was_busy {
+            self.was_busy = busy;
+            self.screen.set_importing(busy);
+            self.screen.refresh_library();
+            changed = true;
+        }
+        changed
+    }
+
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Import => {
+                if let Err(e) = self.platform.import() {
+                    self.screen.set_message(e);
+                }
+            }
+            Action::Open(p) => self.open(&p),
+            Action::Remove(p) => {
+                if let Err(e) = std::fs::remove_file(&p) {
+                    self.screen.set_message(format!("No se pudo quitar: {e}"));
+                }
+                self.screen.refresh_library();
+            }
+        }
+    }
+
+    fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) {
+        let (action, redraw) = self.screen.touch(id, phase, x, y);
+        if let Some(a) = action {
+            self.act(a);
+        }
+        if redraw || phase != TouchPhase::Moved {
+            self.redraw();
         }
     }
 }
@@ -403,9 +776,11 @@ impl ApplicationHandler<Wake> for App {
             self.window = Some(window);
         }
         if let Some(p) = self.to_open.take() {
-            let notify = self.notify();
-            self.screen.open(&p, notify);
+            self.open(&p);
         }
+        // Al volver del selector de archivos o desde otra app.
+        self.poll_platform();
+        self.screen.refresh_library();
         self.redraw();
     }
 
@@ -422,6 +797,7 @@ impl ApplicationHandler<Wake> for App {
     fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
             self.screen.tick();
+            self.poll_platform();
             self.redraw();
         }
     }
@@ -437,25 +813,30 @@ impl ApplicationHandler<Wake> for App {
                 self.screen.set_scale(scale_factor);
                 self.redraw();
             }
-            WindowEvent::Touch(t) => {
-                if self.screen.touch(t.id, t.phase, t.location.x, t.location.y) {
+            WindowEvent::Focused(true) => {
+                if self.poll_platform() {
+                    self.redraw();
+                }
+            }
+            WindowEvent::Touch(t) => self.touch(t.id, t.phase, t.location.x, t.location.y),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let back = matches!(event.logical_key, Key::Named(NamedKey::GoBack | NamedKey::BrowserBack | NamedKey::Escape));
+                if back && self.screen.back() {
                     self.redraw();
                 }
             }
             // Escritorio: el ratón hace de dedo y la rueda de pellizco.
             WindowEvent::CursorMoved { position, .. } => {
                 self.mouse = (position.x, position.y);
-                if self.mouse_down && self.screen.touch(u64::MAX, TouchPhase::Moved, position.x, position.y) {
-                    self.redraw();
+                if self.mouse_down {
+                    self.touch(u64::MAX, TouchPhase::Moved, position.x, position.y);
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let down = state == ElementState::Pressed;
                 self.mouse_down = down;
                 let phase = if down { TouchPhase::Started } else { TouchPhase::Ended };
-                if self.screen.touch(u64::MAX, phase, self.mouse.0, self.mouse.1) {
-                    self.redraw();
-                }
+                self.touch(u64::MAX, phase, self.mouse.0, self.mouse.1);
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let dy = match delta {
@@ -467,6 +848,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::RedrawRequested => {
                 self.screen.tick();
+                let busy = self.was_busy;
                 let (Some(win), Some(surface)) = (&self.window, self.surface.as_mut()) else { return };
                 let size = win.inner_size();
                 let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -474,8 +856,13 @@ impl ApplicationHandler<Wake> for App {
                     return;
                 }
                 let Ok(mut buf) = surface.buffer_mut() else { return };
-                let wake = visor_core::motor::sync::guard(|| self.screen.paint(&mut buf, w.get() as usize, h.get() as usize)).flatten();
+                let mut wake = visor_core::motor::sync::guard(|| self.screen.paint(&mut buf, w.get() as usize, h.get() as usize)).flatten();
                 let _ = buf.present();
+                // Mientras se importa, mirar de vez en cuando si ya terminó.
+                if busy {
+                    let soon = Instant::now() + Duration::from_millis(300);
+                    wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
+                }
                 el.set_control_flow(match wake {
                     Some(t) => ControlFlow::WaitUntil(t),
                     None => ControlFlow::Wait,
@@ -486,26 +873,24 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// Arranca la app con su bucle de eventos. `open`: el PDF con que se abrió
-/// (o un aviso si no se pudo leer).
-pub fn run(el: EventLoop<Wake>, open: Result<Option<PathBuf>, String>) {
+/// Arranca la app con su bucle de eventos. `library`: carpeta de la
+/// biblioteca; `open`: un PDF para abrir al empezar.
+pub fn run(el: EventLoop<Wake>, platform: Box<dyn Platform>, library: Option<PathBuf>, open: Option<PathBuf>) {
     let mut screen = Screen::new(1.0);
-    let to_open = match open {
-        Ok(p) => p,
-        Err(e) => {
-            screen.set_message(e);
-            None
-        }
-    };
+    if let Some(dir) = library {
+        screen.set_library(dir);
+    }
     let mut app = App {
         window: None,
         surface: None,
         screen,
+        platform,
         proxy: el.create_proxy(),
         pending: Arc::new(AtomicBool::new(false)),
-        to_open,
+        to_open: open,
         mouse: (0.0, 0.0),
         mouse_down: false,
+        was_busy: false,
     };
     if let Err(e) = el.run_app(&mut app) {
         log::error!("bucle de eventos: {e}");
@@ -519,7 +904,11 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("CotaPDF"));
     std::panic::set_hook(Box::new(|info| log::error!("fallo: {info}")));
-    let open = android::pdf_from_intent(&app);
+    let library = app.internal_data_path().map(|d| d.join("biblioteca"));
+    let platform: Box<dyn Platform> = match android::AndroidPlatform::new(&app) {
+        Some(p) => Box::new(p),
+        None => Box::new(Desktop),
+    };
     let el = match EventLoop::<Wake>::with_user_event().with_android_app(app).build() {
         Ok(el) => el,
         Err(e) => {
@@ -527,5 +916,51 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             return;
         }
     };
-    run(el, open);
+    run(el, platform, library, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fechas_y_tamanos() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_787), (2026, 11, 30));
+        assert_eq!(civil(11_016), (2000, 2, 29));
+        assert_eq!(size_text(500), "1 KB");
+        assert_eq!(size_text(12_900_000), "12,3 MB");
+    }
+
+    #[test]
+    fn biblioteca_abrir_y_quitar_con_dos_toques() {
+        let dir = std::env::temp_dir().join(format!("cota-biblioteca-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Planta baja.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join(".a medias.pdf.importando"), b"x").unwrap();
+        std::fs::write(dir.join("notas.txt"), b"x").unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        assert_eq!(s.entries().iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Planta baja"]);
+        let (w, h) = (800, 600);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        // Tocar la fila: abrir.
+        let y = s.bar_height() + 8.0 + s.row_height() / 2.0;
+        s.touch(1, TouchPhase::Started, 200.0, y);
+        let (a, _) = s.touch(1, TouchPhase::Ended, 200.0, y);
+        assert_eq!(a, Some(Action::Open(dir.join("Planta baja.pdf"))));
+        // «Quitar»: el primer toque pregunta, el segundo quita.
+        let x = w as f64 - 40.0;
+        s.touch(1, TouchPhase::Started, x, y);
+        assert_eq!(s.touch(1, TouchPhase::Ended, x, y).0, None);
+        s.paint(&mut buf, w, h);
+        s.touch(1, TouchPhase::Started, x, y + 400.0 * 0.0);
+        // (el segundo toque, lejos en el tiempo del primero, no es doble toque)
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        let (a, _) = s.touch(1, TouchPhase::Ended, x, y);
+        assert_eq!(a, Some(Action::Remove(dir.join("Planta baja.pdf"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

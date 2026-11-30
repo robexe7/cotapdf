@@ -1,0 +1,34 @@
+// La app de Android: la parte en Java (MainActivity) y la biblioteca de Rust
+// (libmovil.so), que se compila antes con cargo-ndk en src/main/jniLibs.
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.cotapdf.app'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.cotapdf.app'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            // Versión de pruebas: firmada con la clave de depuración.
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

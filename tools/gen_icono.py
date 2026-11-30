@@ -98,7 +98,7 @@ def main() -> None:
 
     # Android: icono de la app en cada densidad de pantalla.
     for carpeta, n in (("mdpi", 48), ("hdpi", 72), ("xhdpi", 96), ("xxhdpi", 144), ("xxxhdpi", 192)):
-        d = RAIZ / "crates" / "movil" / "res" / f"mipmap-{carpeta}"
+        d = RAIZ / "android" / "app" / "src" / "main" / "res" / f"mipmap-{carpeta}"
         d.mkdir(parents=True, exist_ok=True)
         icono(n).save(d / "ic_launcher.png")
 

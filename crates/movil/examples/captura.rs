@@ -1,7 +1,9 @@
-//! Pinta la pantalla de la tablet sin ventana (para revisarla): abre el PDF,
-//! hace un pellizco y un arrastre con «dedos» simulados y guarda la imagen.
+//! Pinta la pantalla de la tablet sin ventana (para revisarla) y guarda la
+//! imagen. Con un PDF: lo abre y hace un pellizco con «dedos» simulados. Con
+//! una carpeta: la enseña como biblioteca.
 //!
 //!   cargo run --release -p movil --example captura -- plano.pdf salida.png [ancho alto escala]
+//!   cargo run --release -p movil --example captura -- carpeta salida.png [ancho alto escala]
 
 use std::time::{Duration, Instant};
 
@@ -15,8 +17,11 @@ fn main() {
     let scale: f64 = a.get(5).and_then(|s| s.parse().ok()).unwrap_or(2.0);
     let mut s = movil::Screen::new(scale);
     let mut buf = vec![0u32; w * h];
-    if a.len() > 1 && a[1] != "-" {
-        s.open(std::path::Path::new(&a[1]), Box::new(|| {}));
+    let src = std::path::Path::new(&a[1]);
+    if src.is_dir() {
+        s.set_library(src.to_path_buf());
+    } else if a[1] != "-" {
+        s.open(src, Box::new(|| {}));
     }
     let settle = |s: &mut movil::Screen, buf: &mut Vec<u32>| {
         let t0 = Instant::now();

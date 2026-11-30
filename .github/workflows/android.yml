@@ -1,9 +1,13 @@
 # App de Android (tablet y móvil): fabrica el APK para instalarlo a mano.
 #
 # Se hace en un Linux de GitHub, que ya trae el SDK y el NDK de Android (así
-# no hay que instalarlos en el portátil). Firmado con una clave de pruebas:
-# sirve para instalarlo directamente; para Google Play hará falta la clave
-# de publicación.
+# no hay que instalarlos en el portátil): primero la parte en Rust
+# (libmovil.so, con cargo-ndk) y luego la app con Gradle (android/), que le
+# añade la parte en Java (importar, «Abrir con», «Compartir»).
+#
+# Firmado con una clave de pruebas: sirve para instalarlo directamente (para
+# actualizar hay que desinstalar la anterior); para Google Play hará falta la
+# clave de publicación.
 
 name: Android
 
@@ -13,6 +17,7 @@ on:
     branches: [main]
     paths:
       - 'crates/**'
+      - 'android/**'
       - 'Cargo.lock'
       - '.github/workflows/android.yml'
 
@@ -28,6 +33,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
       - name: Rust estable (Android arm64)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,34 +49,28 @@ jobs:
         with:
           key: android
 
-      - name: cargo-apk
-        run: cargo install cargo-apk --locked
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
 
-      - name: Herramientas de Android
+      - name: Compilar la parte en Rust
         run: |
-          echo "ANDROID_HOME=$ANDROID_HOME"
-          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p movil --lib
+          ls -la android/app/src/main/jniLibs/arm64-v8a
 
-      # Clave de pruebas (la convención de Android: contraseña «android»). Se
-      # crea en cada compilación: para actualizar la app hay que desinstalar
-      # la anterior. Para Google Play irá la clave de publicación.
-      - name: Clave de pruebas
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Empaquetar el APK
         run: |
-          keytool -genkeypair -keystore "$RUNNER_TEMP/pruebas.keystore" -alias androiddebugkey \
-            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
-            -dname "CN=Cota PDF pruebas, O=Cota PDF, C=ES"
-          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/pruebas.keystore" >> "$GITHUB_ENV"
-          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
-
-      - name: Compilar el APK
-        working-directory: crates/movil
-        # --lib: solo la app (los ejemplos son para el escritorio).
-        run: cargo apk build --release --lib
+          gradle -p android assembleRelease
+          cp android/app/build/outputs/apk/release/app-release.apk CotaPDF.apk
 
       - name: Guardar el APK
         uses: actions/upload-artifact@v4
         with:
           name: cota-android
-          path: target/release/apk/CotaPDF.apk
+          path: CotaPDF.apk
           retention-days: 30
