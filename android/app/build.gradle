@@ -11,7 +11,8 @@ android {
     defaultConfig {
         applicationId 'com.cotapdf.app'
         minSdk 26
-        targetSdk 35
+        // 34: con 35, Android 15 obliga a pintar debajo de la barra de estado.
+        targetSdk 34
         versionCode 1
         versionName '0.1.0'
         ndk {

@@ -65,3 +65,242 @@ impl Platform for AndroidPlatform {
         self.call(|env, a| env.call_method(a, "busy", "()I", &[])?.i()).map(|n| n > 0).unwrap_or(false)
     }
 }
+
+// ----------------------------------------------------------------------
+// Bucle de la app (sin winit: Android dice si cada toque es dedo o lápiz)
+// ----------------------------------------------------------------------
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use winit::event::TouchPhase;
+use winit::platform::android::activity::input::{InputEvent, KeyAction, Keycode, MotionAction, ToolType};
+use winit::platform::android::activity::ndk::hardware_buffer_format::HardwareBufferFormat;
+use winit::platform::android::activity::ndk::native_window::NativeWindow;
+use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
+
+use crate::{Action, Desktop, Screen};
+
+pub fn main(app: AndroidApp) {
+    let density = |app: &AndroidApp| app.config().density().map(|d| d as f64 / 160.0).unwrap_or(2.0);
+    let mut screen = Screen::new(density(&app));
+    if let Some(d) = app.internal_data_path() {
+        screen.set_library(d.join("biblioteca"));
+    }
+    let mut platform: Box<dyn Platform> = match AndroidPlatform::new(&app) {
+        Some(p) => Box::new(p),
+        None => Box::new(Desktop),
+    };
+    // Los mosaicos nuevos llegan desde otros hilos: despiertan el bucle.
+    let waker = Arc::new(Mutex::new(app.create_waker()));
+    let pending = Arc::new(AtomicBool::new(false));
+    let make_notify = || -> Box<dyn Fn() + Send + Sync> {
+        let (w, p) = (waker.clone(), pending.clone());
+        Box::new(move || {
+            p.store(true, Ordering::Release);
+            if let Ok(w) = w.lock() {
+                w.wake();
+            }
+        })
+    };
+
+    let mut window: Option<NativeWindow> = None;
+    let mut size = (0usize, 0usize);
+    let mut buf: Vec<u32> = Vec::new();
+    let mut redraw = true;
+    let mut next: Option<Instant> = None;
+    let mut was_busy = false;
+    let mut quit = false;
+    while !quit {
+        let timeout = if redraw && window.is_some() {
+            Some(Duration::ZERO)
+        } else {
+            next.map(|t| t.saturating_duration_since(Instant::now()))
+        };
+        app.poll_events(timeout, |ev| match ev {
+            PollEvent::Wake | PollEvent::Timeout => redraw = true,
+            PollEvent::Main(m) => match m {
+                MainEvent::InitWindow { .. } => {
+                    window = app.native_window();
+                    size = (0, 0);
+                    redraw = true;
+                }
+                MainEvent::TerminateWindow { .. } => window = None,
+                MainEvent::ConfigChanged { .. } => {
+                    screen.set_scale(density(&app));
+                    redraw = true;
+                }
+                MainEvent::WindowResized { .. }
+                | MainEvent::RedrawNeeded { .. }
+                | MainEvent::ContentRectChanged { .. }
+                | MainEvent::GainedFocus
+                | MainEvent::Resume { .. } => redraw = true,
+                // Al salir de la app se guarda lo pintado.
+                MainEvent::Pause | MainEvent::Stop | MainEvent::SaveState { .. } => {
+                    if let Some(e) = screen.save() {
+                        screen.set_message(e);
+                    }
+                }
+                MainEvent::Destroy => quit = true,
+                _ => {}
+            },
+            _ => {}
+        });
+
+        // Toques, lápiz y teclas.
+        let mut actions = Vec::new();
+        if let Ok(mut it) = app.input_events_iter() {
+            while it.next(|ev| input(ev, &mut screen, &mut actions, &mut redraw)) {}
+        }
+        for a in actions {
+            match a {
+                Action::Import => {
+                    if let Err(e) = platform.import() {
+                        screen.set_message(e);
+                    }
+                }
+                Action::Open(p) => screen.open(&p, make_notify()),
+                Action::Remove(p) => {
+                    if let Err(e) = std::fs::remove_file(&p) {
+                        screen.set_message(format!("No se pudo quitar: {e}"));
+                    }
+                    screen.refresh_library();
+                }
+            }
+            redraw = true;
+        }
+        // Lo que llega del sistema: importados, «Abrir con», «Compartir».
+        while let Some(r) = platform.take() {
+            match r {
+                Ok(p) => {
+                    screen.close();
+                    screen.open(&p, make_notify());
+                }
+                Err(e) => screen.set_message(e),
+            }
+            redraw = true;
+        }
+        let busy = platform.busy();
+        if busy != was_busy {
+            was_busy = busy;
+            screen.set_importing(busy);
+            screen.refresh_library();
+            redraw = true;
+        }
+        if pending.swap(false, Ordering::AcqRel) {
+            redraw = true;
+        }
+
+        if redraw {
+            redraw = false;
+            next = None;
+            if let Some(win) = &window {
+                screen.tick();
+                let (w, h) = (win.width().max(0) as usize, win.height().max(0) as usize);
+                if w > 0 && h > 0 {
+                    if size != (w, h) {
+                        let _ = win.set_buffers_geometry(w as i32, h as i32, Some(HardwareBufferFormat::R8G8B8X8_UNORM));
+                        size = (w, h);
+                        screen.resized(w as u32, h as u32);
+                    }
+                    buf.resize(w * h, 0);
+                    next = visor_core::motor::sync::guard(|| screen.paint(&mut buf, w, h)).flatten();
+                    present(win, &buf, w, h);
+                }
+            }
+            if busy {
+                let soon = Instant::now() + Duration::from_millis(300);
+                next = Some(next.map_or(soon, |t| t.min(soon)));
+            }
+        }
+    }
+    let _ = screen.save();
+}
+
+/// Copia la imagen a la ventana (nuestros píxeles son 0xRRGGBB; la ventana,
+/// bytes R, G, B, X).
+fn present(win: &NativeWindow, buf: &[u32], w: usize, h: usize) {
+    let Ok(mut lock) = win.lock(None) else { return };
+    let lw = lock.width().min(w);
+    let Some(lines) = lock.lines() else { return };
+    for (row, line) in lines.enumerate().take(h) {
+        let src = &buf[row * w..row * w + lw];
+        for (i, px) in src.iter().enumerate() {
+            let [b, g, r, _] = px.to_le_bytes();
+            line[i * 4].write(r);
+            line[i * 4 + 1].write(g);
+            line[i * 4 + 2].write(b);
+            line[i * 4 + 3].write(255);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send(screen: &mut Screen, actions: &mut Vec<Action>, redraw: &mut bool, id: i32, tool: ToolType, button: bool, phase: TouchPhase, x: f32, y: f32) {
+    let (x, y) = (x as f64, y as f64);
+    let (a, r) = match tool {
+        ToolType::Stylus => screen.pen(phase, x, y, button),
+        ToolType::Eraser => screen.pen(phase, x, y, true),
+        _ => screen.touch(id as u64, phase, x, y),
+    };
+    if let Some(a) = a {
+        actions.push(a);
+    }
+    if r || phase != TouchPhase::Moved {
+        *redraw = true;
+    }
+}
+
+fn input(ev: &InputEvent, screen: &mut Screen, actions: &mut Vec<Action>, redraw: &mut bool) -> InputStatus {
+    match ev {
+        InputEvent::MotionEvent(m) => {
+            // Con el botón del S Pen apretado, el lápiz borra.
+            let button = m.button_state().stylus_primary();
+            let is_pen = |t: ToolType| matches!(t, ToolType::Stylus | ToolType::Eraser);
+            match m.action() {
+                MotionAction::Down | MotionAction::PointerDown => {
+                    let p = m.pointer_at_index(m.pointer_index());
+                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Started, p.x(), p.y());
+                }
+                MotionAction::Up | MotionAction::PointerUp => {
+                    let p = m.pointer_at_index(m.pointer_index());
+                    send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Ended, p.x(), p.y());
+                }
+                MotionAction::Cancel => {
+                    for p in m.pointers() {
+                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Cancelled, p.x(), p.y());
+                    }
+                }
+                MotionAction::Move => {
+                    for p in m.pointers() {
+                        // El lápiz manda muchos más puntos que fotogramas: se
+                        // usan todos (trazo suave).
+                        if is_pen(p.tool_type()) {
+                            for hp in p.history() {
+                                send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Moved, hp.x(), hp.y());
+                            }
+                        }
+                        send(screen, actions, redraw, p.pointer_id(), p.tool_type(), button, TouchPhase::Moved, p.x(), p.y());
+                    }
+                }
+                MotionAction::HoverEnter | MotionAction::HoverMove => {
+                    if m.pointers().any(|p| is_pen(p.tool_type())) {
+                        screen.pen_near();
+                    }
+                }
+                _ => return InputStatus::Unhandled,
+            }
+            InputStatus::Handled
+        }
+        InputEvent::KeyEvent(k) if k.key_code() == Keycode::Back => match k.action() {
+            KeyAction::Down if screen.has_document() => InputStatus::Handled,
+            KeyAction::Up if screen.back() => {
+                *redraw = true;
+                InputStatus::Handled
+            }
+            _ => InputStatus::Unhandled,
+        },
+        _ => InputStatus::Unhandled,
+    }
+}

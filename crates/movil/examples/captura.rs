@@ -25,12 +25,35 @@ fn main() {
     }
     let settle = |s: &mut movil::Screen, buf: &mut Vec<u32>| {
         let t0 = Instant::now();
-        while s.paint(buf, w, h).is_some() && t0.elapsed() < Duration::from_secs(20) {
+        while (s.paint(buf, w, h).is_some() || !s.settled()) && t0.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
     settle(&mut s, &mut buf);
-    if s.has_document() {
+    if s.has_document() && a.get(6).is_some_and(|m| m == "lapiz") {
+        // Lápiz: un subrayado a lo largo de una línea y una firma con bolígrafo.
+        let top = s.bar_height();
+        let y = top + h as f64 * 0.12;
+        for (x0, x1, yy, hl) in [(w as f64 * 0.12, w as f64 * 0.55, y, true), (w as f64 * 0.2, w as f64 * 0.45, y + 300.0, false)] {
+            if hl {
+                // Botón «Subrayador»: segundo de la fila del lápiz.
+                s.pen(TouchPhase::Started, 12.0 * scale + 150.0 * scale, s.bar_height() - 26.0 * scale, false);
+                s.pen(TouchPhase::Ended, 12.0 * scale + 150.0 * scale, s.bar_height() - 26.0 * scale, false);
+            } else {
+                s.pen(TouchPhase::Started, 12.0 * scale + 40.0 * scale, s.bar_height() - 26.0 * scale, false);
+                s.pen(TouchPhase::Ended, 12.0 * scale + 40.0 * scale, s.bar_height() - 26.0 * scale, false);
+            }
+            s.pen(TouchPhase::Started, x0, yy, false);
+            let n = 40;
+            for i in 1..=n {
+                let t = i as f64 / n as f64;
+                let wob = if hl { 0.0 } else { (t * 18.0).sin() * 25.0 };
+                s.pen(TouchPhase::Moved, x0 + (x1 - x0) * t, yy + wob, false);
+            }
+            s.pen(TouchPhase::Ended, x1, yy, false);
+        }
+        settle(&mut s, &mut buf);
+    } else if s.has_document() {
         // Pellizco: dos dedos que se separan en el centro.
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
         s.touch(1, TouchPhase::Started, cx - 100.0, cy);

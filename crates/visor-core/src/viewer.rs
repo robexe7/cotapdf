@@ -1003,6 +1003,48 @@ impl Viewer {
             .map(|a| (page, a.clone()))
     }
 
+    /// Trazo de tinta (bolígrafo, subrayador, dibujo) cuya línea pasa a menos
+    /// de `radius` píxeles del punto de pantalla: para el borrador, que solo
+    /// borra lo que toca (no todo lo que cae en la caja del trazo).
+    pub fn ink_at(&self, sx: f64, sy: f64, radius: f64) -> Option<(usize, motor::ObjRef)> {
+        let (page, p) = self.page_point(sx, sy)?;
+        let tol = radius / self.zoom;
+        let (x, y) = (p.x as f64, p.y as f64);
+        let doc = &self.engine.shared.doc;
+        let list = self.annotations(page);
+        for a in list.iter().filter(|a| a.subtype == "Ink" && !a.hidden) {
+            let r = a.rect;
+            if x < r[0] - tol || x > r[2] + tol || y < r[1] - tol || y > r[3] + tol {
+                continue;
+            }
+            let Ok(obj) = doc.get(a.id) else { continue };
+            let Some(d) = obj.as_dict() else { continue };
+            let width = d
+                .get(b"BS")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(|o| o.as_dict().and_then(|b| b.get(b"W")).and_then(|w| w.as_f64()))
+                .unwrap_or(1.0);
+            let Some(ink) = d.get(b"InkList").and_then(|o| doc.resolve(o).ok()) else { continue };
+            let Some(strokes) = ink.as_array() else { continue };
+            let reach = tol + width / 2.0;
+            for s in strokes {
+                let Some(nums) = doc.resolve(s).ok().and_then(|o| o.as_array().map(|v| v.iter().filter_map(|n| n.as_f64()).collect::<Vec<f64>>())) else {
+                    continue;
+                };
+                let pts: Vec<(f64, f64)> = nums.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                let near = match pts.len() {
+                    0 => false,
+                    1 => (pts[0].0 - x).hypot(pts[0].1 - y) <= reach,
+                    _ => pts.windows(2).any(|w| seg_dist(w[0], w[1], (x, y)) <= reach),
+                };
+                if near {
+                    return Some((page, a.id));
+                }
+            }
+        }
+        None
+    }
+
     /// Caja en pantalla de una caja de la página.
     pub fn page_rect_box(&self, page: usize, r: [f64; 4]) -> Option<(f64, f64, f64, f64)> {
         let q = [
@@ -1079,6 +1121,19 @@ impl Viewer {
     /// Dibujo a mano alzada (un trazo).
     pub fn add_drawing(&mut self, page: usize, stroke: &[Pt]) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, &[stroke.to_vec()], 1.5, DRAW_COLOR)?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
+    }
+
+    /// Trazo de lápiz: bolígrafo, o subrayador (ancho y mezclado con la
+    /// página). `width` en puntos de la página.
+    pub fn add_pen_stroke(&mut self, page: usize, stroke: &[Pt], width: f64, rgb: [f32; 3], highlighter: bool) -> motor::Result<()> {
+        let doc = &self.engine.shared.doc;
+        let strokes = [stroke.to_vec()];
+        let b = if highlighter {
+            motor::annot::add_highlighter(doc, page, &strokes, width, rgb)?
+        } else {
+            motor::annot::add_ink(doc, page, &strokes, width, rgb)?
+        };
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
@@ -2189,4 +2244,12 @@ mod tests {
             }
         }
     }
+}
+
+/// Distancia del punto `p` al segmento a-b.
+fn seg_dist(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    (a.0 + t * dx - p.0).hypot(a.1 + t * dy - p.1)
 }

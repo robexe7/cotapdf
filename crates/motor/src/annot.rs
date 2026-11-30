@@ -291,6 +291,17 @@ pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64,
 /// Firma (o cualquier dibujo a mano): trazos en coordenadas de la página,
 /// como anotación de tinta con su apariencia.
 pub fn add_ink(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    ink(doc, page, strokes, width, rgb, false)
+}
+
+/// Subrayador a mano alzada: tinta ancha que se mezcla con la página en
+/// modo Multiplicar, como un rotulador fluorescente (el texto de debajo se
+/// sigue leyendo y donde el trazo se cruza consigo mismo no se oscurece).
+pub fn add_highlighter(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    ink(doc, page, strokes, width, rgb, true)
+}
+
+fn ink(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb: [f32; 3], highlighter: bool) -> Result<Vec<u8>> {
     let strokes: Vec<&Vec<Pt>> = strokes.iter().filter(|s| !s.is_empty()).collect();
     if strokes.is_empty() {
         return Err(Error::invalid("no hay nada dibujado"));
@@ -311,6 +322,15 @@ pub fn add_ink(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb
     let m = width;
     let rect = [x0 - m, y0 - m, x1 + m, y1 + m];
     let mut c = Vec::new();
+    let mut res = Dict::new();
+    if highlighter {
+        c.extend_from_slice(b"/GS0 gs ");
+        let mut gs = Dict::new();
+        gs.insert(b"BM".to_vec(), Object::Name(b"Multiply".to_vec()));
+        let mut gss = Dict::new();
+        gss.insert(b"GS0".to_vec(), Object::Dict(gs));
+        res.insert(b"ExtGState".to_vec(), Object::Dict(gss));
+    }
     c.extend_from_slice(format!("{:.3} {:.3} {:.3} RG ", rgb[0], rgb[1], rgb[2]).as_bytes());
     write_real(width, &mut c);
     c.extend_from_slice(b" w 1 J 1 j\n");
@@ -331,8 +351,11 @@ pub fn add_ink(doc: &Document, page: usize, strokes: &[Vec<Pt>], width: f64, rgb
         c.extend_from_slice(b"S\n");
     }
     let mut up = Update::new(doc);
-    let ap = up.add(appearance(rect, &c, Dict::new()));
+    let ap = up.add(appearance(rect, &c, res));
     let mut a = base_annot(b"Ink", rect, rgb, pg.id);
+    if highlighter {
+        a.insert(b"Subj".to_vec(), Object::String(b"Subrayador".to_vec()));
+    }
     a.insert(
         b"InkList".to_vec(),
         Object::Array(

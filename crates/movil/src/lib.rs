@@ -11,7 +11,10 @@
 //! - Un dedo: desplazar (y soltar rápido sigue deslizando).
 //! - Dos dedos: pellizcar para el zoom.
 //! - Doble toque: acercar ahí; otro doble toque: volver al ancho de página.
-//! - «‹ Biblioteca» o la tecla Atrás: volver a la lista.
+//! - «‹ Biblioteca» o la tecla Atrás: volver a la lista (guarda lo pintado).
+//! - Lápiz (S Pen): escribe con el bolígrafo, subraya con el subrayador o
+//!   borra trazos; la mano nunca pinta: solo desplaza y hace zoom (y mientras
+//!   el lápiz está cerca de la pantalla, la palma apoyada no hace nada).
 //!
 //! En el escritorio se puede probar con `cargo run -p movil --example escritorio`
 //! (el ratón hace de dedo y la rueda de pellizco).
@@ -24,7 +27,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
-use visor_core::ui::{Canvas, Text};
+use visor_core::motor::render::geom::Pt;
+use visor_core::ui::{draw_stroke, Canvas, Text};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -79,6 +83,32 @@ enum Button {
     FitWidth,
     Back,
     Import,
+    Tool(Ink),
+    Color(usize),
+    Undo,
+}
+
+/// Qué hace el lápiz.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Pen,
+    Highlighter,
+    Eraser,
+}
+
+/// Colores del bolígrafo (negro, azul, rojo) y del subrayador (amarillo,
+/// verde, rosa).
+const PEN_COLORS: [[f32; 3]; 3] = [[0.10, 0.10, 0.12], [0.08, 0.35, 0.85], [0.85, 0.15, 0.15]];
+const HL_COLORS: [[f32; 3]; 3] = [[1.0, 0.90, 0.15], [0.50, 0.93, 0.40], [1.0, 0.55, 0.80]];
+/// Grosor del trazo en la pantalla al pintarlo (por unidad de escala).
+const PEN_PX: f64 = 2.2;
+const HL_PX: f64 = 18.0;
+/// Identificador del lápiz cuando hace de dedo (en la biblioteca).
+const PEN_ID: u64 = u64::MAX - 1;
+
+fn rgb_u32(c: [f32; 3]) -> u32 {
+    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2])
 }
 
 /// Un plano de la biblioteca.
@@ -120,6 +150,16 @@ pub struct Screen {
     importing: bool,
     /// Alto de la ventana (para el desplazamiento de la lista).
     height: f64,
+    /// Lápiz: herramienta, colores y trazo en curso (en píxeles de la vista).
+    ink: Ink,
+    pen_color: usize,
+    hl_color: usize,
+    stroke: Option<(Ink, Vec<(f64, f64)>)>,
+    /// Hasta cuándo se ignoran los dedos (el lápiz está o acaba de estar
+    /// cerca: la palma apoyada no debe mover nada).
+    pen_until: f64,
+    /// Fichero del documento abierto (para guardar lo pintado).
+    doc_path: Option<PathBuf>,
 }
 
 impl Screen {
@@ -144,6 +184,12 @@ impl Screen {
             confirm: None,
             importing: false,
             height: 0.0,
+            ink: Ink::Pen,
+            pen_color: 0,
+            hl_color: 0,
+            stroke: None,
+            pen_until: f64::MIN,
+            doc_path: None,
         }
     }
 
@@ -156,8 +202,18 @@ impl Screen {
         self.t0.elapsed().as_secs_f64()
     }
 
-    /// Alto de la barra de arriba, en píxeles.
+    /// Alto de la barra de arriba, en píxeles (con un documento abierto,
+    /// más la fila de herramientas del lápiz).
     pub fn bar_height(&self) -> f64 {
+        let row = self.row_height_bar();
+        if self.viewer.is_some() {
+            row + (52.0 * self.scale).round()
+        } else {
+            row
+        }
+    }
+
+    fn row_height_bar(&self) -> f64 {
         (56.0 * self.scale).round()
     }
 
@@ -205,7 +261,12 @@ impl Screen {
             .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno")));
         match opened {
             Ok(v) => {
+                if let Some(e) = self.save() {
+                    self.message = Some(e);
+                }
                 self.viewer = Some(v);
+                self.doc_path = Some(path.to_path_buf());
+                self.stroke = None;
                 self.message = None;
                 self.fitted = false;
                 self.zoomed = false;
@@ -221,8 +282,24 @@ impl Screen {
         }
     }
 
-    /// Cierra el documento y vuelve a la biblioteca. Devuelve si había documento.
+    /// Guarda lo pintado en el documento (solo los de la biblioteca: no se
+    /// toca un PDF de fuera). Devuelve un error para enseñar, si lo hay.
+    pub fn save(&mut self) -> Option<String> {
+        let (Some(v), Some(p)) = (self.viewer.as_mut(), self.doc_path.as_ref()) else { return None };
+        if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
+            return None;
+        }
+        v.save_to(p).err().map(|e| format!("No se pudo guardar: {e}"))
+    }
+
+    /// Cierra el documento (guardando lo pintado) y vuelve a la biblioteca.
+    /// Devuelve si había documento.
     pub fn close(&mut self) -> bool {
+        if let Some(e) = self.save() {
+            self.message = Some(e);
+        }
+        self.stroke = None;
+        self.doc_path = None;
         if self.viewer.take().is_none() {
             return false;
         }
@@ -238,6 +315,11 @@ impl Screen {
 
     pub fn has_document(&self) -> bool {
         self.viewer.is_some()
+    }
+
+    /// Todo pintado y nítido (para capturas y pruebas).
+    pub fn settled(&self) -> bool {
+        self.viewer.as_ref().is_none_or(|v| v.sharp() && v.idle())
     }
 
     /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a
@@ -262,6 +344,7 @@ impl Screen {
                     buf[o..o + vw].copy_from_slice(&self.view[row * vw..(row + 1) * vw]);
                 }
             }
+            self.paint_stroke(buf, w, h, bar);
         } else if self.library.is_some() {
             self.paint_library(buf, w, h, bar);
         } else {
@@ -279,6 +362,62 @@ impl Screen {
             wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
         }
         wake
+    }
+
+    /// Grosor en pantalla y color de una herramienta.
+    fn stroke_style(&self, tool: Ink) -> (f64, [f32; 3]) {
+        match tool {
+            Ink::Highlighter => (HL_PX * self.scale, HL_COLORS[self.hl_color]),
+            _ => (PEN_PX * self.scale, PEN_COLORS[self.pen_color]),
+        }
+    }
+
+    /// El trazo que se está pintando (el subrayador, mezclado con la página
+    /// como quedará en el PDF).
+    fn paint_stroke(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        let Some((tool, pts)) = &self.stroke else { return };
+        if *tool == Ink::Eraser || pts.is_empty() {
+            return;
+        }
+        let (width, rgb) = self.stroke_style(*tool);
+        let color = rgb_u32(rgb);
+        let sp: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
+        if *tool == Ink::Pen {
+            let mut cv = Canvas { px: buf, w, h };
+            draw_stroke(&mut cv, &sp, width as f32, color);
+            return;
+        }
+        // Subrayador: se pinta aparte sobre blanco y se multiplica.
+        let m = width / 2.0 + 2.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for &(x, y) in &sp {
+            x0 = x0.min(x as f64);
+            y0 = y0.min(y as f64);
+            x1 = x1.max(x as f64);
+            y1 = y1.max(y as f64);
+        }
+        let bx0 = (x0 - m).floor().max(0.0) as usize;
+        let by0 = (y0 - m).floor().max(bar as f64) as usize;
+        let bx1 = ((x1 + m).ceil() as usize).min(w);
+        let by1 = ((y1 + m).ceil() as usize).min(h);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let (bw, bh) = (bx1 - bx0, by1 - by0);
+        let mut tmp = vec![0xFFFFFFu32; bw * bh];
+        let local: Vec<(f32, f32)> = sp.iter().map(|&(x, y)| (x - bx0 as f32, y - by0 as f32)).collect();
+        draw_stroke(&mut Canvas { px: &mut tmp, w: bw, h: bh }, &local, width as f32, color);
+        let mul = |a: u32, b: u32, sh: u32| (((a >> sh) & 0xFF) * ((b >> sh) & 0xFF) / 255) << sh;
+        for row in 0..bh {
+            for col in 0..bw {
+                let t = tmp[row * bw + col];
+                if t != 0xFFFFFF {
+                    let o = (by0 + row) * w + bx0 + col;
+                    let d = buf[o];
+                    buf[o] = mul(d, t, 16) | mul(d, t, 8) | mul(d, t, 0);
+                }
+            }
+        }
     }
 
     fn paint_welcome(&mut self, buf: &mut [u32], w: usize, h: usize) {
@@ -401,13 +540,16 @@ impl Screen {
 
     fn paint_bar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
+        let row = self.row_height_bar() as f32;
+        let can_undo = self.viewer.as_ref().is_some_and(|v| v.can_undo());
+        let (ink, pen_color, hl_color) = (self.ink, self.pen_color, self.hl_color);
         let mut cv = Canvas { px: buf, w, h };
         cv.fill(0, 0, w as i32, bar as i32, BAR);
         cv.fill(0, bar as i32 - (1.0 * s).max(1.0) as i32, w as i32, bar as i32, 0x161719);
         self.buttons.clear();
         let pad = 12.0 * s;
         let (bh, size) = (40.0 * s, 15.0 * s);
-        let y0 = (bar as f32 - bh) / 2.0;
+        let y0 = (row - bh) / 2.0;
         let info = self.viewer.as_ref().map(|v| (v.current_page(), v.page_count(), v.title().to_string()));
         let has_library = self.library.is_some();
         let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
@@ -449,6 +591,43 @@ impl Screen {
                     let name = t.fit(&title, size, max);
                     t.draw(&mut cv, lx, y0 + bh / 2.0 + size * 0.36, &name, size, TEXT);
                 }
+                // Fila del lápiz: herramientas, colores y deshacer.
+                cv.fill(0, row as i32, w as i32, (row + 1.0) as i32, 0x2E3035);
+                let ty0 = row + (bar as f32 - row - bh) / 2.0;
+                let mut tx = pad;
+                for (tool, label) in [(Ink::Pen, "Bolígrafo"), (Ink::Highlighter, "Subrayador"), (Ink::Eraser, "Borrador")] {
+                    let bw = t.width(label, size) + 28.0 * s;
+                    let on = ink == tool;
+                    cv.fill(tx as i32, ty0 as i32, (tx + bw) as i32, (ty0 + bh) as i32, if on { ACCENT } else { BUTTON });
+                    t.draw(&mut cv, tx + 14.0 * s, ty0 + bh / 2.0 + size * 0.36, label, size, TEXT);
+                    self.buttons.push((Button::Tool(tool), [tx as f64, ty0 as f64, (tx + bw) as f64, (ty0 + bh) as f64]));
+                    tx += bw + 8.0 * s;
+                }
+                if ink != Ink::Eraser {
+                    tx += 12.0 * s;
+                    let (colors, sel) = if ink == Ink::Highlighter { (HL_COLORS, hl_color) } else { (PEN_COLORS, pen_color) };
+                    for (k, c) in colors.iter().enumerate() {
+                        let d = bh;
+                        if k == sel {
+                            cv.fill(tx as i32, ty0 as i32, (tx + d) as i32, (ty0 + d) as i32, 0xFFFFFF);
+                        }
+                        let inset = if k == sel { 4.0 * s } else { 6.0 * s };
+                        cv.fill((tx + inset) as i32, (ty0 + inset) as i32, (tx + d - inset) as i32, (ty0 + d - inset) as i32, rgb_u32(*c));
+                        self.buttons.push((Button::Color(k), [tx as f64, ty0 as f64, (tx + d) as f64, (ty0 + d) as f64]));
+                        tx += d + 6.0 * s;
+                    }
+                }
+                let label = "Deshacer";
+                let uw = t.width(label, size) + 28.0 * s;
+                let ux0 = w as f32 - pad - uw;
+                cv.fill(ux0 as i32, ty0 as i32, (w as f32 - pad) as i32, (ty0 + bh) as i32, BUTTON);
+                t.draw(&mut cv, ux0 + 14.0 * s, ty0 + bh / 2.0 + size * 0.36, label, size, if can_undo { TEXT } else { 0x6A6D73 });
+                self.buttons.push((Button::Undo, [ux0 as f64, ty0 as f64, (w as f32 - pad) as f64, (ty0 + bh) as f64]));
+                let hint = "El lápiz pinta · la mano desplaza";
+                let hw = t.width(hint, 13.0 * s);
+                if ux0 - tx > hw + 40.0 * s {
+                    t.draw(&mut cv, ux0 - hw - 20.0 * s, ty0 + bh / 2.0 + 13.0 * s * 0.36, hint, 13.0 * s, DIM);
+                }
             }
             None => {
                 if has_library {
@@ -477,6 +656,9 @@ impl Screen {
                         None => (None, false),
                     };
                 }
+                if self.viewer.is_some() && (t < self.pen_until || self.stroke.is_some()) {
+                    return (None, false);
+                }
                 self.gestures.down(id, x, y - bar, t)
             }
             TouchPhase::Moved => self.gestures.moved(id, x, y - bar, t),
@@ -494,6 +676,101 @@ impl Screen {
             }
         }
         (action, any)
+    }
+
+    /// El lápiz se acerca a la pantalla (sin tocarla): desde ahora la palma
+    /// no mueve nada.
+    pub fn pen_near(&mut self) {
+        self.pen_until = self.now() + 0.6;
+        if self.gestures.active() {
+            self.gestures.cancel();
+        }
+    }
+
+    /// El lápiz toca, se mueve o se levanta (`eraser`: la goma o el botón
+    /// del lápiz). Con un documento, pinta con la herramienta elegida; en la
+    /// biblioteca hace de dedo.
+    pub fn pen(&mut self, phase: TouchPhase, x: f64, y: f64, eraser: bool) -> (Option<Action>, bool) {
+        let t = self.now();
+        self.pen_until = t + 0.6;
+        if self.viewer.is_none() {
+            return self.touch(PEN_ID, phase, x, y);
+        }
+        let top = self.bar_height();
+        match phase {
+            TouchPhase::Started => {
+                self.gestures.cancel();
+                self.fling = None;
+                if y < top {
+                    let hit = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|b| b.0);
+                    return match hit {
+                        Some(b) => (self.button(b), true),
+                        None => (None, false),
+                    };
+                }
+                let tool = if eraser { Ink::Eraser } else { self.ink };
+                self.stroke = Some((tool, vec![(x, y - top)]));
+                if tool == Ink::Eraser {
+                    self.erase(x, y - top);
+                }
+                (None, true)
+            }
+            TouchPhase::Moved => {
+                let (x, y) = (x, y - top);
+                let Some((tool, pts)) = self.stroke.as_mut() else { return (None, false) };
+                let tool = *tool;
+                if pts.last().is_some_and(|&(lx, ly)| (x - lx).hypot(y - ly) < 0.8) {
+                    return (None, false);
+                }
+                pts.push((x, y));
+                if tool == Ink::Eraser {
+                    self.erase(x, y);
+                }
+                (None, true)
+            }
+            TouchPhase::Ended => {
+                if let Some((_, pts)) = self.stroke.as_mut() {
+                    pts.push((x, y - top));
+                }
+                self.commit_stroke();
+                (None, true)
+            }
+            TouchPhase::Cancelled => {
+                self.stroke = None;
+                (None, true)
+            }
+        }
+    }
+
+    /// Borra el trazo de tinta que toca el borrador en (x, y) de la vista.
+    fn erase(&mut self, x: f64, y: f64) {
+        let r = 10.0 * self.scale;
+        let Some(v) = self.viewer.as_mut() else { return };
+        if let Some((page, id)) = v.ink_at(x, y, r) {
+            if let Err(e) = v.delete_annot(page, id) {
+                self.message = Some(format!("No se pudo borrar: {e}"));
+            }
+        }
+    }
+
+    /// Guarda el trazo terminado como tinta del PDF.
+    fn commit_stroke(&mut self) {
+        let Some((tool, pts)) = self.stroke.take() else { return };
+        if tool == Ink::Eraser {
+            return;
+        }
+        let (px, rgb) = self.stroke_style(tool);
+        let Some(v) = self.viewer.as_mut() else { return };
+        // La hoja: la del primer punto que cae en una (se puede empezar fuera).
+        let Some(page) = pts.iter().find_map(|&(x, y)| v.page_point(x, y).map(|h| h.0)) else { return };
+        let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
+        if pp.is_empty() {
+            return;
+        }
+        let width = px / v.zoom();
+        if let Err(e) = v.add_pen_stroke(page, &pp, width, rgb, tool == Ink::Highlighter) {
+            self.message = Some(format!("No se pudo pintar: {e}"));
+        }
     }
 
     /// Rueda del ratón (escritorio): zoom en el punto, o desplazar la lista.
@@ -574,6 +851,21 @@ impl Screen {
             self.close();
             return None;
         }
+        match b {
+            Button::Tool(t) => {
+                self.ink = t;
+                return None;
+            }
+            Button::Color(k) => {
+                if self.ink == Ink::Highlighter {
+                    self.hl_color = k;
+                } else {
+                    self.pen_color = k;
+                }
+                return None;
+            }
+            _ => {}
+        }
         let v = self.viewer.as_mut()?;
         match b {
             Button::Prev => v.goto_page(v.current_page().saturating_sub(1)),
@@ -589,7 +881,14 @@ impl Screen {
                 v.fit_width();
                 self.zoomed = false;
             }
-            Button::Back | Button::Import => {}
+            Button::Undo => {
+                if v.can_undo() {
+                    if let Err(e) = v.undo() {
+                        self.message = Some(format!("No se pudo deshacer: {e}"));
+                    }
+                }
+            }
+            Button::Back | Button::Import | Button::Tool(_) | Button::Color(_) => {}
         }
         None
     }
@@ -677,6 +976,8 @@ pub struct App {
     /// Ratón como dedo (escritorio).
     mouse: (f64, f64),
     mouse_down: bool,
+    /// Botón derecho: hace de lápiz (escritorio).
+    pen_down: bool,
     was_busy: bool,
 }
 
@@ -785,6 +1086,9 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn suspended(&mut self, _el: &ActiveEventLoop) {
+        if let Some(e) = self.screen.save() {
+            self.screen.set_message(e);
+        }
         self.surface = None;
         self.window = None;
     }
@@ -804,7 +1108,10 @@ impl ApplicationHandler<Wake> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::CloseRequested => {
+                self.screen.close();
+                el.exit()
+            }
             WindowEvent::Resized(s) => {
                 self.screen.resized(s.width, s.height);
                 self.redraw();
@@ -831,6 +1138,25 @@ impl ApplicationHandler<Wake> for App {
                 if self.mouse_down {
                     self.touch(u64::MAX, TouchPhase::Moved, position.x, position.y);
                 }
+                if self.pen_down {
+                    let (a, r) = self.screen.pen(TouchPhase::Moved, position.x, position.y, false);
+                    if let Some(a) = a {
+                        self.act(a);
+                    }
+                    if r {
+                        self.redraw();
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                let down = state == ElementState::Pressed;
+                self.pen_down = down;
+                let phase = if down { TouchPhase::Started } else { TouchPhase::Ended };
+                let (a, _) = self.screen.pen(phase, self.mouse.0, self.mouse.1, false);
+                if let Some(a) = a {
+                    self.act(a);
+                }
+                self.redraw();
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 let down = state == ElementState::Pressed;
@@ -890,6 +1216,7 @@ pub fn run(el: EventLoop<Wake>, platform: Box<dyn Platform>, library: Option<Pat
         to_open: open,
         mouse: (0.0, 0.0),
         mouse_down: false,
+        pen_down: false,
         was_busy: false,
     };
     if let Err(e) = el.run_app(&mut app) {
@@ -897,26 +1224,14 @@ pub fn run(el: EventLoop<Wake>, platform: Box<dyn Platform>, library: Option<Pat
     }
 }
 
-/// Punto de entrada en Android.
+/// Punto de entrada en Android. Allí no se usa winit: lee los toques de
+/// Android directamente, que dicen si son de un dedo o del lápiz.
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
-    use winit::platform::android::EventLoopBuilderExtAndroid;
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("CotaPDF"));
     std::panic::set_hook(Box::new(|info| log::error!("fallo: {info}")));
-    let library = app.internal_data_path().map(|d| d.join("biblioteca"));
-    let platform: Box<dyn Platform> = match android::AndroidPlatform::new(&app) {
-        Some(p) => Box::new(p),
-        None => Box::new(Desktop),
-    };
-    let el = match EventLoop::<Wake>::with_user_event().with_android_app(app).build() {
-        Ok(el) => el,
-        Err(e) => {
-            log::error!("no se pudo crear el bucle de eventos: {e}");
-            return;
-        }
-    };
-    run(el, platform, library, None);
+    android::main(app);
 }
 
 #[cfg(test)]
@@ -930,6 +1245,73 @@ mod tests {
         assert_eq!(civil(11_016), (2000, 2, 29));
         assert_eq!(size_text(500), "1 KB");
         assert_eq!(size_text(12_900_000), "12,3 MB");
+    }
+
+    #[test]
+    fn lapiz_pinta_subraya_borra_y_la_mano_no_pinta() {
+        let dir = std::env::temp_dir().join(format!("cota-lapiz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let before = std::fs::metadata(&pdf).unwrap().len();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+
+        // Bolígrafo: un trazo.
+        s.pen(TouchPhase::Started, 200.0, top + 300.0, false);
+        for i in 1..=20 {
+            s.pen(TouchPhase::Moved, 200.0 + i as f64 * 10.0, top + 300.0 + i as f64 * 3.0, false);
+        }
+        // Mientras, la palma apoyada no desplaza nada.
+        let before_scroll = s.viewer.as_ref().unwrap().scroll_v();
+        s.touch(5, TouchPhase::Started, 600.0, top + 700.0);
+        s.touch(5, TouchPhase::Moved, 600.0, top + 400.0);
+        s.touch(5, TouchPhase::Ended, 600.0, top + 400.0);
+        assert_eq!(s.viewer.as_ref().unwrap().scroll_v(), before_scroll, "la palma no mueve");
+        s.pen(TouchPhase::Ended, 400.0, top + 360.0, false);
+        assert_eq!(inks(&s), 1);
+
+        // Subrayador amarillo (segundo color: verde).
+        s.ink = Ink::Highlighter;
+        s.hl_color = 1;
+        s.pen(TouchPhase::Started, 150.0, top + 500.0, false);
+        s.pen(TouchPhase::Moved, 450.0, top + 500.0, false);
+        s.pen(TouchPhase::Ended, 450.0, top + 500.0, false);
+        let list = s.viewer.as_ref().unwrap().annotations(0);
+        let hl = list.iter().find(|a| a.subject == "Subrayador").expect("subrayador");
+        assert_eq!(hl.color, Some(HL_COLORS[1]));
+
+        // Borrador: tocar cerca de la línea del subrayador lo borra; tocar
+        // dentro de la caja del trazo del bolígrafo, pero lejos de su línea, no.
+        s.ink = Ink::Eraser;
+        s.pen(TouchPhase::Started, 210.0, top + 360.0, false);
+        s.pen(TouchPhase::Ended, 210.0, top + 360.0, false);
+        assert_eq!(inks(&s), 2, "lejos de la línea no borra");
+        s.pen(TouchPhase::Started, 300.0, top + 502.0, false);
+        s.pen(TouchPhase::Ended, 300.0, top + 502.0, false);
+        assert_eq!(inks(&s), 1);
+
+        // Deshacer devuelve el subrayador.
+        s.button(Button::Undo);
+        assert_eq!(inks(&s), 2);
+
+        // Al volver a la biblioteca se guarda en el fichero.
+        s.close();
+        assert!(std::fs::metadata(&pdf).unwrap().len() > before);
+        let mut s2 = Screen::new(1.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf, Box::new(|| {}));
+        assert_eq!(inks(&s2), 2);
+        s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

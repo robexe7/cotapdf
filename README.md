@@ -112,6 +112,16 @@ Al abrir, la **biblioteca**: «Importar» abre el selector del sistema
 uno lo abre, «Quitar» (dos toques) lo borra; «‹ Biblioteca» o Atrás vuelve.
 También llegan con «Abrir con» o «Compartir» desde otras apps.
 
+**Lápiz (S Pen y lápices activos):** el lápiz pinta y la mano no: con los
+dedos se desplaza y se hace zoom, y mientras el lápiz está cerca de la
+pantalla la palma apoyada no mueve nada. Fila de herramientas: Bolígrafo
+(negro, azul, rojo), **Subrayador** (amarillo, verde, rosa: trazo ancho que se
+mezcla con la página como un fluorescente, el texto se sigue leyendo),
+Borrador (borra el trazo que toca; también con el botón del S Pen) y
+Deshacer. Se guarda en el PDF como tinta estándar (se ve en Acrobat) al
+volver a la biblioteca o salir de la app. En Android se leen los toques
+directamente (Android dice si son de dedo o de lápiz).
+
 - **Cómo está hecho:** casi todo en Rust (`crates/movil`); en `android/`, el
   proyecto Gradle con una pieza en Java (`MainActivity`) para lo que Android
   solo permite en Java: el selector de archivos y recibir documentos de
@@ -125,8 +135,8 @@ También llegan con «Abrir con» o «Compartir» desde otras apps.
   (el ratón hace de dedo, la rueda de pellizco), o
   `cargo run --release -p movil --example captura -- plano.pdf salida.png 1600 1000 2`
   para una imagen sin ventana.
-- **Pendiente:** medir con el dedo (con lupa), lista de medidas, guardar los
-  cambios en el documento original, iPad.
+- **Pendiente:** medir con el dedo o el lápiz (con lupa), lista de medidas,
+  devolver los cambios al documento original (exportar/compartir), iPad.
 
 ## Instalador (Windows)
 
