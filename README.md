@@ -107,13 +107,21 @@ La misma base que el escritorio con manejo táctil (`visor-core/src/gestos.rs`):
 un dedo desplaza (y si se suelta rápido sigue deslizando), dos dedos
 pellizcan para el zoom, doble toque acerca ahí y otro vuelve al ancho de
 página. Barra grande arriba: página anterior/siguiente, «Página» y «Ancho».
-Se abre un PDF desde Archivos, Drive o el correo con «Abrir con» → Cota PDF.
+Al abrir, la **biblioteca**: «Importar» abre el selector del sistema
+(Archivos, Drive, Descargas; varios a la vez) y copia los PDF a la app; tocar
+uno lo abre, «Quitar» (dos toques) lo borra; «‹ Biblioteca» o Atrás vuelve.
+También llegan con «Abrir con» o «Compartir» desde otras apps.
 
+- **Cómo está hecho:** casi todo en Rust (`crates/movil`); en `android/`, el
+  proyecto Gradle con una pieza en Java (`MainActivity`) para lo que Android
+  solo permite en Java: el selector de archivos y recibir documentos de
+  otras apps.
 - **APK:** GitHub lo fabrica solo en cada cambio (Actions → «Android»,
-  artefacto `cota-android`). Va firmado con una clave de pruebas: se instala
-  a mano permitiendo «instalar apps desconocidas»; para Google Play hará
-  falta la clave de publicación.
-- **Probar en el escritorio:** `cargo run --release -p movil --example escritorio -- plano.pdf`
+  artefacto `cota-android`: la parte en Rust con cargo-ndk y el APK con
+  Gradle). Va firmado con una clave de pruebas: se instala a mano permitiendo
+  «instalar apps desconocidas» (para actualizar, desinstalar la anterior);
+  para Google Play hará falta la clave de publicación.
+- **Probar en el escritorio:** `cargo run --release -p movil --example escritorio -- carpeta` (o `plano.pdf`)
   (el ratón hace de dedo, la rueda de pellizco), o
   `cargo run --release -p movil --example captura -- plano.pdf salida.png 1600 1000 2`
   para una imagen sin ventana.
