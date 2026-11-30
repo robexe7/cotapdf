@@ -12,6 +12,7 @@ crates/motor-cli  Herramienta `motor` para probar y medir
 crates/visor-core Núcleo del visor, sin plataforma: maquetación, mosaicos,
                   cachés, trabajadores con prioridades (sirve para iPad/Android/e-ink)
 crates/visor      Visor de escritorio (Windows/Mac): ventana winit + softbuffer
+crates/movil      Tablet y móvil (Android; iPad después): mismo núcleo, manejo con los dedos
 tools/gen_pdf.py  Generador de PDFs de prueba gigantes
 tools/gen_*_fixtures.py  Ficheros de prueba de escaneos y degradados
                   (validados con codificadores o renders independientes)
@@ -99,6 +100,25 @@ escala), con un botón **Es correcta** para confirmar la detectada y avisos si
 el rótulo y la barra no coinciden o la hoja tiene dibujos a distinta escala; arriba a la izquierda, la escala que se está
 usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce,
 △ punto medio, ◇ sobre línea); Mayús: recto a 0/45/90°; Alt: sin imán.
+
+## Tablet y móvil (Android)
+
+La misma base que el escritorio con manejo táctil (`visor-core/src/gestos.rs`):
+un dedo desplaza (y si se suelta rápido sigue deslizando), dos dedos
+pellizcan para el zoom, doble toque acerca ahí y otro vuelve al ancho de
+página. Barra grande arriba: página anterior/siguiente, «Página» y «Ancho».
+Se abre un PDF desde Archivos, Drive o el correo con «Abrir con» → Cota PDF.
+
+- **APK:** GitHub lo fabrica solo en cada cambio (Actions → «Android»,
+  artefacto `cota-android`). Va firmado con una clave de pruebas: se instala
+  a mano permitiendo «instalar apps desconocidas»; para Google Play hará
+  falta la clave de publicación.
+- **Probar en el escritorio:** `cargo run --release -p movil --example escritorio -- plano.pdf`
+  (el ratón hace de dedo, la rueda de pellizco), o
+  `cargo run --release -p movil --example captura -- plano.pdf salida.png 1600 1000 2`
+  para una imagen sin ventana.
+- **Pendiente:** medir con el dedo (con lupa), lista de medidas, guardar los
+  cambios en el documento original, iPad.
 
 ## Instalador (Windows)
 

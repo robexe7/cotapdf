@@ -47,6 +47,17 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
           ls "$ANDROID_HOME/platforms" "$ANDROID_HOME/build-tools"
 
+      # Clave de pruebas (la convención de Android: contraseña «android»). Se
+      # crea en cada compilación: para actualizar la app hay que desinstalar
+      # la anterior. Para Google Play irá la clave de publicación.
+      - name: Clave de pruebas
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/pruebas.keystore" -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -storepass android -keypass android \
+            -dname "CN=Cota PDF pruebas, O=Cota PDF, C=ES"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/pruebas.keystore" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+
       - name: Compilar el APK
         working-directory: crates/movil
         run: cargo apk build --release
