@@ -46,6 +46,16 @@ impl Rasterizer {
         self.height as u32
     }
 
+    /// Reutiliza el rasterizador para un lienzo de tamaño distinto sin realocar filas.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        self.reset();
+        self.width = width as i32;
+        self.height = height as i32;
+        if self.rows.len() < height as usize {
+            self.rows.resize_with(height as usize, Vec::new);
+        }
+    }
+
     /// Descarta las aristas acumuladas.
     pub fn reset(&mut self) {
         if self.ymin <= self.ymax {
@@ -74,10 +84,23 @@ impl Rasterizer {
         if y0 == y1 || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return;
         }
+        let h = self.height as f32;
+        if (y0 <= 0.0 && y1 <= 0.0) || (y0 >= h && y1 >= h) {
+            return;
+        }
         let w = self.width as f32;
         // Caso habitual: la arista no toca los bordes laterales.
         if x0 >= 0.0 && x1 >= 0.0 && x0 <= w && x1 <= w {
             self.line_inner(x0, y0, x1, y1);
+            return;
+        }
+        // Completamente a la derecha: no afecta a ningún píxel del lienzo.
+        if x0 >= w && x1 >= w {
+            return;
+        }
+        // Completamente a la izquierda: se aplasta entera contra x=0.
+        if x0 <= 0.0 && x1 <= 0.0 {
+            self.line_inner(0.0, y0, 0.0, y1);
             return;
         }
         // Recorte en X: lo que queda a la izquierda se aplasta contra x=0
@@ -188,38 +211,59 @@ impl Rasterizer {
 
     /// Barre las filas y llama a `span(y, x, coberturas)` con tramos de cobertura 0..255.
     /// Deja el rasterizador vacío.
-    pub fn render(&mut self, even_odd: bool, mut span: impl FnMut(u32, u32, &[u8])) {
+    pub fn render(&mut self, even_odd: bool, span: impl FnMut(u32, u32, &[u8])) {
         if self.ymin > self.ymax {
             return;
         }
-        let cov = |a: f32| -> u8 {
-            let a = a.abs();
-            let v = if even_odd {
-                let m = a % 2.0;
-                if m > 1.0 {
-                    2.0 - m
-                } else {
-                    m
-                }
-            } else {
-                a.min(1.0)
-            };
-            (v * 255.0 + 0.5) as u8
-        };
+        if even_odd {
+            self.render_with(span, |a| {
+                let m = a.abs() % 2.0;
+                let v = if m > 1.0 { 2.0 - m } else { m };
+                (v * 255.0 + 0.5) as u8
+            });
+        } else {
+            self.render_with(span, |a| (a.abs().min(1.0) * 255.0 + 0.5) as u8);
+        }
+    }
+
+    #[inline]
+    fn render_with(
+        &mut self,
+        mut span: impl FnMut(u32, u32, &[u8]),
+        cov: impl Fn(f32) -> u8,
+    ) {
         let width = self.width;
         let mut buf = std::mem::take(&mut self.scratch);
         for y in self.ymin..=self.ymax {
             let cells = &mut self.rows[y as usize];
-            if cells.is_empty() {
+            let n = cells.len();
+            if n == 0 {
                 continue;
             }
-            cells.sort_unstable_by_key(|c| c.x);
+            if n == 2 {
+                if cells[0].x > cells[1].x {
+                    cells.swap(0, 1);
+                }
+            } else if n <= 16 {
+                // Ordenación por inserción: mucho más rápida en trazos finos y glifos.
+                for j in 1..n {
+                    let key = cells[j];
+                    let mut k = j;
+                    while k > 0 && cells[k - 1].x > key.x {
+                        cells[k] = cells[k - 1];
+                        k -= 1;
+                    }
+                    cells[k] = key;
+                }
+            } else {
+                cells.sort_unstable_by_key(|c| c.x);
+            }
             buf.clear();
             let mut span_x = cells[0].x;
             let mut x = span_x;
             let mut acc = 0.0f32;
             let mut i = 0;
-            while i < cells.len() {
+            while i < n {
                 let cx = cells[i].x;
                 if cx > x {
                     let v = cov(acc);
@@ -232,12 +276,13 @@ impl Rasterizer {
                         }
                         span_x = cx;
                     } else {
-                        buf.extend(std::iter::repeat_n(v, gap));
+                        buf.resize(buf.len() + gap, v);
                     }
                 }
-                let mut area = 0.0;
-                let mut cover = 0.0;
-                while i < cells.len() && cells[i].x == cx {
+                let mut area = cells[i].area;
+                let mut cover = cells[i].cover;
+                i += 1;
+                while i < n && cells[i].x == cx {
                     area += cells[i].area;
                     cover += cells[i].cover;
                     i += 1;
@@ -248,7 +293,7 @@ impl Rasterizer {
             }
             let tail = cov(acc);
             if tail > 0 && x < width {
-                buf.extend(std::iter::repeat_n(tail, (width - x) as usize));
+                buf.resize(buf.len() + (width - x) as usize, tail);
             }
             if !buf.is_empty() {
                 span(y as u32, span_x as u32, &buf);

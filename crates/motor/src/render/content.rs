@@ -1832,32 +1832,37 @@ impl<'d> Interpreter<'d> {
         let Some(font) = self.gs.text.font.clone() else {
             return;
         };
-        let ts = self.gs.text.clone();
+        let size = self.gs.text.size;
+        let char_spacing = self.gs.text.char_spacing;
+        let word_spacing = self.gs.text.word_spacing;
+        let hscale = self.gs.text.hscale;
+        let rise = self.gs.text.rise;
+        let mode = self.gs.text.mode;
+        let base_m = Matrix::new(size * hscale, 0.0, 0.0, size, 0.0, rise);
+        let ctm = self.gs.ctm;
+        let visible = mode != 3 && mode != 7 && !self.text_only;
+        let do_fill = matches!(mode, 0 | 2 | 4 | 6);
+        let do_stroke = matches!(mode, 1 | 2 | 5 | 6);
         let mut pos = 0;
         while pos < s.len() {
             let (code, len) = font.next_code(s, pos);
             pos += len;
             let w0 = font.width(code) as f64 / 1000.0;
-            let trm = Matrix::new(ts.size * ts.hscale, 0.0, 0.0, ts.size, 0.0, ts.rise)
-                .then(&self.tm)
-                .then(&self.gs.ctm);
+            let trm = base_m.then(&self.tm).then(&ctm);
             if self.text.is_some() {
                 // También el texto invisible (modo 3): es la capa de OCR de los escaneos.
                 let src = self.glyph_src(&font, code, (pos - len, pos), &trm);
                 self.record_glyph(&font, code, w0, &trm, src);
             }
-            let visible = ts.mode != 3 && ts.mode != 7 && !self.text_only;
             if visible {
                 if let Some(glyph) = font.glyph(code) {
                     if !glyph.is_empty() {
                         let path = self.list.push_path_transformed(&glyph.segs, &trm);
                         let bbox = self.list.path(path).bbox();
-                        let fill = matches!(ts.mode, 0 | 2 | 4 | 6);
-                        let stroke = matches!(ts.mode, 1 | 2 | 5 | 6);
-                        if fill {
+                        if do_fill {
                             self.emit_fill(path, false, bbox);
                         }
-                        if stroke {
+                        if do_stroke {
                             // El grosor de línea del texto vive en espacio de texto.
                             let saved = self.gs.ctm;
                             self.gs.ctm = self.tm.then(&saved);
@@ -1868,11 +1873,11 @@ impl<'d> Interpreter<'d> {
                 }
             }
             let space = if len == 1 && code == 32 {
-                ts.word_spacing
+                word_spacing
             } else {
                 0.0
             };
-            let tx = (w0 * ts.size + ts.char_spacing + space) * ts.hscale;
+            let tx = (w0 * size + char_spacing + space) * hscale;
             self.tm = Matrix::translate(tx, 0.0).then(&self.tm);
         }
     }

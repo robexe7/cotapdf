@@ -133,10 +133,12 @@ impl BBox {
         self.y1 = self.y1.max(p.y);
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         !(self.x0 <= self.x1 && self.y0 <= self.y1)
     }
 
+    #[inline]
     pub fn expand(&self, d: f32) -> BBox {
         BBox {
             x0: self.x0 - d,
@@ -146,22 +148,31 @@ impl BBox {
         }
     }
 
+    #[inline]
     pub fn intersects(&self, o: &BBox) -> bool {
         self.x0 <= o.x1 && o.x0 <= self.x1 && self.y0 <= o.y1 && o.y0 <= self.y1
     }
 
     /// Caja de las 4 esquinas transformadas.
+    #[inline]
     pub fn transform(&self, m: &Matrix) -> BBox {
-        let mut b = BBox::EMPTY;
-        for (x, y) in [
-            (self.x0, self.y0),
-            (self.x1, self.y0),
-            (self.x0, self.y1),
-            (self.x1, self.y1),
-        ] {
-            b.add(m.apply_f32(Pt::new(x, y)));
+        if self.is_empty() {
+            return BBox::EMPTY;
         }
-        b
+        let ax0 = m.a * self.x0 as f64;
+        let ax1 = m.a * self.x1 as f64;
+        let cx0 = m.c * self.y0 as f64;
+        let cx1 = m.c * self.y1 as f64;
+        let bx0 = m.b * self.x0 as f64;
+        let bx1 = m.b * self.x1 as f64;
+        let dx0 = m.d * self.y0 as f64;
+        let dx1 = m.d * self.y1 as f64;
+        BBox {
+            x0: (ax0.min(ax1) + cx0.min(cx1) + m.e) as f32,
+            y0: (bx0.min(bx1) + dx0.min(dx1) + m.f) as f32,
+            x1: (ax0.max(ax1) + cx0.max(cx1) + m.e) as f32,
+            y1: (bx0.max(bx1) + dx0.max(dx1) + m.f) as f32,
+        }
     }
 }
 

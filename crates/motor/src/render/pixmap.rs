@@ -14,6 +14,13 @@ pub struct Pixmap {
     pub data: Vec<u8>,
 }
 
+/// División exacta `((t + 127) / 255)` para todo `t` en `0..=65025` sin
+/// instrucción de división (idéntica bit a bit).
+#[inline(always)]
+fn div255(t: u32) -> u8 {
+    (((t + 128) * 257) >> 16) as u8
+}
+
 impl Pixmap {
     /// Lienzo blanco.
     pub fn new(width: u32, height: u32) -> Pixmap {
@@ -49,30 +56,71 @@ impl Pixmap {
         let row = y as usize * w;
         let x = x as usize;
         let len = cov.len().min(w.saturating_sub(x));
+        if len == 0 || alpha == 0 {
+            return;
+        }
         let px = &mut self.data[(row + x) * 4..(row + x + len) * 4];
-        let m = mask.map(|m| &m.data[row + x..row + x + len]);
-        for i in 0..len {
-            let mut k = cov[i] as u32 * alpha;
-            if let Some(m) = m {
-                k = k * m[i] as u32 / 255;
+        let cov = &cov[..len];
+        let solid = [color[0], color[1], color[2], 255];
+        let (sr, sg, sb) = (color[0] as u32, color[1] as u32, color[2] as u32);
+
+        if mask.is_none() {
+            if alpha >= 255 {
+                // Caso más frecuente (trazos y rellenos opacos sin máscara):
+                // sin división entera ni rama de máscara en el bucle interno.
+                for (p, &c) in px.chunks_exact_mut(4).zip(cov) {
+                    if c == 0 {
+                        continue;
+                    }
+                    if c == 255 {
+                        p.copy_from_slice(&solid);
+                    } else {
+                        let a = c as u32;
+                        let ia = 255 - a;
+                        p[0] = div255(sr * a + p[0] as u32 * ia);
+                        p[1] = div255(sg * a + p[1] as u32 * ia);
+                        p[2] = div255(sb * a + p[2] as u32 * ia);
+                        if p[3] != 255 {
+                            p[3] = div255(255 * a + p[3] as u32 * ia);
+                        }
+                    }
+                }
+                return;
             }
+            for (p, &c) in px.chunks_exact_mut(4).zip(cov) {
+                if c == 0 {
+                    continue;
+                }
+                let k = c as u32 * alpha;
+                let ik = 65025 - k;
+                p[0] = ((sr * k + p[0] as u32 * ik + 32512) / 65025) as u8;
+                p[1] = ((sg * k + p[1] as u32 * ik + 32512) / 65025) as u8;
+                p[2] = ((sb * k + p[2] as u32 * ik + 32512) / 65025) as u8;
+                if p[3] != 255 {
+                    p[3] = ((255 * k + p[3] as u32 * ik + 32512) / 65025) as u8;
+                }
+            }
+            return;
+        }
+
+        let m = &mask.unwrap().data[row + x..row + x + len];
+        for ((p, &c), &mv) in px.chunks_exact_mut(4).zip(cov).zip(m) {
+            if c == 0 || mv == 0 {
+                continue;
+            }
+            let k = c as u32 * alpha * mv as u32 / 255;
             if k == 0 {
                 continue;
             }
-            // k está en 0..=255*255
-            let p = &mut px[i * 4..i * 4 + 4];
-            if k >= 255 * 255 {
-                p[..3].copy_from_slice(&color);
-                p[3] = 255;
+            if k >= 65025 {
+                p.copy_from_slice(&solid);
             } else {
-                for c in 0..3 {
-                    let d = p[c] as u32;
-                    let s = color[c] as u32;
-                    p[c] = ((s * k + d * (65025 - k) + 32512) / 65025) as u8;
-                }
-                // En la página (opaca) el alfa ya es 255 y no cambia.
+                let ik = 65025 - k;
+                p[0] = ((sr * k + p[0] as u32 * ik + 32512) / 65025) as u8;
+                p[1] = ((sg * k + p[1] as u32 * ik + 32512) / 65025) as u8;
+                p[2] = ((sb * k + p[2] as u32 * ik + 32512) / 65025) as u8;
                 if p[3] != 255 {
-                    p[3] = ((255 * k + p[3] as u32 * (65025 - k) + 32512) / 65025) as u8;
+                    p[3] = ((255 * k + p[3] as u32 * ik + 32512) / 65025) as u8;
                 }
             }
         }
@@ -83,13 +131,19 @@ impl Pixmap {
     pub fn blend_pixel(&mut self, x: u32, y: u32, color: [u8; 3], k: u32) {
         let i = (y as usize * self.width as usize + x as usize) * 4;
         let p = &mut self.data[i..i + 4];
-        for c in 0..3 {
-            let d = p[c] as u32;
-            let s = color[c] as u32;
-            p[c] = ((s * k + d * (65025 - k) + 32512) / 65025) as u8;
+        if k >= 65025 {
+            p[0] = color[0];
+            p[1] = color[1];
+            p[2] = color[2];
+            p[3] = 255;
+            return;
         }
+        let ik = 65025 - k;
+        p[0] = ((color[0] as u32 * k + p[0] as u32 * ik + 32512) / 65025) as u8;
+        p[1] = ((color[1] as u32 * k + p[1] as u32 * ik + 32512) / 65025) as u8;
+        p[2] = ((color[2] as u32 * k + p[2] as u32 * ik + 32512) / 65025) as u8;
         if p[3] != 255 {
-            p[3] = ((255 * k + p[3] as u32 * (65025 - k) + 32512) / 65025) as u8;
+            p[3] = ((255 * k + p[3] as u32 * ik + 32512) / 65025) as u8;
         }
     }
 
@@ -239,6 +293,13 @@ mod tests {
     fn crc_de_iend() {
         // CRC conocido del chunk IEND vacío.
         assert_eq!(crc32(&crc32_table(), &[b"IEND"]), 0xAE42_6082);
+    }
+
+    #[test]
+    fn div255_es_exacta_en_todo_el_rango() {
+        for t in 0..=65025u32 {
+            assert_eq!(div255(t), ((t + 127) / 255) as u8, "t={t}");
+        }
     }
 
     #[test]

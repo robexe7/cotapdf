@@ -110,6 +110,30 @@ impl Stroker {
     pub fn stroke(&mut self, lines: &Polylines, p: &StrokeParams, r: &mut Rasterizer) {
         let hw = p.half_width;
         for (line, closed) in lines.iter() {
+            // Caso más común en planos CAD: un segmento recto de 2 puntos.
+            if line.len() == 2 && !closed {
+                let (a, b) = (line[0], line[1]);
+                if (a.x - b.x).abs() > 1e-4 || (a.y - b.y).abs() > 1e-4 {
+                    if let Some((_, nrm)) = dir_normal(a, b) {
+                        let o = Pt::new(nrm.x * hw, nrm.y * hw);
+                        // Orientación positiva garantizada (d × nrm = +1): no hace
+                        // falta calcular el área ni invertir en `emit`.
+                        r.add_polygon(&[
+                            Pt::new(a.x - o.x, a.y - o.y),
+                            Pt::new(b.x - o.x, b.y - o.y),
+                            Pt::new(b.x + o.x, b.y + o.y),
+                            Pt::new(a.x + o.x, a.y + o.y),
+                        ]);
+                        if hw > HAIRLINE || p.cap == Cap::Square {
+                            let poly = &mut self.poly;
+                            let circ = &mut self.circ;
+                            cap(b, a, p, poly, circ, r);
+                            cap(a, b, p, poly, circ, r);
+                        }
+                        continue;
+                    }
+                }
+            }
             // Quitamos puntos repetidos.
             self.pts.clear();
             for &q in line {
@@ -166,16 +190,12 @@ impl Stroker {
                     continue;
                 };
                 let o = Pt::new(nrm.x * hw, nrm.y * hw);
-                emit(
-                    poly,
-                    &[
-                        Pt::new(a.x + o.x, a.y + o.y),
-                        Pt::new(b.x + o.x, b.y + o.y),
-                        Pt::new(b.x - o.x, b.y - o.y),
-                        Pt::new(a.x - o.x, a.y - o.y),
-                    ],
-                    r,
-                );
+                r.add_polygon(&[
+                    Pt::new(a.x - o.x, a.y - o.y),
+                    Pt::new(b.x - o.x, b.y - o.y),
+                    Pt::new(b.x + o.x, b.y + o.y),
+                    Pt::new(a.x + o.x, a.y + o.y),
+                ]);
             }
 
             // Línea fina: basta con los segmentos (y remates cuadrados si se piden).

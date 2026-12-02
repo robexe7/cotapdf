@@ -18,6 +18,9 @@ pub struct Image {
     pub height: u32,
     /// RGBA sin premultiplicar.
     pub rgba: Vec<u8>,
+    /// True si todos los píxeles tienen alfa 255 (permite rutas rápidas en
+    /// mipmaps y muestreo sin divisiones por alfa).
+    pub opaque: bool,
     /// Versiones reducidas a la mitad, a la cuarta parte... (mipmaps), para
     /// pintar suave una imagen que se ve más pequeña que su resolución (un
     /// escaneo a página completa). Se calculan la primera vez que hacen falta.
@@ -33,10 +36,12 @@ pub struct Level {
 
 impl Image {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Image {
+        let opaque = rgba.chunks_exact(4).all(|p| p[3] == 255);
         Image {
             width,
             height,
             rgba,
+            opaque,
             mips: std::sync::OnceLock::new(),
         }
     }
@@ -53,6 +58,7 @@ impl Image {
     fn build_mips(&self) -> Vec<Level> {
         let mut out: Vec<Level> = Vec::new();
         let (mut w, mut h) = (self.width, self.height);
+        let opaque = self.opaque;
         while w > 1 || h > 1 {
             let (src, sw, sh) = match out.last() {
                 Some(l) => (&l.rgba[..], l.width, l.height),
@@ -61,27 +67,77 @@ impl Image {
             w = sw.div_ceil(2);
             h = sh.div_ceil(2);
             let mut rgba = vec![0u8; (w * h * 4) as usize];
-            for y in 0..h {
-                for x in 0..w {
-                    // Media 2x2 ponderada por la opacidad (sin halos en bordes transparentes).
-                    let (mut c, mut a, mut n) = ([0u32; 3], 0u32, 0u32);
-                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let (sx, sy) = ((2 * x + dx).min(sw - 1), (2 * y + dy).min(sh - 1));
-                        let i = ((sy * sw + sx) * 4) as usize;
-                        let pa = src[i + 3] as u32;
-                        for k in 0..3 {
-                            c[k] += src[i + k] as u32 * pa;
-                        }
-                        a += pa;
-                        n += 1;
+            if opaque {
+                // Ruta rápida para escaneos y fotos opacas: media 2×2 sin divisiones.
+                let swu = sw as usize;
+                let wu = w as usize;
+                let even_w = (sw / 2) as usize;
+                let even_h = (sh / 2) as usize;
+                for y in 0..even_h {
+                    let r0 = (2 * y) * swu * 4;
+                    let r1 = (2 * y + 1) * swu * 4;
+                    let dst_row = y * wu * 4;
+                    for x in 0..even_w {
+                        let i00 = r0 + x * 8;
+                        let i01 = i00 + 4;
+                        let i10 = r1 + x * 8;
+                        let i11 = i10 + 4;
+                        let o = dst_row + x * 4;
+                        rgba[o] = ((src[i00] as u32 + src[i01] as u32 + src[i10] as u32 + src[i11] as u32 + 2) >> 2) as u8;
+                        rgba[o + 1] = ((src[i00 + 1] as u32 + src[i01 + 1] as u32 + src[i10 + 1] as u32 + src[i11 + 1] as u32 + 2) >> 2) as u8;
+                        rgba[o + 2] = ((src[i00 + 2] as u32 + src[i01 + 2] as u32 + src[i10 + 2] as u32 + src[i11 + 2] as u32 + 2) >> 2) as u8;
+                        rgba[o + 3] = 255;
                     }
-                    let o = ((y * w + x) * 4) as usize;
-                    if a > 0 {
+                    if wu > even_w {
+                        let x = even_w;
+                        let i0 = r0 + (swu - 1) * 4;
+                        let i1 = r1 + (swu - 1) * 4;
+                        let o = dst_row + x * 4;
                         for k in 0..3 {
-                            rgba[o + k] = ((c[k] + a / 2) / a) as u8;
+                            rgba[o + k] = ((src[i0 + k] as u32 + src[i1 + k] as u32 + 1) >> 1) as u8;
                         }
+                        rgba[o + 3] = 255;
                     }
-                    rgba[o + 3] = ((a + n / 2) / n) as u8;
+                }
+                if (h as usize) > even_h {
+                    let y = even_h;
+                    let r0 = (sh as usize - 1) * swu * 4;
+                    let dst_row = y * wu * 4;
+                    for x in 0..wu {
+                        let sx0 = (2 * x).min(swu - 1);
+                        let sx1 = (2 * x + 1).min(swu - 1);
+                        let i0 = r0 + sx0 * 4;
+                        let i1 = r0 + sx1 * 4;
+                        let o = dst_row + x * 4;
+                        for k in 0..3 {
+                            rgba[o + k] = ((src[i0 + k] as u32 + src[i1 + k] as u32 + 1) >> 1) as u8;
+                        }
+                        rgba[o + 3] = 255;
+                    }
+                }
+            } else {
+                for y in 0..h {
+                    for x in 0..w {
+                        // Media 2x2 ponderada por la opacidad (sin halos en bordes transparentes).
+                        let (mut c, mut a, mut n) = ([0u32; 3], 0u32, 0u32);
+                        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                            let (sx, sy) = ((2 * x + dx).min(sw - 1), (2 * y + dy).min(sh - 1));
+                            let i = ((sy * sw + sx) * 4) as usize;
+                            let pa = src[i + 3] as u32;
+                            for k in 0..3 {
+                                c[k] += src[i + k] as u32 * pa;
+                            }
+                            a += pa;
+                            n += 1;
+                        }
+                        let o = ((y * w + x) * 4) as usize;
+                        if a > 0 {
+                            for k in 0..3 {
+                                rgba[o + k] = ((c[k] + a / 2) / a) as u8;
+                            }
+                        }
+                        rgba[o + 3] = ((a + n / 2) / n) as u8;
+                    }
                 }
             }
             out.push(Level {

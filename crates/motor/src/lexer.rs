@@ -4,22 +4,41 @@
 
 use crate::error::{Error, Result};
 
+/// Tabla de clasificación de bytes PDF (0 = regular, 1 = espacio, 2 = delimitador).
+const CHAR_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b' ' as usize] = 1;
+    t[b'\n' as usize] = 1;
+    t[b'\r' as usize] = 1;
+    t[b'\t' as usize] = 1;
+    t[b'\x0c' as usize] = 1;
+    t[b'\0' as usize] = 1;
+    t[b'(' as usize] = 2;
+    t[b')' as usize] = 2;
+    t[b'<' as usize] = 2;
+    t[b'>' as usize] = 2;
+    t[b'[' as usize] = 2;
+    t[b']' as usize] = 2;
+    t[b'{' as usize] = 2;
+    t[b'}' as usize] = 2;
+    t[b'/' as usize] = 2;
+    t[b'%' as usize] = 2;
+    t
+};
+
 #[inline]
 pub fn is_whitespace(b: u8) -> bool {
-    matches!(b, b' ' | b'\n' | b'\r' | b'\t' | b'\x0c' | b'\0')
+    CHAR_CLASS[b as usize] == 1
 }
 
 #[inline]
 pub fn is_delimiter(b: u8) -> bool {
-    matches!(
-        b,
-        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
-    )
+    CHAR_CLASS[b as usize] == 2
 }
 
 #[inline]
 pub fn is_regular(b: u8) -> bool {
-    !is_whitespace(b) && !is_delimiter(b)
+    CHAR_CLASS[b as usize] == 0
 }
 
 #[inline]
@@ -163,12 +182,17 @@ impl<'a> Lexer<'a> {
     }
 
     fn number(&mut self) -> Token<'a> {
+        const POW10_INV: [f64; 16] = [
+            1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9, 1e-10, 1e-11, 1e-12, 1e-13,
+            1e-14, 1e-15,
+        ];
         let d = self.data;
+        let len = d.len();
         let start = self.pos;
         let mut i = self.pos;
         let mut neg = false;
         // Tolera basura habitual como "--5" o "+-5".
-        while i < d.len() && (d[i] == b'-' || d[i] == b'+') {
+        while i < len && (d[i] == b'-' || d[i] == b'+') {
             if d[i] == b'-' {
                 neg = !neg;
             }
@@ -176,37 +200,52 @@ impl<'a> Lexer<'a> {
         }
         let mut int: i64 = 0;
         let mut int_f: f64 = 0.0;
-        let mut digits = 0usize;
-        while i < d.len() && d[i].is_ascii_digit() {
-            let v = (d[i] - b'0') as i64;
-            int = int.wrapping_mul(10).wrapping_add(v);
-            int_f = int_f * 10.0 + v as f64;
-            digits += 1;
+        let mut idigits = 0usize;
+        while i < len {
+            let b = d[i].wrapping_sub(b'0');
+            if b > 9 {
+                break;
+            }
+            if idigits < 18 {
+                int = int * 10 + b as i64;
+            } else {
+                if idigits == 18 {
+                    int_f = int as f64;
+                }
+                int_f = int_f * 10.0 + b as f64;
+            }
+            idigits += 1;
             i += 1;
         }
         let mut is_real = false;
-        let mut frac = 0.0f64;
-        let mut scale = 1.0f64;
-        if i < d.len() && d[i] == b'.' {
+        let mut frac: u64 = 0;
+        let mut fdigits = 0usize;
+        let mut fdigits_total = 0usize;
+        if i < len && d[i] == b'.' {
             is_real = true;
             i += 1;
-            while i < d.len() && d[i].is_ascii_digit() {
-                if scale < 1e15 {
-                    frac = frac * 10.0 + (d[i] - b'0') as f64;
-                    scale *= 10.0;
+            while i < len {
+                let b = d[i].wrapping_sub(b'0');
+                if b > 9 {
+                    break;
                 }
-                digits += 1;
+                if fdigits < 15 {
+                    frac = frac * 10 + b as u64;
+                    fdigits += 1;
+                }
+                fdigits_total += 1;
                 i += 1;
             }
         }
-        if digits == 0 {
+        if idigits + fdigits_total == 0 {
             // No era un número ("-" o "." sueltos): lo tratamos como palabra clave.
             self.pos = start;
             return self.keyword();
         }
         self.pos = i;
-        if is_real || digits > 18 {
-            let v = int_f + frac / scale;
+        if is_real || idigits > 18 {
+            let base = if idigits > 18 { int_f } else { int as f64 };
+            let v = base + frac as f64 * POW10_INV[fdigits];
             Token::Real(if neg { -v } else { v })
         } else {
             Token::Int(if neg { -int } else { int })
