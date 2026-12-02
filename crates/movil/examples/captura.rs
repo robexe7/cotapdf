@@ -30,19 +30,13 @@ fn main() {
         }
     };
     settle(&mut s, &mut buf);
-    if s.has_document() && a.get(6).is_some_and(|m| m == "lapiz") {
+    let mode = a.get(6).map(String::as_str).unwrap_or("");
+    if s.has_document() && mode == "lapiz" {
         // Lápiz: un subrayado a lo largo de una línea y una firma con bolígrafo.
         let top = s.bar_height();
         let y = top + h as f64 * 0.12;
         for (x0, x1, yy, hl) in [(w as f64 * 0.12, w as f64 * 0.55, y, true), (w as f64 * 0.2, w as f64 * 0.45, y + 300.0, false)] {
-            if hl {
-                // Botón «Subrayador»: segundo de la fila del lápiz.
-                s.pen(TouchPhase::Started, 12.0 * scale + 150.0 * scale, s.bar_height() - 26.0 * scale, false);
-                s.pen(TouchPhase::Ended, 12.0 * scale + 150.0 * scale, s.bar_height() - 26.0 * scale, false);
-            } else {
-                s.pen(TouchPhase::Started, 12.0 * scale + 40.0 * scale, s.bar_height() - 26.0 * scale, false);
-                s.pen(TouchPhase::Ended, 12.0 * scale + 40.0 * scale, s.bar_height() - 26.0 * scale, false);
-            }
+            s.set_ink(if hl { movil::Ink::Highlighter } else { movil::Ink::Pen });
             s.pen(TouchPhase::Started, x0, yy, false);
             let n = 40;
             for i in 1..=n {
@@ -52,6 +46,16 @@ fn main() {
             }
             s.pen(TouchPhase::Ended, x1, yy, false);
         }
+        settle(&mut s, &mut buf);
+    } else if s.has_document() && mode == "sidebar" {
+        s.set_sidebar_open(true);
+        settle(&mut s, &mut buf);
+    } else if s.has_document() && mode == "color" {
+        s.open_color_picker();
+        settle(&mut s, &mut buf);
+    } else if s.has_document() && mode == "grosor" {
+        s.set_ink(movil::Ink::Eraser);
+        s.open_size_picker();
         settle(&mut s, &mut buf);
     } else if s.has_document() {
         // Pellizco: dos dedos que se separan en el centro.

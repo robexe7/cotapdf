@@ -1,24 +1,18 @@
-//! Cota PDF para tablet y móvil.
+//! Cota PDF para tablet y móvil (estilo limpio tipo GoodNotes).
 //!
-//! Primero Android (después iPad): la misma ventana (winit) y el mismo
-//! dibujo por software (softbuffer) que el escritorio, con el núcleo del
-//! visor de siempre. Lo nuevo es el manejo con los dedos (visor_core::gestos),
-//! una barra grande, cómoda de tocar, y la **biblioteca**: los planos
-//! importados desde Archivos, Drive, el correo... quedan en la app.
-//!
-//! - Biblioteca: «Importar» abre el selector del sistema; tocar un plano lo
-//!   abre; «Quitar» (dos toques) lo borra de la biblioteca.
-//! - Un dedo: desplazar (y soltar rápido sigue deslizando).
-//! - Dos dedos: pellizcar para el zoom.
-//! - Doble toque: acercar ahí; otro doble toque: volver al ancho de página.
-//! - «‹ Biblioteca» o la tecla Atrás: volver a la lista (guarda lo pintado).
-//! - Lápiz (S Pen): escribe con el bolígrafo, subraya con el subrayador o
-//!   borra trazos; la mano nunca pinta: solo desplaza y hace zoom (y mientras
-//!   el lápiz está cerca de la pantalla, la palma apoyada no hace nada).
-//!
-//! En el escritorio se puede probar con `cargo run -p movil --example escritorio`
-//! (el ratón hace de dedo y la rueda de pellizco).
+//! - Biblioteca con tarjetas limpias: «Importar» abre el selector del sistema;
+//!   tocar un plano lo abre; «Quitar» (dos toques) lo borra.
+//! - Barra superior limpia: volver, panel lateral de páginas con miniaturas,
+//!   título, indicador interactivo de página (`3 / 12`), ajuste y deshacer.
+//! - Barra de herramientas centrada: Bolígrafo, Subrayador y Borrador con
+//!   colores predeterminados + selector HSV y código `#HEX` personalizado, y
+//!   grosor ajustable (3 accesos rápidos + deslizador continuo) en las tres
+//!   herramientas.
+//! - Lápiz (S Pen): pinta, subraya o borra (con aro de grosor visible); la
+//!   mano desplaza y hace zoom, y mientras el lápiz está cerca la palma no
+//!   mueve nada.
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,6 +32,16 @@ use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "android")]
 mod android;
+mod ui_tablet;
+
+use ui_tablet::{
+    downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
+    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_back, icon_close, icon_color_wheel,
+    icon_eraser, icon_fit_page, icon_fit_width, icon_highlighter, icon_next, icon_pen,
+    icon_sidebar, icon_undo, parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32,
+    ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG,
+    SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+};
 
 /// Aviso de que hay mosaicos nuevos que pintar.
 pub struct Wake;
@@ -63,28 +67,21 @@ pub trait Platform {
 pub struct Desktop;
 impl Platform for Desktop {}
 
-const BAR: u32 = 0x232428;
-const BG: u32 = 0x3B3E43;
-const LIST_BG: u32 = 0x2B2D31;
-const ROW_HOVER: u32 = 0x34373C;
-const TEXT: u32 = 0xE8E8EA;
-const DIM: u32 = 0x9A9DA3;
-const BUTTON: u32 = 0x34373C;
-const ACCENT: u32 = 0x1764AC;
-const ORANGE: u32 = 0xFF9A32;
-const DANGER: u32 = 0xC8463C;
-
 /// Botones de la barra.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Button {
     Prev,
     Next,
+    Sidebar,
     FitPage,
     FitWidth,
     Back,
     Import,
     Tool(Ink),
     Color(usize),
+    ColorPicker,
+    Width(usize),
+    WidthPicker,
     Undo,
 }
 
@@ -96,20 +93,68 @@ pub enum Ink {
     Eraser,
 }
 
-/// Colores del bolígrafo (negro, azul, rojo) y del subrayador (amarillo,
-/// verde, rosa).
-const PEN_COLORS: [[f32; 3]; 3] = [[0.10, 0.10, 0.12], [0.08, 0.35, 0.85], [0.85, 0.15, 0.15]];
-const HL_COLORS: [[f32; 3]; 3] = [[1.0, 0.90, 0.15], [0.50, 0.93, 0.40], [1.0, 0.55, 0.80]];
-/// Grosor del trazo en la pantalla al pintarlo (por unidad de escala).
-const PEN_PX: f64 = 2.2;
-const HL_PX: f64 = 18.0;
-/// Identificador del lápiz cuando hace de dedo (en la biblioteca).
-const PEN_ID: u64 = u64::MAX - 1;
-
-fn rgb_u32(c: [f32; 3]) -> u32 {
-    let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
-    (b(c[0]) << 16) | (b(c[1]) << 8) | b(c[2])
+/// Panel flotante abierto debajo de la barra.
+#[derive(Clone, Debug, PartialEq)]
+enum Popover {
+    Color {
+        hue: f32,
+        sat: f32,
+        val: f32,
+        hex_buf: String,
+        /// Primer toque en el teclado HEX sustituye el código actual.
+        hex_fresh: bool,
+    },
+    Size,
 }
+
+/// Acción dentro de un panel flotante.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopHit {
+    PresetColor(u32),
+    HexDigit(char),
+    HexBackspace,
+    HexClear,
+    SizePreset(usize),
+    Close,
+}
+
+/// Control arrastrable activo dentro de la UI (deslizadores o panel lateral).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragControl {
+    Sv(u64),
+    Hue(u64),
+    SizeSlider(u64),
+}
+
+/// Colores predeterminados típicos del bolígrafo (5 ranuras editables con HEX).
+const DEFAULT_PEN_PALETTE: [u32; 5] = [0x18191D, 0x1D5CE5, 0xD92D20, 0x168A47, 0x7C3AED];
+/// Colores predeterminados típicos del subrayador (5 ranuras editables con HEX).
+const DEFAULT_HL_PALETTE: [u32; 5] = [0xFFE629, 0x7CF05B, 0xFF80B5, 0x5CE1FF, 0xFFB347];
+/// Paleta rápida adicional dentro del selector de color.
+const EXTRA_PEN_SWATCHES: [u32; 10] = [
+    0x111827, 0x4B5563, 0x0F766E, 0x2563EB, 0x4F46E5,
+    0x9333EA, 0xDB2777, 0xDC2626, 0xEA580C, 0x92400E,
+];
+const EXTRA_HL_SWATCHES: [u32; 10] = [
+    0xFEF08A, 0xFDE047, 0xBBF7D0, 0x86EFAC, 0xA5F3FC,
+    0x93C5FD, 0xDDD6FE, 0xFBCFE8, 0xFECACA, 0xFED7AA,
+];
+
+/// Grosores predeterminados (px lógicos por unidad de escala) y límites.
+const DEFAULT_PEN_WIDTHS: [f64; 3] = [1.4, 2.6, 4.8];
+const PEN_MIN: f64 = 0.8;
+const PEN_MAX: f64 = 16.0;
+
+const DEFAULT_HL_WIDTHS: [f64; 3] = [12.0, 20.0, 32.0];
+const HL_MIN: f64 = 6.0;
+const HL_MAX: f64 = 48.0;
+
+const DEFAULT_ERASER_WIDTHS: [f64; 3] = [9.0, 18.0, 34.0];
+const ERASER_MIN: f64 = 5.0;
+const ERASER_MAX: f64 = 56.0;
+
+/// Identificador del lápiz cuando interactúa con la interfaz o la biblioteca.
+const PEN_ID: u64 = u64::MAX - 1;
 
 /// Un plano de la biblioteca.
 #[derive(Clone, Debug)]
@@ -120,8 +165,18 @@ pub struct Entry {
     pub modified: SystemTime,
 }
 
-/// Lo que se ve y cómo responde a los dedos, sin ventana (sirve igual en
-/// Android, en el escritorio y en las pruebas).
+/// Estado del arrastre táctil del panel lateral de páginas.
+struct SidebarDrag {
+    id: u64,
+    start_y: f64,
+    last_y: f64,
+    last_t: f64,
+    vy: f64,
+    moved: bool,
+}
+
+/// Lo que se ve y cómo responde a los dedos y al lápiz, sin ventana (sirve
+/// igual en Android, en el escritorio y en las pruebas).
 pub struct Screen {
     viewer: Option<Viewer>,
     text: Option<Text>,
@@ -147,18 +202,53 @@ pub struct Screen {
     confirm: Option<usize>,
     /// Se está importando algo.
     importing: bool,
-    /// Alto de la ventana (para el desplazamiento de la lista).
+    /// Dimensiones de la ventana.
+    width: f64,
     height: f64,
-    /// Lápiz: herramienta, colores y trazo en curso (en píxeles de la vista).
+
+    // --- Herramientas de lápiz, colores HEX y grosores ---
     ink: Ink,
+    pen_palette: [u32; 5],
+    hl_palette: [u32; 5],
     pen_color: usize,
     hl_color: usize,
+    pen_widths: [f64; 3],
+    hl_widths: [f64; 3],
+    eraser_widths: [f64; 3],
+    pen_width_idx: usize,
+    hl_width_idx: usize,
+    eraser_width_idx: usize,
     stroke: Option<(Ink, Vec<(f64, f64)>)>,
-    /// Hasta cuándo se ignoran los dedos (el lápiz está o acaba de estar
-    /// cerca: la palma apoyada no debe mover nada).
+    /// Posición actual del borrador (en coordenadas de pantalla) para mostrar su aro.
+    eraser_pos: Option<(f64, f64)>,
+    /// Hasta cuándo se ignoran los dedos (el lápiz está o acaba de estar cerca).
     pen_until: f64,
     /// Fichero del documento abierto (para guardar lo pintado).
     doc_path: Option<PathBuf>,
+
+    // --- Popovers (selector de color HEX/HSV y grosor) ---
+    popover: Option<Popover>,
+    popover_rect: Option<[f64; 4]>,
+    popover_hits: Vec<(PopHit, [f64; 4])>,
+    sv_rect: Option<[f64; 4]>,
+    hue_rect: Option<[f64; 4]>,
+    slider_rect: Option<[f64; 4]>,
+    drag_control: Option<DragControl>,
+
+    // --- Panel lateral izquierdo de páginas (miniaturas) ---
+    sidebar_open: bool,
+    sidebar_scroll: f64,
+    sidebar_max_scroll: f64,
+    sidebar_fling: Option<Fling>,
+    sidebar_drag: Option<SidebarDrag>,
+    sidebar_width: f64,
+    sidebar_close_rect: Option<[f64; 4]>,
+    sidebar_thumbs: Vec<(usize, [f64; 4])>,
+    sidebar_last_page: Option<usize>,
+    thumb_cache: HashMap<(usize, usize, u32), Arc<(u32, u32, Vec<u32>)>>,
+
+    /// Indicador flotante de página («Pág. 4 de 12») al desplazarse.
+    page_toast_until: f64,
 }
 
 impl Screen {
@@ -181,13 +271,41 @@ impl Screen {
             rows: Vec::new(),
             confirm: None,
             importing: false,
+            width: 0.0,
             height: 0.0,
             ink: Ink::Pen,
+            pen_palette: DEFAULT_PEN_PALETTE,
+            hl_palette: DEFAULT_HL_PALETTE,
             pen_color: 0,
             hl_color: 0,
+            pen_widths: DEFAULT_PEN_WIDTHS,
+            hl_widths: DEFAULT_HL_WIDTHS,
+            eraser_widths: DEFAULT_ERASER_WIDTHS,
+            pen_width_idx: 1,
+            hl_width_idx: 1,
+            eraser_width_idx: 1,
             stroke: None,
+            eraser_pos: None,
             pen_until: f64::MIN,
             doc_path: None,
+            popover: None,
+            popover_rect: None,
+            popover_hits: Vec::new(),
+            sv_rect: None,
+            hue_rect: None,
+            slider_rect: None,
+            drag_control: None,
+            sidebar_open: false,
+            sidebar_scroll: 0.0,
+            sidebar_max_scroll: 0.0,
+            sidebar_fling: None,
+            sidebar_drag: None,
+            sidebar_width: 0.0,
+            sidebar_close_rect: None,
+            sidebar_thumbs: Vec::new(),
+            sidebar_last_page: None,
+            thumb_cache: HashMap::new(),
+            page_toast_until: f64::MIN,
         }
     }
 
@@ -200,19 +318,119 @@ impl Screen {
         self.t0.elapsed().as_secs_f64()
     }
 
-    /// Alto de la barra de arriba, en píxeles (con un documento abierto,
-    /// más la fila de herramientas del lápiz).
+    /// Selecciona la herramienta de lápiz (útil en capturas y pruebas).
+    pub fn set_ink(&mut self, ink: Ink) {
+        self.ink = ink;
+        if ink == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
+            self.popover = None;
+        }
+    }
+
+    /// Abre o cierra el panel lateral izquierdo de páginas.
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+        self.sidebar_fling = None;
+        self.sidebar_drag = None;
+        if !open {
+            if let Some(v) = self.viewer.as_mut() {
+                v.want_thumbnails(1, 0);
+            }
+        }
+    }
+
+    /// Abre el selector de color/HEX para la herramienta actual (bolígrafo o subrayador).
+    pub fn open_color_picker(&mut self) {
+        if self.ink == Ink::Eraser {
+            self.ink = Ink::Pen;
+        }
+        let col = self.active_color_u32();
+        let (hue, sat, val) = u32_to_hsv(col);
+        self.popover = Some(Popover::Color {
+            hue,
+            sat,
+            val,
+            hex_buf: format_hex(col),
+            hex_fresh: true,
+        });
+    }
+
+    /// Abre el selector de grosor para la herramienta actual (bolígrafo, subrayador o borrador).
+    pub fn open_size_picker(&mut self) {
+        self.popover = Some(Popover::Size);
+    }
+
+    /// Aplica un color HEX (p. ej. `"#FF6B00"`) a la ranura activa del bolígrafo o subrayador.
+    pub fn set_active_hex(&mut self, hex: &str) -> bool {
+        let Some(col) = parse_hex(hex) else { return false };
+        self.set_active_color_u32(col);
+        if let Some(Popover::Color { hue, sat, val, hex_buf, hex_fresh }) = self.popover.as_mut() {
+            let (h, s, v) = u32_to_hsv(col);
+            *hue = h;
+            *sat = s;
+            *val = v;
+            *hex_buf = format_hex(col);
+            *hex_fresh = false;
+        }
+        true
+    }
+
+    /// Color activo de la herramienta actual (0xRRGGBB).
+    pub fn active_color_u32(&self) -> u32 {
+        match self.ink {
+            Ink::Highlighter => self.hl_palette[self.hl_color],
+            _ => self.pen_palette[self.pen_color],
+        }
+    }
+
+    fn set_active_color_u32(&mut self, col: u32) {
+        let col = col & 0xFF_FFFF;
+        match self.ink {
+            Ink::Highlighter => self.hl_palette[self.hl_color] = col,
+            _ => self.pen_palette[self.pen_color] = col,
+        }
+    }
+
+    /// Grosor lógico actual (en dp) y rango `(min, max)` de la herramienta activa.
+    fn active_width_info(&self) -> (f64, f64, f64) {
+        match self.ink {
+            Ink::Pen => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
+            Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
+            Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
+        }
+    }
+
+    fn set_active_width(&mut self, w: f64) {
+        match self.ink {
+            Ink::Pen => self.pen_widths[self.pen_width_idx] = w.clamp(PEN_MIN, PEN_MAX),
+            Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
+            Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
+        }
+    }
+
+    fn active_width_presets(&self) -> (&[f64; 3], usize) {
+        match self.ink {
+            Ink::Pen => (&self.pen_widths, self.pen_width_idx),
+            Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
+            Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
+        }
+    }
+
+    /// Alto de la barra superior (1 fila en biblioteca; 2 filas limpias en documento).
     pub fn bar_height(&self) -> f64 {
-        let row = self.row_height_bar();
+        let row = self.top_row_height();
         if self.viewer.is_some() {
-            row + (52.0 * self.scale).round()
+            row + self.tool_row_height()
         } else {
             row
         }
     }
 
-    fn row_height_bar(&self) -> f64 {
-        (56.0 * self.scale).round()
+    fn top_row_height(&self) -> f64 {
+        (50.0 * self.scale).round()
+    }
+
+    fn tool_row_height(&self) -> f64 {
+        (50.0 * self.scale).round()
     }
 
     /// Usa `dir` como biblioteca (se crea si no existe).
@@ -236,7 +454,12 @@ impl Screen {
                         }
                         let md = e.metadata().ok()?;
                         let name = file[..file.len() - 4].to_string();
-                        Some(Entry { path, name, size: md.len(), modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH) })
+                        Some(Entry {
+                            path,
+                            name,
+                            size: md.len(),
+                            modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        })
                     })
                     .collect()
             })
@@ -265,10 +488,20 @@ impl Screen {
                 self.viewer = Some(v);
                 self.doc_path = Some(path.to_path_buf());
                 self.stroke = None;
+                self.eraser_pos = None;
                 self.message = None;
                 self.fitted = false;
                 self.zoomed = false;
                 self.fling = None;
+                self.popover = None;
+                self.drag_control = None;
+                self.sidebar_open = false;
+                self.sidebar_scroll = 0.0;
+                self.sidebar_fling = None;
+                self.sidebar_drag = None;
+                self.sidebar_last_page = None;
+                self.thumb_cache.clear();
+                self.page_toast_until = f64::MIN;
                 // Abrir un plano lo sube al principio de la biblioteca.
                 if self.library.as_ref().is_some_and(|d| path.starts_with(d)) {
                     if let Ok(f) = std::fs::File::options().append(true).open(path) {
@@ -280,8 +513,7 @@ impl Screen {
         }
     }
 
-    /// Guarda lo pintado en el documento (solo los de la biblioteca: no se
-    /// toca un PDF de fuera). Devuelve un error para enseñar, si lo hay.
+    /// Guarda lo pintado en el documento (solo los de la biblioteca).
     pub fn save(&mut self) -> Option<String> {
         let (Some(v), Some(p)) = (self.viewer.as_mut(), self.doc_path.as_ref()) else { return None };
         if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
@@ -291,12 +523,18 @@ impl Screen {
     }
 
     /// Cierra el documento (guardando lo pintado) y vuelve a la biblioteca.
-    /// Devuelve si había documento.
     pub fn close(&mut self) -> bool {
         if let Some(e) = self.save() {
             self.message = Some(e);
         }
         self.stroke = None;
+        self.eraser_pos = None;
+        self.popover = None;
+        self.drag_control = None;
+        self.sidebar_open = false;
+        self.sidebar_fling = None;
+        self.sidebar_drag = None;
+        self.thumb_cache.clear();
         self.doc_path = None;
         if self.viewer.take().is_none() {
             return false;
@@ -320,11 +558,17 @@ impl Screen {
         self.viewer.as_ref().is_none_or(|v| v.sharp() && v.idle())
     }
 
-    /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a
-    /// pintar (mosaicos pendientes, deslizamiento, pulsación larga).
+    fn show_page_toast(&mut self) {
+        if self.viewer.as_ref().is_some_and(|v| v.page_count() > 1) {
+            self.page_toast_until = self.now() + 1.4;
+        }
+    }
+
+    /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a pintar.
     pub fn paint(&mut self, buf: &mut [u32], w: usize, h: usize) -> Option<Instant> {
         let bar = (self.bar_height() as usize).min(h);
         let (vw, vh) = (w, h - bar);
+        self.width = w as f64;
         self.height = h as f64;
         let mut wake = None;
         if let Some(v) = self.viewer.as_mut() {
@@ -334,25 +578,42 @@ impl Screen {
                     v.fit_width();
                     self.fitted = true;
                 }
-                // Pinta directamente en la zona de la hoja dentro de `buf` (sin búfer intermedio ni copia extra).
+                // Pinta directamente en la zona del documento dentro de `buf`.
                 wake = v.render(&mut buf[bar * w..h * w], vw as u32, vh as u32);
             }
             self.paint_stroke(buf, w, h, bar);
+            self.paint_eraser_cursor(buf, w, h);
+            if self.sidebar_open {
+                self.paint_sidebar(buf, w, h, bar);
+            } else {
+                self.sidebar_thumbs.clear();
+                self.sidebar_close_rect = None;
+                self.sidebar_width = 0.0;
+                if let Some(v) = self.viewer.as_mut() {
+                    v.want_thumbnails(1, 0);
+                }
+            }
+            self.paint_page_toast(buf, w, h, bar);
         } else if self.library.is_some() {
             self.paint_library(buf, w, h, bar);
         } else {
-            buf[bar * w..h * w].fill(BG);
+            buf[bar * w..h * w].fill(CANVAS_BG);
             self.paint_welcome(buf, w, h);
         }
-        self.paint_message(buf, w, h);
         self.paint_bar(buf, w, h, bar);
-        // Deslizamiento en curso, o pulsación larga por detectar.
-        if self.fling.is_some() {
-            // En Android NativeWindow sincroniza con VSync (60/90/120 Hz);
-            // 8 ms permite aprovechar pantallas de 120 Hz sin saltarse cuadros.
+        self.paint_popover(buf, w, h, bar);
+        self.paint_message(buf, w, h);
+
+        // Deslizamiento en curso, indicador de página o pulsación larga.
+        if self.fling.is_some() || self.sidebar_fling.is_some() {
             let step = if cfg!(target_os = "android") { 8 } else { 14 };
             let soon = Instant::now() + Duration::from_millis(step);
             wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
+        }
+        let now = self.now();
+        if self.page_toast_until > now {
+            let at = self.t0 + Duration::from_secs_f64(self.page_toast_until);
+            wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
         }
         if let Some(t) = self.gestures.next_poll() {
             let at = self.t0 + Duration::from_secs_f64(t.max(0.0));
@@ -361,23 +622,35 @@ impl Screen {
         wake
     }
 
-    /// Grosor en pantalla y color de una herramienta.
+    /// Grosor en píxeles de pantalla y color RGB `[0..1]` de una herramienta.
     fn stroke_style(&self, tool: Ink) -> (f64, [f32; 3]) {
         match tool {
-            Ink::Highlighter => (HL_PX * self.scale, HL_COLORS[self.hl_color]),
-            _ => (PEN_PX * self.scale, PEN_COLORS[self.pen_color]),
+            Ink::Highlighter => (
+                self.hl_widths[self.hl_width_idx] * self.scale,
+                u32_to_rgb_f32(self.hl_palette[self.hl_color]),
+            ),
+            _ => (
+                self.pen_widths[self.pen_width_idx] * self.scale,
+                u32_to_rgb_f32(self.pen_palette[self.pen_color]),
+            ),
         }
     }
 
-    /// El trazo que se está pintando (el subrayador, mezclado con la página
-    /// como quedará en el PDF, sin reservar un búfer temporal gigante).
+    fn eraser_radius_px(&self) -> f64 {
+        self.eraser_widths[self.eraser_width_idx] * 0.5 * self.scale
+    }
+
+    /// El trazo que se está pintando en directo con el lápiz.
     fn paint_stroke(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let Some((tool, pts)) = &self.stroke else { return };
         if *tool == Ink::Eraser || pts.is_empty() {
             return;
         }
-        let (width, rgb) = self.stroke_style(*tool);
-        let color = rgb_u32(rgb);
+        let (width, _) = self.stroke_style(*tool);
+        let color = match *tool {
+            Ink::Highlighter => self.hl_palette[self.hl_color],
+            _ => self.pen_palette[self.pen_color],
+        };
         let sp: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
         let mut cv = Canvas { px: buf, w, h };
         if *tool == Ink::Pen {
@@ -387,37 +660,234 @@ impl Screen {
         }
     }
 
-    fn paint_welcome(&mut self, buf: &mut [u32], w: usize, h: usize) {
+    /// Aro sutil del tamaño real del borrador mientras se borra.
+    fn paint_eraser_cursor(&self, buf: &mut [u32], w: usize, h: usize) {
+        let Some((ex, ey)) = self.eraser_pos else { return };
+        let r = self.eraser_radius_px() as f32;
         let s = self.scale as f32;
         let mut cv = Canvas { px: buf, w, h };
-        let cx = w as f32 / 2.0;
-        let mut y = h as f32 * 0.4;
-        if let Some(b) = self.bold.as_mut() {
-            let tw = b.width("Cota PDF", 28.0 * s);
-            b.draw(&mut cv, cx - tw / 2.0, y, "Cota PDF", 28.0 * s, TEXT);
+        fill_circle(&mut cv, ex as f32, ey as f32, r, 0xFFFFFF, 40);
+        stroke_circle(&mut cv, ex as f32, ey as f32, r, (1.8 * s).max(1.2), 0x1F2937, 210);
+        stroke_circle(&mut cv, ex as f32, ey as f32, (r - 1.2 * s).max(1.0), (1.0 * s).max(1.0), 0xFFFFFF, 210);
+    }
+
+    /// Indicador flotante discreto («Pág. 4 de 12») cuando te desplazas en un PDF de varias páginas.
+    fn paint_page_toast(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        if self.now() > self.page_toast_until {
+            return;
         }
-        y += 44.0 * s;
-        if let Some(t) = self.text.as_mut() {
-            let l = "Abre un plano con «Abrir con» → Cota PDF";
-            let lw = t.width(l, 16.0 * s);
-            t.draw(&mut cv, cx - lw / 2.0, y, l, 16.0 * s, DIM);
+        let Some(v) = self.viewer.as_ref() else { return };
+        let pages = v.page_count();
+        if pages <= 1 {
+            return;
+        }
+        let page = v.current_page() + 1;
+        let Some(t) = self.text.as_mut() else { return };
+        let s = self.scale as f32;
+        let label = format!("Pág. {page} de {pages}");
+        let sz = 13.5 * s;
+        let tw = t.width(&label, sz);
+        let pw = tw + 26.0 * s;
+        let ph = 32.0 * s;
+        let x = w as f32 - pw - 16.0 * s;
+        let y = (h as f32 - ph - 18.0 * s).max(bar as f32 + 10.0 * s);
+        let mut cv = Canvas { px: buf, w, h };
+        fill_rrect(&mut cv, x, y, pw, ph, ph * 0.5, 0x181A20, 225);
+        stroke_rrect(&mut cv, x, y, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 200);
+        t.draw(&mut cv, x + 13.0 * s, y + ph * 0.5 + sz * 0.35, &label, sz, TEXT_PRIMARY);
+    }
+
+    // ------------------------------------------------------------------
+    // Panel lateral izquierdo de páginas (estilo GoodNotes)
+    // ------------------------------------------------------------------
+
+    fn paint_sidebar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        let s = self.scale as f32;
+        let sw = (198.0 * s).min(w as f32 * 0.42).max(130.0 * s).min(w as f32);
+        self.sidebar_width = sw as f64;
+        let top = bar as f32;
+        let sh = (h as f32 - top).max(0.0);
+        if sh <= 0.0 {
+            return;
+        }
+        let (n, current) = match self.viewer.as_ref() {
+            Some(v) => (v.page_count(), v.current_page()),
+            None => return,
+        };
+
+        let mut cv = Canvas { px: buf, w, h };
+        // Sombra suave proyectada sobre el documento a la derecha del panel.
+        fill_alpha(&mut cv, sw as i32, bar as i32, (sw + 10.0 * s) as i32, h as i32, 0x000000, 48);
+        fill_alpha(&mut cv, sw as i32, bar as i32, (sw + 4.0 * s) as i32, h as i32, 0x000000, 68);
+        // Fondo del panel lateral.
+        cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG);
+        cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER);
+
+        // Cabecera del panel lateral.
+        let hh = 42.0 * s;
+        let header_y = top;
+        let list_y = top + hh;
+        let list_h = (h as f32 - list_y).max(0.0);
+
+        self.sidebar_thumbs.clear();
+        let mut req_range: Option<(usize, usize)> = None;
+
+        if n > 0 && list_h > 0.0 {
+            let pad = 16.0 * s;
+            let tw = (sw - 2.0 * pad).max(40.0 * s);
+            let label_h = 26.0 * s;
+            let gap = 10.0 * s;
+            let mut pos = Vec::with_capacity(n);
+            let mut y_acc = 12.0 * s;
+            if let Some(v) = self.viewer.as_ref() {
+                for i in 0..n {
+                    let th = (tw * v.page_aspect(i)).clamp(tw * 0.45, tw * 1.75);
+                    pos.push((y_acc, th));
+                    y_acc += th + label_h + gap;
+                }
+            }
+            let total_h = y_acc + 12.0 * s;
+            self.sidebar_max_scroll = (total_h - list_h).max(0.0) as f64;
+
+            // Al cambiar de página en el visor, seguimos la página actual en el panel.
+            if self.sidebar_last_page != Some(current) {
+                self.sidebar_last_page = Some(current);
+                let (ptop, pth) = pos[current.min(n - 1)];
+                let cur_scroll = self.sidebar_scroll as f32;
+                if ptop < cur_scroll + 8.0 * s || ptop + pth + label_h > cur_scroll + list_h {
+                    self.sidebar_scroll = ((ptop - list_h * 0.30).max(0.0)) as f64;
+                }
+            }
+            self.sidebar_scroll = self.sidebar_scroll.clamp(0.0, self.sidebar_max_scroll);
+            let scroll = self.sidebar_scroll as f32;
+
+            let first = pos.partition_point(|&(ptop, pth)| ptop + pth + label_h < scroll);
+            let mut last = first;
+
+            for (i, &(ptop, pth)) in pos.iter().enumerate().skip(first) {
+                let y = list_y + ptop - scroll;
+                if y > h as f32 {
+                    break;
+                }
+                last = i;
+                let x0 = pad;
+                let is_cur = i == current;
+                // Caja clicable (miniatura + etiqueta).
+                let hit_y0 = y.max(list_y);
+                let hit_y1 = (y + pth + label_h).min(h as f32);
+                if hit_y1 > hit_y0 {
+                    self.sidebar_thumbs.push((i, [0.0, hit_y0 as f64, sw as f64, hit_y1 as f64]));
+                }
+
+                // Marco de la tarjeta de miniatura.
+                let card_r = 6.0 * s;
+                let border_w = if is_cur { 2.5 * s } else { 1.0 * s };
+                if y + pth > list_y {
+                    // Hoja blanca de fondo (recortada bajo la cabecera).
+                    let cy0 = y.max(list_y);
+                    let cy1 = (y + pth).min(h as f32);
+                    if cy1 > cy0 {
+                        cv.fill(x0 as i32, cy0 as i32, (x0 + tw) as i32, cy1 as i32, 0xFFFFFF);
+                    }
+                    // Imagen de la miniatura si ya está lista.
+                    if let Some(bmp) = self.viewer.as_ref().and_then(|v| v.thumbnail(i)) {
+                        let dw = tw.round().max(1.0) as u32;
+                        let dh = pth.round().max(1.0) as u32;
+                        let key = (i, Arc::as_ptr(&bmp) as usize, dw);
+                        let img = self
+                            .thumb_cache
+                            .entry(key)
+                            .or_insert_with(|| Arc::new((dw, dh, downscale_thumb(&bmp, dw, dh))))
+                            .clone();
+                        let (iw, ih, px) = (img.0, img.1, &img.2);
+                        let dx0 = x0.round().max(0.0) as usize;
+                        let len = (iw as usize).min(w.saturating_sub(dx0));
+                        let min_y = list_y.ceil() as i32;
+                        for yy in 0..ih {
+                            let sy = y.round() as i32 + yy as i32;
+                            if sy < min_y || sy >= h as i32 {
+                                continue;
+                            }
+                            let src = &px[(yy * iw) as usize..(yy * iw) as usize + len];
+                            let dst = &mut cv.px[sy as usize * w + dx0..sy as usize * w + dx0 + len];
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                    // Borde de selección (azul brillante en la página actual).
+                    if y >= list_y - 2.0 * s {
+                        stroke_rrect(
+                            &mut cv,
+                            x0 - border_w * 0.5,
+                            y - border_w * 0.5,
+                            tw + border_w,
+                            pth + border_w,
+                            card_r,
+                            border_w,
+                            if is_cur { ACCENT } else { BORDER },
+                            255,
+                        );
+                    }
+                }
+                // Pastilla con el número de página debajo de cada miniatura.
+                let ly = y + pth + 5.0 * s;
+                if ly >= list_y && ly + 18.0 * s <= h as f32 {
+                    if let Some(t) = self.text.as_mut() {
+                        let num = (i + 1).to_string();
+                        let sz = 12.0 * s;
+                        let lw = t.width(&num, sz);
+                        if is_cur {
+                            let pw = (lw + 14.0 * s).max(24.0 * s);
+                            let ph = 18.0 * s;
+                            let px = x0 + (tw - pw) * 0.5;
+                            fill_rrect(&mut cv, px, ly, pw, ph, ph * 0.5, ACCENT, 255);
+                            t.draw(&mut cv, px + (pw - lw) * 0.5, ly + ph * 0.5 + sz * 0.35, &num, sz, 0xFFFFFF);
+                        } else {
+                            t.draw(&mut cv, x0 + (tw - lw) * 0.5, ly + 13.0 * s, &num, sz, TEXT_SECONDARY);
+                        }
+                    }
+                }
+            }
+            req_range = Some((first, (last + 2).min(n - 1)));
+        }
+
+        // Cabecera pintada encima para recortar limpiamente el scroll.
+        cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, (header_y + hh) as i32, SIDEBAR_BG);
+        cv.fill(0, (header_y + hh - (1.0 * s).max(1.0)) as i32, sw as i32, (header_y + hh) as i32, DIVIDER);
+        if let Some(b) = self.bold.as_mut() {
+            let title = format!("Páginas ({n})");
+            let sz = 13.5 * s;
+            b.draw(&mut cv, 14.0 * s, header_y + hh * 0.5 + sz * 0.35, &title, sz, TEXT_PRIMARY);
+        }
+        // Botón cerrar `×` en la cabecera del panel.
+        let cs = 28.0 * s;
+        let cx0 = sw - cs - 8.0 * s;
+        let cy0 = header_y + (hh - cs) * 0.5;
+        fill_rrect(&mut cv, cx0, cy0, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+        icon_close(&mut cv, cx0 + cs * 0.5, cy0 + cs * 0.5, s * 0.85, TEXT_SECONDARY);
+        self.sidebar_close_rect = Some([cx0 as f64, cy0 as f64, (cx0 + cs) as f64, (cy0 + cs) as f64]);
+
+        if let (Some(v), Some((a, b))) = (self.viewer.as_mut(), req_range) {
+            v.want_thumbnails(a, b);
         }
     }
 
-    /// Alto de una fila de la biblioteca.
+    // ------------------------------------------------------------------
+    // Biblioteca limpia con tarjetas redondeadas
+    // ------------------------------------------------------------------
+
     fn row_height(&self) -> f64 {
-        (76.0 * self.scale).round()
+        (82.0 * self.scale).round()
     }
 
     fn list_max_scroll(&self) -> f64 {
-        let content = self.entries.len() as f64 * self.row_height() + 16.0 * self.scale;
+        let content = self.entries.len() as f64 * self.row_height() + 24.0 * self.scale;
         (content - (self.height - self.bar_height())).max(0.0)
     }
 
     fn paint_library(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
         let mut cv = Canvas { px: buf, w, h };
-        cv.fill(0, bar as i32, w as i32, h as i32, LIST_BG);
+        cv.fill(0, bar as i32, w as i32, h as i32, CANVAS_BG);
         self.rows.clear();
         let rh = self.row_height() as f32;
         let (Some(t), Some(b)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
@@ -426,52 +896,69 @@ impl Screen {
             let y = h as f32 * 0.42;
             let title = "Tu biblioteca está vacía";
             let tw = b.width(title, 22.0 * s);
-            b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT);
+            b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT_PRIMARY);
             for (k, l) in [
-                "Pulsa «Importar» para traer planos desde Archivos, Drive o Descargas.",
+                "Pulsa «Importar» para traer planos o apuntes desde Archivos o Drive.",
                 "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».",
             ]
             .iter()
             .enumerate()
             {
-                let l = t.fit(l, 15.0 * s, w as f32 - 40.0 * s);
+                let l = t.fit(l, 15.0 * s, w as f32 - 48.0 * s);
                 let lw = t.width(&l, 15.0 * s);
-                t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, DIM);
+                t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, TEXT_SECONDARY);
             }
             return;
         }
-        let pad = 16.0 * s;
-        let top = bar as f32 + 8.0 * s - self.list_scroll as f32;
+        // En tablets anchas centramos la columna de tarjetas para una lectura más limpia.
+        let max_col = (780.0 * s).min(w as f32 - 32.0 * s);
+        let col_x = ((w as f32 - max_col) * 0.5).max(16.0 * s);
+        let top = bar as f32 + 14.0 * s - self.list_scroll as f32;
         let today = days(SystemTime::now());
+
         for (i, e) in self.entries.iter().enumerate() {
             let y0 = top + i as f32 * rh;
-            if y0 + rh < bar as f32 || y0 > h as f32 {
+            let card_h = rh - 10.0 * s;
+            if y0 + card_h < bar as f32 || y0 > h as f32 {
                 continue;
             }
-            // Separador.
-            cv.fill(pad as i32, (y0 + rh - 1.0) as i32, w as i32 - pad as i32, (y0 + rh) as i32, 0x3A3C42);
-            // Icono: hoja con la esquina doblada y la cota.
-            let (ix, iy, iw, ih) = (pad, y0 + 14.0 * s, 36.0 * s, rh - 28.0 * s);
-            cv.fill(ix as i32, iy as i32, (ix + iw) as i32, (iy + ih) as i32, 0xF4F5F7);
-            let f = 10.0 * s;
-            cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], LIST_BG);
-            cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xC9CDD3);
-            let ly = iy + ih * 0.68;
-            cv.fill((ix + 6.0 * s) as i32, ly as i32, (ix + iw - 6.0 * s) as i32, (ly + 2.5 * s) as i32, ORANGE);
-            // «Quitar» a la derecha.
+            // Tarjeta redondeada.
+            fill_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, CARD_BG, 255);
+            stroke_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, (1.0 * s).max(1.0), BORDER, 160);
+
+            // Icono de documento PDF.
+            let (ix, iy, iw, ih) = (col_x + 14.0 * s, y0 + 13.0 * s, 34.0 * s, card_h - 26.0 * s);
+            fill_rrect(&mut cv, ix, iy, iw, ih, 4.0 * s, 0xF4F5F7, 255);
+            let f = 9.0 * s;
+            cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], CARD_BG);
+            cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xCBD5E1);
+            let ly = iy + ih * 0.66;
+            fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, ORANGE, 255);
+
+            // Botón redondeado «Quitar» a la derecha.
             let confirming = self.confirm == Some(i);
             let label = if confirming { "¿Quitar?" } else { "Quitar" };
-            let size = 14.0 * s;
-            let qw = t.width(label, size) + 28.0 * s;
-            let (qx1, qy0) = (w as f32 - pad, y0 + (rh - 40.0 * s) / 2.0);
+            let size = 13.5 * s;
+            let qw = t.width(label, size) + 26.0 * s;
+            let qh = 36.0 * s;
+            let qx1 = col_x + max_col - 14.0 * s;
+            let qy0 = y0 + (card_h - qh) * 0.5;
             let qx0 = qx1 - qw;
-            cv.fill(qx0 as i32, qy0 as i32, qx1 as i32, (qy0 + 40.0 * s) as i32, if confirming { DANGER } else { ROW_HOVER });
-            t.draw(&mut cv, qx0 + 14.0 * s, qy0 + 20.0 * s + size * 0.36, label, size, if confirming { 0xFFFFFF } else { DIM });
-            // Nombre y datos.
+            fill_rrect(&mut cv, qx0, qy0, qw, qh, qh * 0.5, if confirming { DANGER } else { SURFACE_ALT }, 255);
+            t.draw(
+                &mut cv,
+                qx0 + 13.0 * s,
+                qy0 + qh * 0.5 + size * 0.35,
+                label,
+                size,
+                if confirming { 0xFFFFFF } else { TEXT_SECONDARY },
+            );
+
+            // Nombre y metadatos.
             let tx = ix + iw + 16.0 * s;
-            let max = qx0 - tx - 16.0 * s;
-            let name = b.fit(&e.name, 17.0 * s, max);
-            b.draw(&mut cv, tx, y0 + rh * 0.42, &name, 17.0 * s, TEXT);
+            let max_tw = (qx0 - tx - 14.0 * s).max(40.0 * s);
+            let name = b.fit(&e.name, 16.5 * s, max_tw);
+            b.draw(&mut cv, tx, y0 + card_h * 0.43, &name, 16.5 * s, TEXT_PRIMARY);
             let d = days(e.modified);
             let when = if d == today {
                 "hoy".to_string()
@@ -482,8 +969,30 @@ impl Screen {
                 format!("{dd}/{mm}/{yy}")
             };
             let info = format!("{} · {}", size_text(e.size), when);
-            t.draw(&mut cv, tx, y0 + rh * 0.72, &info, 13.0 * s, DIM);
-            self.rows.push((i, [0.0, y0 as f64, w as f64, (y0 + rh) as f64], [qx0 as f64, qy0 as f64, qx1 as f64, (qy0 + 40.0 * s) as f64]));
+            t.draw(&mut cv, tx, y0 + card_h * 0.74, &info, 13.0 * s, TEXT_SECONDARY);
+
+            self.rows.push((
+                i,
+                [col_x as f64, y0 as f64, (col_x + max_col) as f64, (y0 + card_h) as f64],
+                [qx0 as f64, qy0 as f64, qx1 as f64, (qy0 + qh) as f64],
+            ));
+        }
+    }
+
+    fn paint_welcome(&mut self, buf: &mut [u32], w: usize, h: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        let cx = w as f32 / 2.0;
+        let mut y = h as f32 * 0.42;
+        if let Some(b) = self.bold.as_mut() {
+            let tw = b.width("Cota PDF", 28.0 * s);
+            b.draw(&mut cv, cx - tw / 2.0, y, "Cota PDF", 28.0 * s, TEXT_PRIMARY);
+        }
+        y += 42.0 * s;
+        if let Some(t) = self.text.as_mut() {
+            let l = "Abre un plano con «Abrir con» → Cota PDF";
+            let lw = t.width(l, 16.0 * s);
+            t.draw(&mut cv, cx - lw / 2.0, y, l, 16.0 * s, TEXT_SECONDARY);
         }
     }
 
@@ -499,118 +1008,871 @@ impl Screen {
         let size = 14.0 * s;
         let m = t.fit(&msg, size, w as f32 - 48.0 * s);
         let mw = t.width(&m, size);
-        let (x0, y1) = ((w as f32 - mw) / 2.0 - 14.0 * s, h as f32 - 24.0 * s);
-        let y0 = y1 - size - 20.0 * s;
-        cv.fill(x0 as i32, y0 as i32, (x0 + mw + 28.0 * s) as i32, y1 as i32, 0x1F2126);
-        t.draw(&mut cv, x0 + 14.0 * s, y1 - 10.0 * s - size * 0.2, &m, size, TEXT);
+        let pw = mw + 30.0 * s;
+        let ph = size + 20.0 * s;
+        let x0 = (w as f32 - pw) * 0.5;
+        let y0 = h as f32 - ph - 22.0 * s;
+        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, 0x181A20, 235);
+        stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 220);
+        t.draw(&mut cv, x0 + 15.0 * s, y0 + ph * 0.5 + size * 0.35, &m, size, TEXT_PRIMARY);
     }
+
+    // ------------------------------------------------------------------
+    // Barra superior + barra de herramientas estilo GoodNotes
+    // ------------------------------------------------------------------
 
     fn paint_bar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
-        let row = self.row_height_bar() as f32;
+        let top_h = self.top_row_height() as f32;
+        let tool_h = self.tool_row_height() as f32;
+        let wf = w as f32;
         let can_undo = self.viewer.as_ref().is_some_and(|v| v.can_undo());
-        let (ink, pen_color, hl_color) = (self.ink, self.pen_color, self.hl_color);
-        let mut cv = Canvas { px: buf, w, h };
-        cv.fill(0, 0, w as i32, bar as i32, BAR);
-        cv.fill(0, bar as i32 - (1.0 * s).max(1.0) as i32, w as i32, bar as i32, 0x161719);
-        self.buttons.clear();
-        let pad = 12.0 * s;
-        let (bh, size) = (40.0 * s, 15.0 * s);
-        let y0 = (row - bh) / 2.0;
         let info = self.viewer.as_ref().map(|v| (v.current_page(), v.page_count(), v.title().to_string()));
         let has_library = self.library.is_some();
-        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
-        let button = |cv: &mut Canvas, t: &mut Text, x1: f32, label: &str, bg: u32, b: Button, list: &mut Vec<(Button, [f64; 4])>| -> f32 {
-            let one = label.chars().count() == 1;
-            let bw = if one { 44.0 * s } else { t.width(label, size) + 28.0 * s };
-            let x0 = x1 - bw;
-            cv.fill(x0 as i32, y0 as i32, x1 as i32, (y0 + bh) as i32, bg);
-            let ls = if one { 24.0 * s } else { size };
-            let lw = t.width(label, ls);
-            t.draw(cv, x0 + (bw - lw) / 2.0, y0 + bh / 2.0 + ls * 0.36, label, ls, TEXT);
-            list.push((b, [x0 as f64, y0 as f64, x1 as f64, (y0 + bh) as f64]));
-            x0
+        let ink = self.ink;
+        let sidebar_open = self.sidebar_open;
+        let color_open = matches!(self.popover, Some(Popover::Color { .. }));
+        let size_open = matches!(self.popover, Some(Popover::Size));
+        let active_col = self.active_color_u32();
+        let (cur_w, w_min, w_max) = self.active_width_info();
+        let pen_col = self.pen_palette[self.pen_color];
+        let hl_col = self.hl_palette[self.hl_color];
+        let palette = if ink == Ink::Highlighter { self.hl_palette } else { self.pen_palette };
+        let sel_col = if ink == Ink::Highlighter { self.hl_color } else { self.pen_color };
+        let (w_presets, sel_w) = {
+            let (p, i) = self.active_width_presets();
+            (*p, i)
         };
-        let mut x = w as f32 - pad;
+
+        let mut cv = Canvas { px: buf, w, h };
+        self.buttons.clear();
+
+        // Fondo de la fila superior.
+        cv.fill(0, 0, w as i32, top_h.min(bar as f32) as i32, TOP_BAR_BG);
+
+        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
+        let pad = 12.0 * s;
+
         match info {
             Some((page, pages, title)) => {
-                // A la derecha: ‹ «3 / 12» › · Página · Ancho.
-                x = button(&mut cv, t, x, "Ancho", BUTTON, Button::FitWidth, &mut self.buttons) - 8.0 * s;
-                x = button(&mut cv, t, x, "Página", BUTTON, Button::FitPage, &mut self.buttons) - 12.0 * s;
-                x = button(&mut cv, t, x, "›", BUTTON, Button::Next, &mut self.buttons) - 8.0 * s;
-                let p = format!("{} / {}", page + 1, pages);
-                let pw = t.width(&p, size);
-                t.draw(&mut cv, x - pw, y0 + bh / 2.0 + size * 0.36, &p, size, TEXT);
-                x -= pw + 8.0 * s;
-                x = button(&mut cv, t, x, "‹", BUTTON, Button::Prev, &mut self.buttons) - 12.0 * s;
-                // A la izquierda: volver a la biblioteca y el nombre.
+                // === FILA 1: navegación limpia ===
+                let bh = 34.0 * s;
+                let y0 = (top_h - bh) * 0.5;
+                let cy = top_h * 0.5;
+                let compact = wf < 640.0 * s;
+
+                // Izquierda: [‹] Biblioteca + [Icono páginas] + Título.
                 let mut lx = pad;
                 if has_library {
-                    let label = "‹ Biblioteca";
-                    let bw = t.width(label, size) + 28.0 * s;
-                    lx = button(&mut cv, t, pad + bw, label, BUTTON, Button::Back, &mut self.buttons) + bw + 14.0 * s;
+                    let bw = 36.0 * s;
+                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::Back, [lx as f64, y0 as f64, (lx + bw) as f64, (y0 + bh) as f64]));
+                    lx += bw + 8.0 * s;
+                }
+                // Botón barra lateral de páginas.
+                let sb_w = 38.0 * s;
+                fill_rrect(
+                    &mut cv,
+                    lx,
+                    y0,
+                    sb_w,
+                    bh,
+                    9.0 * s,
+                    if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    255,
+                );
+                if sidebar_open {
+                    stroke_rrect(&mut cv, lx, y0, sb_w, bh, 9.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
+                }
+                icon_sidebar(
+                    &mut cv,
+                    lx + sb_w * 0.5,
+                    cy,
+                    s,
+                    if sidebar_open { ACCENT } else { TEXT_PRIMARY },
+                );
+                self.buttons.push((Button::Sidebar, [lx as f64, y0 as f64, (lx + sb_w) as f64, (y0 + bh) as f64]));
+                lx += sb_w + 12.0 * s;
+
+                // Derecha: [Undo] · [FitWidth] [FitPage] · [‹] [ 3 / 12 ] [›]
+                let mut rx = wf - pad;
+                let icon_bw = 36.0 * s;
+
+                // Deshacer.
+                rx -= icon_bw;
+                fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, if can_undo { 255 } else { 130 });
+                icon_undo(&mut cv, rx + icon_bw * 0.5, cy, s, if can_undo { TEXT_PRIMARY } else { TEXT_DISABLED });
+                self.buttons.push((Button::Undo, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                rx -= 8.0 * s;
+
+                // Ajustar al ancho / Ajustar a página.
+                if !compact {
+                    rx -= icon_bw;
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_fit_width(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::FitWidth, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 6.0 * s;
+
+                    rx -= icon_bw;
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_fit_page(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::FitPage, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Selector de página: [‹] [ 3 / 12 ] [›] (tocar la pastilla abre el panel de páginas).
+                let nav_w = 28.0 * s;
+                let p_label = format!("{} / {}", page + 1, pages.max(1));
+                let psz = 13.5 * s;
+                let plw = t.width(&p_label, psz);
+                let pill_w = (plw + 22.0 * s).max(58.0 * s);
+
+                if pages > 1 {
+                    rx -= nav_w;
+                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT, if page + 1 < pages { 255 } else { 110 });
+                    icon_next(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page + 1 < pages { TEXT_PRIMARY } else { TEXT_DISABLED });
+                    self.buttons.push((Button::Next, [rx as f64, y0 as f64, (rx + nav_w) as f64, (y0 + bh) as f64]));
+                    rx -= 4.0 * s;
+                }
+
+                rx -= pill_w;
+                fill_rrect(&mut cv, rx, y0, pill_w, bh, bh * 0.5, if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                if sidebar_open {
+                    stroke_rrect(&mut cv, rx, y0, pill_w, bh, bh * 0.5, (1.2 * s).max(1.0), ACCENT, 255);
+                }
+                t.draw(&mut cv, rx + (pill_w - plw) * 0.5, cy + psz * 0.35, &p_label, psz, TEXT_PRIMARY);
+                self.buttons.push((Button::Sidebar, [rx as f64, y0 as f64, (rx + pill_w) as f64, (y0 + bh) as f64]));
+
+                if pages > 1 {
+                    rx -= 4.0 * s + nav_w;
+                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT, if page > 0 { 255 } else { 110 });
+                    icon_back(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+                    self.buttons.push((Button::Prev, [rx as f64, y0 as f64, (rx + nav_w) as f64, (y0 + bh) as f64]));
+                }
+
+                // Título del documento en el espacio libre entre izquierda y derecha.
+                let title_max = rx - lx - 14.0 * s;
+                if title_max > 48.0 * s {
+                    let tsz = 15.0 * s;
+                    let name = bold.fit(&title, tsz, title_max);
+                    bold.draw(&mut cv, lx, cy + tsz * 0.35, &name, tsz, TEXT_PRIMARY);
+                }
+
+                // === FILA 2: barra de herramientas centrada tipo GoodNotes ===
+                cv.fill(0, top_h as i32, w as i32, bar as i32, TOOL_BAR_BG);
+                cv.fill(0, top_h as i32, w as i32, (top_h + (1.0 * s).max(1.0)) as i32, DIVIDER);
+                cv.fill(0, (bar as f32 - (1.0 * s).max(1.0)) as i32, w as i32, bar as i32, 0x14151A);
+
+                let tcy = top_h + tool_h * 0.5;
+                let tbh = 36.0 * s;
+                let ty0 = tcy - tbh * 0.5;
+
+                // Calculamos el ancho total de la tira centrada para centrarla perfectamente.
+                let tool_btn_w = 42.0 * s;
+                let tool_gap = 6.0 * s;
+                let div_gap = 12.0 * s;
+                let tools_w = 3.0 * tool_btn_w + 2.0 * tool_gap;
+
+                let n_swatches = if compact { 3 } else { 5 };
+                let sw_btn = 32.0 * s;
+                let sw_gap = 4.0 * s;
+                let colors_w = if ink != Ink::Eraser {
+                    n_swatches as f32 * sw_btn + n_swatches as f32 * sw_gap + sw_btn + div_gap * 2.0
                 } else {
-                    cv.fill(pad as i32, (y0 + 8.0 * s) as i32, (pad + 4.0 * s) as i32, (y0 + bh - 8.0 * s) as i32, ACCENT);
-                    lx += 14.0 * s;
-                }
-                let max = x - lx - 8.0 * s;
-                if max > 40.0 * s {
-                    let name = t.fit(&title, size, max);
-                    t.draw(&mut cv, lx, y0 + bh / 2.0 + size * 0.36, &name, size, TEXT);
-                }
-                // Fila del lápiz: herramientas, colores y deshacer.
-                cv.fill(0, row as i32, w as i32, (row + 1.0) as i32, 0x2E3035);
-                let ty0 = row + (bar as f32 - row - bh) / 2.0;
-                let mut tx = pad;
-                for (tool, label) in [(Ink::Pen, "Bolígrafo"), (Ink::Highlighter, "Subrayador"), (Ink::Eraser, "Borrador")] {
-                    let bw = t.width(label, size) + 28.0 * s;
-                    let on = ink == tool;
-                    cv.fill(tx as i32, ty0 as i32, (tx + bw) as i32, (ty0 + bh) as i32, if on { ACCENT } else { BUTTON });
-                    t.draw(&mut cv, tx + 14.0 * s, ty0 + bh / 2.0 + size * 0.36, label, size, TEXT);
-                    self.buttons.push((Button::Tool(tool), [tx as f64, ty0 as f64, (tx + bw) as f64, (ty0 + bh) as f64]));
-                    tx += bw + 8.0 * s;
-                }
-                if ink != Ink::Eraser {
-                    tx += 12.0 * s;
-                    let (colors, sel) = if ink == Ink::Highlighter { (HL_COLORS, hl_color) } else { (PEN_COLORS, pen_color) };
-                    for (k, c) in colors.iter().enumerate() {
-                        let d = bh;
-                        if k == sel {
-                            cv.fill(tx as i32, ty0 as i32, (tx + d) as i32, (ty0 + d) as i32, 0xFFFFFF);
-                        }
-                        let inset = if k == sel { 4.0 * s } else { 6.0 * s };
-                        cv.fill((tx + inset) as i32, (ty0 + inset) as i32, (tx + d - inset) as i32, (ty0 + d - inset) as i32, rgb_u32(*c));
-                        self.buttons.push((Button::Color(k), [tx as f64, ty0 as f64, (tx + d) as f64, (ty0 + d) as f64]));
-                        tx += d + 6.0 * s;
+                    0.0
+                };
+
+                let w_btn = 32.0 * s;
+                let w_gap = 4.0 * s;
+                let size_label = format!("{:.0}", cur_w.round());
+                let ssz = 12.0 * s;
+                let size_pill_w = (t.width(&size_label, ssz) + 18.0 * s).max(36.0 * s);
+                let widths_w = div_gap * 2.0 + 3.0 * w_btn + 2.0 * w_gap + 6.0 * s + size_pill_w;
+
+                let total_w = tools_w + colors_w + widths_w;
+                let mut tx = ((wf - total_w) * 0.5).max(pad);
+
+                // Grupo 1: Bolígrafo, Subrayador, Borrador.
+                for tool in [Ink::Pen, Ink::Highlighter, Ink::Eraser] {
+                    let active = ink == tool;
+                    fill_rrect(
+                        &mut cv,
+                        tx,
+                        ty0,
+                        tool_btn_w,
+                        tbh,
+                        10.0 * s,
+                        if active { ACCENT_SOFT } else { SURFACE_ALT },
+                        if active { 255 } else { 170 },
+                    );
+                    if active {
+                        stroke_rrect(&mut cv, tx, ty0, tool_btn_w, tbh, 10.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
                     }
+                    let icx = tx + tool_btn_w * 0.5;
+                    let col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                    match tool {
+                        Ink::Pen => icon_pen(&mut cv, icx, tcy, s, col, pen_col),
+                        Ink::Highlighter => icon_highlighter(&mut cv, icx, tcy, s, col, hl_col),
+                        Ink::Eraser => icon_eraser(&mut cv, icx, tcy, s, col),
+                    }
+                    self.buttons.push((Button::Tool(tool), [tx as f64, ty0 as f64, (tx + tool_btn_w) as f64, (ty0 + tbh) as f64]));
+                    tx += tool_btn_w + tool_gap;
                 }
-                let label = "Deshacer";
-                let uw = t.width(label, size) + 28.0 * s;
-                let ux0 = w as f32 - pad - uw;
-                cv.fill(ux0 as i32, ty0 as i32, (w as f32 - pad) as i32, (ty0 + bh) as i32, BUTTON);
-                t.draw(&mut cv, ux0 + 14.0 * s, ty0 + bh / 2.0 + size * 0.36, label, size, if can_undo { TEXT } else { 0x6A6D73 });
-                self.buttons.push((Button::Undo, [ux0 as f64, ty0 as f64, (w as f32 - pad) as f64, (ty0 + bh) as f64]));
-                let hint = "El lápiz pinta · la mano desplaza";
-                let hw = t.width(hint, 13.0 * s);
-                if ux0 - tx > hw + 40.0 * s {
-                    t.draw(&mut cv, ux0 - hw - 20.0 * s, ty0 + bh / 2.0 + 13.0 * s * 0.36, hint, 13.0 * s, DIM);
+                tx -= tool_gap;
+
+                // Grupo 2: Colores predeterminados + Rueda HEX (para bolígrafo y subrayador).
+                if ink != Ink::Eraser {
+                    tx += div_gap;
+                    cv.fill(tx as i32, (ty0 + 6.0 * s) as i32, (tx + (1.0 * s).max(1.0)) as i32, (ty0 + tbh - 6.0 * s) as i32, BORDER);
+                    tx += div_gap;
+
+                    for k in 0..n_swatches {
+                        let cx = tx + sw_btn * 0.5;
+                        let selected = k == sel_col;
+                        let r = if selected { 11.5 * s } else { 9.5 * s };
+                        if selected {
+                            stroke_circle(&mut cv, cx, tcy, r + 2.6 * s, (2.0 * s).max(1.5), 0xFFFFFF, 240);
+                        }
+                        fill_circle(&mut cv, cx, tcy, r, palette[k], 255);
+                        // Sutil borde para que colores muy oscuros (negro) destaquen en la barra oscura.
+                        stroke_circle(&mut cv, cx, tcy, r, (1.0 * s).max(1.0), 0xFFFFFF, if selected { 90 } else { 65 });
+                        self.buttons.push((Button::Color(k), [tx as f64, ty0 as f64, (tx + sw_btn) as f64, (ty0 + tbh) as f64]));
+                        tx += sw_btn + sw_gap;
+                    }
+                    // Botón rueda cromática / HEX personalizado.
+                    if color_open {
+                        fill_rrect(&mut cv, tx, ty0 + 2.0 * s, sw_btn, tbh - 4.0 * s, 9.0 * s, ACCENT_SOFT, 255);
+                        stroke_rrect(&mut cv, tx, ty0 + 2.0 * s, sw_btn, tbh - 4.0 * s, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    icon_color_wheel(&mut cv, tx + sw_btn * 0.5, tcy, 10.5 * s);
+                    fill_circle(&mut cv, tx + sw_btn * 0.5, tcy, 4.2 * s, active_col, 255);
+                    self.buttons.push((Button::ColorPicker, [tx as f64, ty0 as f64, (tx + sw_btn) as f64, (ty0 + tbh) as f64]));
+                    tx += sw_btn;
                 }
+
+                // Grupo 3: 3 puntos de grosor rápido + pastilla de deslizador (para las 3 herramientas).
+                tx += div_gap;
+                cv.fill(tx as i32, (ty0 + 6.0 * s) as i32, (tx + (1.0 * s).max(1.0)) as i32, (ty0 + tbh - 6.0 * s) as i32, BORDER);
+                tx += div_gap;
+
+                for k in 0..3 {
+                    let active = k == sel_w;
+                    fill_rrect(
+                        &mut cv,
+                        tx,
+                        ty0 + 2.0 * s,
+                        w_btn,
+                        tbh - 4.0 * s,
+                        9.0 * s,
+                        if active { ACCENT_SOFT } else { SURFACE_ALT },
+                        if active { 255 } else { 140 },
+                    );
+                    if active {
+                        stroke_rrect(&mut cv, tx, ty0 + 2.0 * s, w_btn, tbh - 4.0 * s, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
+                    }
+                    let frac = ((w_presets[k] - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
+                    let dot_r = (3.0 + frac * 6.5) * s;
+                    let cx = tx + w_btn * 0.5;
+                    if ink == Ink::Eraser {
+                        stroke_circle(&mut cv, cx, tcy, dot_r, (1.8 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                    } else {
+                        let dot_col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+                        fill_circle(&mut cv, cx, tcy, dot_r, dot_col, 255);
+                    }
+                    self.buttons.push((Button::Width(k), [tx as f64, ty0 as f64, (tx + w_btn) as f64, (ty0 + tbh) as f64]));
+                    tx += w_btn + w_gap;
+                }
+                tx += 2.0 * s;
+
+                // Pastilla de grosor numérico (abre el deslizador continuo).
+                fill_rrect(
+                    &mut cv,
+                    tx,
+                    ty0 + 3.0 * s,
+                    size_pill_w,
+                    tbh - 6.0 * s,
+                    (tbh - 6.0 * s) * 0.5,
+                    if size_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    255,
+                );
+                if size_open {
+                    stroke_rrect(&mut cv, tx, ty0 + 3.0 * s, size_pill_w, tbh - 6.0 * s, (tbh - 6.0 * s) * 0.5, (1.3 * s).max(1.0), ACCENT, 255);
+                }
+                let slw = t.width(&size_label, ssz);
+                t.draw(&mut cv, tx + (size_pill_w - slw) * 0.5, tcy + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
+                self.buttons.push((Button::WidthPicker, [tx as f64, ty0 as f64, (tx + size_pill_w) as f64, (ty0 + tbh) as f64]));
             }
             None => {
+                // === CABECERA DE LA BIBLIOTECA ===
+                cv.fill(0, (bar as f32 - (1.0 * s).max(1.0)) as i32, w as i32, bar as i32, DIVIDER);
+                let bh = 36.0 * s;
+                let y0 = (top_h - bh) * 0.5;
+                let cy = top_h * 0.5;
                 if has_library {
-                    button(&mut cv, t, x, "Importar", ACCENT, Button::Import, &mut self.buttons);
+                    let label = "+ Importar";
+                    let sz = 14.0 * s;
+                    let lw = bold.width(label, sz);
+                    let bw = lw + 28.0 * s;
+                    let x0 = wf - pad - bw;
+                    fill_rrect(&mut cv, x0, y0, bw, bh, bh * 0.5, ACCENT, 255);
+                    bold.draw(&mut cv, x0 + 14.0 * s, cy + sz * 0.35, label, sz, 0xFFFFFF);
+                    self.buttons.push((Button::Import, [x0 as f64, y0 as f64, (x0 + bw) as f64, (y0 + bh) as f64]));
                 }
-                cv.fill(pad as i32, (y0 + 8.0 * s) as i32, (pad + 4.0 * s) as i32, (y0 + bh - 8.0 * s) as i32, ACCENT);
+                fill_rrect(&mut cv, pad, y0 + 7.0 * s, 4.0 * s, bh - 14.0 * s, 2.0 * s, ACCENT, 255);
                 let title = if has_library { "Biblioteca" } else { "Cota PDF" };
-                bold.draw(&mut cv, pad + 14.0 * s, y0 + bh / 2.0 + 17.0 * s * 0.36, title, 17.0 * s, TEXT);
+                let tsz = 17.5 * s;
+                bold.draw(&mut cv, pad + 14.0 * s, cy + tsz * 0.35, title, tsz, TEXT_PRIMARY);
             }
         }
     }
 
-    /// Un dedo (o el ratón) se apoya, se mueve o se levanta. Devuelve qué
-    /// pidió el usuario y si hay que repintar.
+    // ------------------------------------------------------------------
+    // Popovers flotantes: Selector de color (HSV + HEX) y Grosor
+    // ------------------------------------------------------------------
+
+    fn paint_popover(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        self.popover_rect = None;
+        self.popover_hits.clear();
+        self.sv_rect = None;
+        self.hue_rect = None;
+        self.slider_rect = None;
+        let Some(pop) = self.popover.clone() else { return };
+        let s = self.scale as f32;
+        let wf = w as f32;
+        let hf = h as f32;
+        let active_col = self.active_color_u32();
+        let (cur_w, w_min, w_max) = self.active_width_info();
+        let ink = self.ink;
+        let (presets, sel_w) = {
+            let (p, i) = self.active_width_presets();
+            (*p, i)
+        };
+
+        let mut cv = Canvas { px: buf, w, h };
+        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
+
+        match pop {
+            Popover::Color { hue, sat, val, hex_buf, .. } => {
+                let pw = (324.0 * s).min(wf - 20.0 * s);
+                let pad = 14.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let sv_h = 104.0 * s;
+                let hue_h = 20.0 * s;
+                let swatch_h = 26.0 * s;
+                let hex_row_h = 32.0 * s;
+                let key_h = 30.0 * s;
+                let key_gap = 5.0 * s;
+                let ph = pad
+                    + 24.0 * s // título
+                    + 8.0 * s
+                    + sv_h
+                    + 10.0 * s
+                    + hue_h
+                    + 12.0 * s
+                    + swatch_h
+                    + 12.0 * s
+                    + hex_row_h
+                    + 10.0 * s
+                    + key_h * 2.0
+                    + key_gap
+                    + pad;
+                let px = ((wf - pw) * 0.5).clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
+                let py = (bar as f32 + 8.0 * s).min((hf - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
+
+                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                // Título + botón cerrar.
+                let mut y = py + pad;
+                let title = if ink == Ink::Highlighter { "Color de subrayador" } else { "Color de bolígrafo" };
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 24.0 * s + 8.0 * s;
+
+                // Cuadrado SV (saturación × brillo).
+                let sx = px + pad;
+                draw_sv_square(&mut cv, sx, y, inner_w, sv_h, hue);
+                stroke_rrect(&mut cv, sx, y, inner_w, sv_h, 4.0 * s, (1.0 * s).max(1.0), BORDER, 220);
+                let hx = sx + sat.clamp(0.0, 1.0) * inner_w;
+                let hy = y + (1.0 - val.clamp(0.0, 1.0)) * sv_h;
+                stroke_circle(&mut cv, hx, hy, 7.5 * s, (2.2 * s).max(1.5), 0xFFFFFF, 255);
+                stroke_circle(&mut cv, hx, hy, 9.0 * s, (1.0 * s).max(1.0), 0x000000, 160);
+                self.sv_rect = Some([sx as f64, y as f64, (sx + inner_w) as f64, (y + sv_h) as f64]);
+                y += sv_h + 10.0 * s;
+
+                // Barra de tono (Hue).
+                draw_hue_bar(&mut cv, sx, y, inner_w, hue_h);
+                stroke_rrect(&mut cv, sx, y, inner_w, hue_h, 4.0 * s, (1.0 * s).max(1.0), BORDER, 200);
+                let hkx = sx + (hue.rem_euclid(360.0) / 360.0) * inner_w;
+                fill_circle(&mut cv, hkx, y + hue_h * 0.5, 9.5 * s, hsv_to_u32(hue, 1.0, 1.0), 255);
+                stroke_circle(&mut cv, hkx, y + hue_h * 0.5, 9.5 * s, (2.4 * s).max(1.6), 0xFFFFFF, 255);
+                self.hue_rect = Some([sx as f64, y as f64, (sx + inner_w) as f64, (y + hue_h) as f64]);
+                y += hue_h + 12.0 * s;
+
+                // Fila de 10 muestras rápidas predeterminadas.
+                let extras = if ink == Ink::Highlighter { &EXTRA_HL_SWATCHES } else { &EXTRA_PEN_SWATCHES };
+                let cell = inner_w / extras.len() as f32;
+                let r = (cell * 0.36).min(10.5 * s);
+                for (k, &col) in extras.iter().enumerate() {
+                    let cx = sx + (k as f32 + 0.5) * cell;
+                    let cy = y + swatch_h * 0.5;
+                    fill_circle(&mut cv, cx, cy, r, col, 255);
+                    if col == active_col {
+                        stroke_circle(&mut cv, cx, cy, r + 2.2 * s, (1.8 * s).max(1.2), 0xFFFFFF, 255);
+                    } else {
+                        stroke_circle(&mut cv, cx, cy, r, (1.0 * s).max(1.0), 0xFFFFFF, 55);
+                    }
+                    self.popover_hits.push((
+                        PopHit::PresetColor(col),
+                        [(sx + k as f32 * cell) as f64, y as f64, (sx + (k as f32 + 1.0) * cell) as f64, (y + swatch_h) as f64],
+                    ));
+                }
+                y += swatch_h + 12.0 * s;
+
+                // Fila del código HEX: [vista previa] [#RRGGBB] [Borrar] [⌫]
+                fill_rrect(&mut cv, sx, y, 36.0 * s, hex_row_h, 8.0 * s, active_col, 255);
+                stroke_rrect(&mut cv, sx, y, 36.0 * s, hex_row_h, 8.0 * s, (1.2 * s).max(1.0), 0xFFFFFF, 110);
+
+                let bk_w = 42.0 * s;
+                let clr_w = 42.0 * s;
+                let fld_x = sx + 44.0 * s;
+                let fld_w = (inner_w - 44.0 * s - bk_w - clr_w - 12.0 * s).max(70.0 * s);
+                fill_rrect(&mut cv, fld_x, y, fld_w, hex_row_h, 8.0 * s, TOP_BAR_BG, 255);
+                let valid = parse_hex(&hex_buf).is_some();
+                stroke_rrect(
+                    &mut cv,
+                    fld_x,
+                    y,
+                    fld_w,
+                    hex_row_h,
+                    8.0 * s,
+                    (1.3 * s).max(1.0),
+                    if valid { ACCENT } else { DANGER },
+                    220,
+                );
+                let hlabel = format!("#{hex_buf}");
+                let hsz = 15.0 * s;
+                bold.draw(&mut cv, fld_x + 12.0 * s, y + hex_row_h * 0.5 + hsz * 0.35, &hlabel, hsz, TEXT_PRIMARY);
+
+                let clr_x = fld_x + fld_w + 6.0 * s;
+                fill_rrect(&mut cv, clr_x, y, clr_w, hex_row_h, 8.0 * s, SURFACE_ALT, 255);
+                let clw = t.width("C", 13.5 * s);
+                t.draw(&mut cv, clr_x + (clr_w - clw) * 0.5, y + hex_row_h * 0.5 + 13.5 * s * 0.35, "C", 13.5 * s, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::HexClear, [clr_x as f64, y as f64, (clr_x + clr_w) as f64, (y + hex_row_h) as f64]));
+
+                let bk_x = clr_x + clr_w + 6.0 * s;
+                fill_rrect(&mut cv, bk_x, y, bk_w, hex_row_h, 8.0 * s, SURFACE_ALT, 255);
+                let blw = t.width("←", 15.0 * s);
+                t.draw(&mut cv, bk_x + (bk_w - blw) * 0.5, y + hex_row_h * 0.5 + 15.0 * s * 0.35, "←", 15.0 * s, TEXT_PRIMARY);
+                self.popover_hits.push((PopHit::HexBackspace, [bk_x as f64, y as f64, (bk_x + bk_w) as f64, (y + hex_row_h) as f64]));
+                y += hex_row_h + 10.0 * s;
+
+                // Teclado táctil HEX (2 filas × 8 teclas: 0-7 y 8-F) — funciona
+                // nativamente en Android y escritorio sin teclado del sistema.
+                const ROWS: [[char; 8]; 2] = [
+                    ['0', '1', '2', '3', '4', '5', '6', '7'],
+                    ['8', '9', 'A', 'B', 'C', 'D', 'E', 'F'],
+                ];
+                let kw = (inner_w - 7.0 * key_gap) / 8.0;
+                let ksz = 14.0 * s;
+                for (ri, row) in ROWS.iter().enumerate() {
+                    let ky = y + ri as f32 * (key_h + key_gap);
+                    for (ci, &ch) in row.iter().enumerate() {
+                        let kx = sx + ci as f32 * (kw + key_gap);
+                        fill_rrect(&mut cv, kx, ky, kw, key_h, 7.0 * s, SURFACE_ALT, 255);
+                        let mut tmp = [0u8; 4];
+                        let s_ch = ch.encode_utf8(&mut tmp);
+                        let lw = bold.width(s_ch, ksz);
+                        bold.draw(&mut cv, kx + (kw - lw) * 0.5, ky + key_h * 0.5 + ksz * 0.35, s_ch, ksz, TEXT_PRIMARY);
+                        self.popover_hits.push((
+                            PopHit::HexDigit(ch),
+                            [kx as f64, ky as f64, (kx + kw) as f64, (ky + key_h) as f64],
+                        ));
+                    }
+                }
+            }
+            Popover::Size => {
+                let pw = (296.0 * s).min(wf - 20.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let preview_h = 54.0 * s;
+                let slider_h = 28.0 * s;
+                let presets_h = 34.0 * s;
+                let ph = pad + 24.0 * s + 10.0 * s + preview_h + 12.0 * s + slider_h + 12.0 * s + presets_h + pad;
+                let px = ((wf - pw) * 0.5).clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
+                let py = (bar as f32 + 8.0 * s).min((hf - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
+
+                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let title = match ink {
+                    Ink::Pen => "Grosor del bolígrafo",
+                    Ink::Highlighter => "Grosor del subrayador",
+                    Ink::Eraser => "Grosor del borrador",
+                };
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
+                let val_txt = format!("{:.1} px", cur_w);
+                let vsz = 13.5 * s;
+                let vw = t.width(&val_txt, vsz);
+                t.draw(&mut cv, px + pw - pad - 34.0 * s - vw, y + 16.0 * s, &val_txt, vsz, ACCENT);
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 24.0 * s + 10.0 * s;
+
+                // Caja de vista previa en vivo.
+                let sx = px + pad;
+                fill_rrect(&mut cv, sx, y, inner_w, preview_h, 10.0 * s, 0xF8FAFC, 255);
+                let pcy = y + preview_h * 0.5;
+                if ink == Ink::Eraser {
+                    let er = (cur_w as f32 * 0.5 * s).min(preview_h * 0.44);
+                    // Líneas de muestra que borra + aro del borrador.
+                    draw_line(&mut cv, sx + 20.0 * s, pcy - 6.0 * s, sx + inner_w - 20.0 * s, pcy - 6.0 * s, 2.0 * s, 0xCBD5E1, 255);
+                    draw_line(&mut cv, sx + 20.0 * s, pcy + 6.0 * s, sx + inner_w - 20.0 * s, pcy + 6.0 * s, 2.0 * s, 0xCBD5E1, 255);
+                    fill_circle(&mut cv, sx + inner_w * 0.5, pcy, er, 0xFFFFFF, 220);
+                    stroke_circle(&mut cv, sx + inner_w * 0.5, pcy, er, (2.0 * s).max(1.5), ACCENT, 255);
+                } else {
+                    let thick = (cur_w as f32 * s).min(preview_h * 0.75);
+                    let a = if ink == Ink::Highlighter { 165 } else { 255 };
+                    draw_line(&mut cv, sx + 28.0 * s, pcy, sx + inner_w - 28.0 * s, pcy, thick, active_col, a);
+                }
+                y += preview_h + 12.0 * s;
+
+                // Deslizador continuo.
+                let track_h = 6.0 * s;
+                let ty = y + (slider_h - track_h) * 0.5;
+                let frac = ((cur_w - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
+                fill_rrect(&mut cv, sx, ty, inner_w, track_h, track_h * 0.5, SURFACE_ALT, 255);
+                fill_rrect(&mut cv, sx, ty, (inner_w * frac).max(track_h), track_h, track_h * 0.5, ACCENT, 255);
+                let kx = sx + frac * inner_w;
+                fill_circle(&mut cv, kx, y + slider_h * 0.5, 11.0 * s, 0xFFFFFF, 255);
+                stroke_circle(&mut cv, kx, y + slider_h * 0.5, 11.0 * s, (2.0 * s).max(1.5), ACCENT, 255);
+                self.slider_rect = Some([sx as f64, y as f64, (sx + inner_w) as f64, (y + slider_h) as f64]);
+                y += slider_h + 12.0 * s;
+
+                // 3 accesos rápidos (Fino / Medio / Grueso).
+                let gap = 8.0 * s;
+                let bw = (inner_w - 2.0 * gap) / 3.0;
+                let names = ["Fino", "Medio", "Grueso"];
+                for k in 0..3 {
+                    let bx = sx + k as f32 * (bw + gap);
+                    let active = k == sel_w;
+                    fill_rrect(&mut cv, bx, y, bw, presets_h, 9.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                    if active {
+                        stroke_rrect(&mut cv, bx, y, bw, presets_h, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
+                    }
+                    let txt = format!("{} ({:.0})", names[k], presets[k].round());
+                    let sz = 12.0 * s;
+                    let lw = t.width(&txt, sz);
+                    t.draw(&mut cv, bx + (bw - lw) * 0.5, y + presets_h * 0.5 + sz * 0.35, &txt, sz, TEXT_PRIMARY);
+                    self.popover_hits.push((PopHit::SizePreset(k), [bx as f64, y as f64, (bx + bw) as f64, (y + presets_h) as f64]));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Entrada: toques, lápiz, popovers y panel lateral
+    // ------------------------------------------------------------------
+
+    fn update_popover_drag(&mut self, ctrl: DragControl, x: f64, y: f64) {
+        match ctrl {
+            DragControl::Sv(_) => {
+                if let (Some(r), Some(Popover::Color { hue, sat, val, hex_buf, hex_fresh })) =
+                    (self.sv_rect, self.popover.as_mut())
+                {
+                    let s = ((x - r[0]) / (r[2] - r[0]).max(1.0)).clamp(0.0, 1.0) as f32;
+                    let v = (1.0 - (y - r[1]) / (r[3] - r[1]).max(1.0)).clamp(0.0, 1.0) as f32;
+                    *sat = s;
+                    *val = v;
+                    let col = hsv_to_u32(*hue, s, v);
+                    *hex_buf = format_hex(col);
+                    *hex_fresh = true;
+                    self.set_active_color_u32(col);
+                }
+            }
+            DragControl::Hue(_) => {
+                if let (Some(r), Some(Popover::Color { hue, sat, val, hex_buf, hex_fresh })) =
+                    (self.hue_rect, self.popover.as_mut())
+                {
+                    let h = (((x - r[0]) / (r[2] - r[0]).max(1.0)).clamp(0.0, 0.9999) * 360.0) as f32;
+                    *hue = h;
+                    let col = hsv_to_u32(h, *sat, *val);
+                    *hex_buf = format_hex(col);
+                    *hex_fresh = true;
+                    self.set_active_color_u32(col);
+                }
+            }
+            DragControl::SizeSlider(_) => {
+                if let Some(r) = self.slider_rect {
+                    let frac = ((x - r[0]) / (r[2] - r[0]).max(1.0)).clamp(0.0, 1.0);
+                    let (_, w_min, w_max) = self.active_width_info();
+                    let w = w_min + frac * (w_max - w_min);
+                    self.set_active_width((w * 10.0).round() / 10.0);
+                }
+            }
+        }
+    }
+
+    /// Intenta consumir un evento táctil o de lápiz en el popover abierto.
+    /// Devuelve `Some(redraw)` si el popover consumió el evento.
+    fn handle_popover(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> Option<bool> {
+        if self.popover.is_none() {
+            return None;
+        }
+        // Si hay un deslizador arrastrándose, lo seguimos hasta soltar.
+        if let Some(ctrl) = self.drag_control {
+            let matches_id = match ctrl {
+                DragControl::Sv(i) | DragControl::Hue(i) | DragControl::SizeSlider(i) => i == id,
+            };
+            if matches_id {
+                match phase {
+                    TouchPhase::Moved => {
+                        self.update_popover_drag(ctrl, x, y);
+                        return Some(true);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        self.drag_control = None;
+                        return Some(true);
+                    }
+                    TouchPhase::Started => {}
+                }
+            }
+        }
+        let rect = self.popover_rect?;
+        let inside = x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3];
+        if !inside {
+            if phase == TouchPhase::Started {
+                // Tocar fuera del popover lo cierra (si tocó la barra, la barra aún puede actuar).
+                self.popover = None;
+                self.drag_control = None;
+                if y < self.bar_height() {
+                    return None;
+                }
+                return Some(true);
+            }
+            return None;
+        }
+        if phase == TouchPhase::Started {
+            if let Some(r) = self.sv_rect {
+                if x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] {
+                    let c = DragControl::Sv(id);
+                    self.drag_control = Some(c);
+                    self.update_popover_drag(c, x, y);
+                    return Some(true);
+                }
+            }
+            if let Some(r) = self.hue_rect {
+                if x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] {
+                    let c = DragControl::Hue(id);
+                    self.drag_control = Some(c);
+                    self.update_popover_drag(c, x, y);
+                    return Some(true);
+                }
+            }
+            if let Some(r) = self.slider_rect {
+                if x >= r[0] - 12.0 && x <= r[2] + 12.0 && y >= r[1] - 8.0 && y <= r[3] + 8.0 {
+                    let c = DragControl::SizeSlider(id);
+                    self.drag_control = Some(c);
+                    self.update_popover_drag(c, x, y);
+                    return Some(true);
+                }
+            }
+            let hit = self
+                .popover_hits
+                .iter()
+                .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                .map(|h| h.0);
+            if let Some(h) = hit {
+                self.apply_pop_hit(h);
+                return Some(true);
+            }
+        }
+        Some(true)
+    }
+
+    fn apply_pop_hit(&mut self, h: PopHit) {
+        match h {
+            PopHit::Close => {
+                self.popover = None;
+                self.drag_control = None;
+            }
+            PopHit::PresetColor(col) => {
+                self.set_active_color_u32(col);
+                if let Some(Popover::Color { hue, sat, val, hex_buf, hex_fresh }) = self.popover.as_mut() {
+                    let (hh, ss, vv) = u32_to_hsv(col);
+                    *hue = hh;
+                    *sat = ss;
+                    *val = vv;
+                    *hex_buf = format_hex(col);
+                    *hex_fresh = true;
+                }
+            }
+            PopHit::HexDigit(ch) => self.push_hex_char(ch),
+            PopHit::HexBackspace => self.backspace_hex(),
+            PopHit::HexClear => {
+                if let Some(Popover::Color { hex_buf, hex_fresh, .. }) = self.popover.as_mut() {
+                    hex_buf.clear();
+                    *hex_fresh = false;
+                }
+            }
+            PopHit::SizePreset(k) => match self.ink {
+                Ink::Pen => self.pen_width_idx = k.min(2),
+                Ink::Highlighter => self.hl_width_idx = k.min(2),
+                Ink::Eraser => self.eraser_width_idx = k.min(2),
+            },
+        }
+    }
+
+    /// Añade un dígito hexadecimal al selector de color abierto (también desde teclado en PC).
+    pub fn push_hex_char(&mut self, ch: char) {
+        let up = ch.to_ascii_uppercase();
+        if !up.is_ascii_hexdigit() {
+            return;
+        }
+        let parsed = if let Some(Popover::Color { hex_buf, hex_fresh, .. }) = self.popover.as_mut() {
+            if *hex_fresh {
+                hex_buf.clear();
+                *hex_fresh = false;
+            }
+            if hex_buf.len() < 6 {
+                hex_buf.push(up);
+            }
+            parse_hex(hex_buf)
+        } else {
+            return;
+        };
+        if let Some(col) = parsed {
+            self.set_active_color_u32(col);
+            if let Some(Popover::Color { hue, sat, val, .. }) = self.popover.as_mut() {
+                let (h, s, v) = u32_to_hsv(col);
+                *hue = h;
+                *sat = s;
+                *val = v;
+            }
+        }
+    }
+
+    /// Borra el último carácter del campo HEX abierto.
+    pub fn backspace_hex(&mut self) {
+        let parsed = if let Some(Popover::Color { hex_buf, hex_fresh, .. }) = self.popover.as_mut() {
+            *hex_fresh = false;
+            hex_buf.pop();
+            parse_hex(hex_buf)
+        } else {
+            return;
+        };
+        if let Some(col) = parsed {
+            self.set_active_color_u32(col);
+            if let Some(Popover::Color { hue, sat, val, .. }) = self.popover.as_mut() {
+                let (h, s, v) = u32_to_hsv(col);
+                *hue = h;
+                *sat = s;
+                *val = v;
+            }
+        }
+    }
+
+    /// Intenta consumir un toque en el panel lateral izquierdo de páginas.
+    fn handle_sidebar(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64, t: f64) -> Option<bool> {
+        if !self.sidebar_open || self.viewer.is_none() {
+            return None;
+        }
+        let bar = self.bar_height();
+        // Si ya estamos arrastrando la lista lateral con este dedo, lo seguimos.
+        if let Some(drag) = self.sidebar_drag.as_mut() {
+            if drag.id == id {
+                match phase {
+                    TouchPhase::Moved => {
+                        let dy = drag.last_y - y;
+                        let dt = (t - drag.last_t).max(0.001);
+                        if (y - drag.start_y).abs() > 8.0 * self.scale {
+                            drag.moved = true;
+                        }
+                        if drag.moved {
+                            self.sidebar_scroll = (self.sidebar_scroll + dy).clamp(0.0, self.sidebar_max_scroll);
+                            drag.vy = drag.vy * 0.4 + (dy / dt) * 0.6;
+                        }
+                        drag.last_y = y;
+                        drag.last_t = t;
+                        return Some(true);
+                    }
+                    TouchPhase::Ended => {
+                        let moved = drag.moved;
+                        let vy = drag.vy;
+                        self.sidebar_drag = None;
+                        if moved {
+                            if vy.abs() > 120.0 * self.scale {
+                                self.sidebar_fling = Some(Fling::new(0.0, vy, t));
+                            }
+                        } else if let Some((page, _)) = self
+                            .sidebar_thumbs
+                            .iter()
+                            .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                            .copied()
+                        {
+                            if let Some(v) = self.viewer.as_mut() {
+                                v.goto_page(page);
+                            }
+                            self.sidebar_last_page = Some(page);
+                            self.show_page_toast();
+                        }
+                        return Some(true);
+                    }
+                    TouchPhase::Cancelled => {
+                        self.sidebar_drag = None;
+                        return Some(true);
+                    }
+                    TouchPhase::Started => {}
+                }
+            }
+        }
+
+        if y < bar || x >= self.sidebar_width {
+            return None;
+        }
+        if phase == TouchPhase::Started {
+            self.sidebar_fling = None;
+            if let Some(cr) = self.sidebar_close_rect {
+                if x >= cr[0] - 6.0 && x <= cr[2] + 6.0 && y >= cr[1] - 6.0 && y <= cr[3] + 6.0 {
+                    self.set_sidebar_open(false);
+                    return Some(true);
+                }
+            }
+            self.sidebar_drag = Some(SidebarDrag {
+                id,
+                start_y: y,
+                last_y: y,
+                last_t: t,
+                vy: 0.0,
+                moved: false,
+            });
+            return Some(true);
+        }
+        Some(false)
+    }
+
+    /// Un dedo (o el ratón) se apoya, se mueve o se levanta.
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> (Option<Action>, bool) {
         let t = self.now();
+        if let Some(r) = self.handle_popover(id, phase, x, y) {
+            return (None, r);
+        }
+        if let Some(r) = self.handle_sidebar(id, phase, x, y, t) {
+            return (None, r);
+        }
         let bar = self.bar_height();
         let events = match phase {
             TouchPhase::Started => {
@@ -645,8 +1907,7 @@ impl Screen {
         (action, any)
     }
 
-    /// El lápiz se acerca a la pantalla (sin tocarla): desde ahora la palma
-    /// no mueve nada.
+    /// El lápiz se acerca a la pantalla (sin tocarla): la palma no mueve nada.
     pub fn pen_near(&mut self) {
         self.pen_until = self.now() + 0.6;
         if self.gestures.active() {
@@ -654,14 +1915,18 @@ impl Screen {
         }
     }
 
-    /// El lápiz toca, se mueve o se levanta (`eraser`: la goma o el botón
-    /// del lápiz). Con un documento, pinta con la herramienta elegida; en la
-    /// biblioteca hace de dedo.
+    /// El lápiz toca, se mueve o se levanta (`eraser`: la goma o el botón del lápiz).
     pub fn pen(&mut self, phase: TouchPhase, x: f64, y: f64, eraser: bool) -> (Option<Action>, bool) {
         let t = self.now();
         self.pen_until = t + 0.6;
         if self.viewer.is_none() {
             return self.touch(PEN_ID, phase, x, y);
+        }
+        if let Some(r) = self.handle_popover(PEN_ID, phase, x, y) {
+            return (None, r);
+        }
+        if let Some(r) = self.handle_sidebar(PEN_ID, phase, x, y, t) {
+            return (None, r);
         }
         let top = self.bar_height();
         match phase {
@@ -678,24 +1943,29 @@ impl Screen {
                 let tool = if eraser { Ink::Eraser } else { self.ink };
                 self.stroke = Some((tool, vec![(x, y - top)]));
                 if tool == Ink::Eraser {
+                    self.eraser_pos = Some((x, y));
                     self.erase(x, y - top);
+                } else {
+                    self.eraser_pos = None;
                 }
                 (None, true)
             }
             TouchPhase::Moved => {
-                let (x, y) = (x, y - top);
+                let (vx, vy) = (x, y - top);
                 let Some((tool, pts)) = self.stroke.as_mut() else { return (None, false) };
                 let tool = *tool;
-                if pts.last().is_some_and(|&(lx, ly)| (x - lx).hypot(y - ly) < 0.8) {
+                if pts.last().is_some_and(|&(lx, ly)| (vx - lx).hypot(vy - ly) < 0.8) {
                     return (None, false);
                 }
-                pts.push((x, y));
+                pts.push((vx, vy));
                 if tool == Ink::Eraser {
-                    self.erase(x, y);
+                    self.eraser_pos = Some((x, y));
+                    self.erase(vx, vy);
                 }
                 (None, true)
             }
             TouchPhase::Ended => {
+                self.eraser_pos = None;
                 if let Some((_, pts)) = self.stroke.as_mut() {
                     pts.push((x, y - top));
                 }
@@ -703,6 +1973,7 @@ impl Screen {
                 (None, true)
             }
             TouchPhase::Cancelled => {
+                self.eraser_pos = None;
                 self.stroke = None;
                 (None, true)
             }
@@ -711,7 +1982,7 @@ impl Screen {
 
     /// Borra el trazo de tinta que toca el borrador en (x, y) de la vista.
     fn erase(&mut self, x: f64, y: f64) {
-        let r = 10.0 * self.scale;
+        let r = self.eraser_radius_px();
         let Some(v) = self.viewer.as_mut() else { return };
         if let Some((page, id)) = v.ink_at(x, y, r) {
             if let Err(e) = v.delete_annot(page, id) {
@@ -728,7 +1999,6 @@ impl Screen {
         }
         let (px, rgb) = self.stroke_style(tool);
         let Some(v) = self.viewer.as_mut() else { return };
-        // La hoja: la del primer punto que cae en una (se puede empezar fuera).
         let Some(page) = pts.iter().find_map(|&(x, y)| v.page_point(x, y).map(|h| h.0)) else { return };
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
         if pp.is_empty() {
@@ -740,17 +2010,29 @@ impl Screen {
         }
     }
 
-    /// Rueda del ratón (escritorio): zoom en el punto, o desplazar la lista.
+    /// Rueda del ratón (escritorio): desplaza el panel lateral, hace zoom o desplaza la biblioteca.
     pub fn wheel(&mut self, dy: f64, x: f64, y: f64) {
         let bar = self.bar_height();
+        if self.sidebar_open && y >= bar && x < self.sidebar_width {
+            self.sidebar_scroll = (self.sidebar_scroll - dy).clamp(0.0, self.sidebar_max_scroll);
+            return;
+        }
         match self.viewer.as_mut() {
             Some(v) => v.zoom_at(1.0015f64.powf(dy), x, y - bar),
             None => self.list_scroll = (self.list_scroll - dy).clamp(0.0, self.list_max_scroll()),
         }
     }
 
-    /// La tecla Atrás: cierra el documento. Devuelve si la usó.
+    /// La tecla Atrás: cierra popover, panel lateral, confirmación o documento.
     pub fn back(&mut self) -> bool {
+        if self.popover.take().is_some() {
+            self.drag_control = None;
+            return true;
+        }
+        if self.sidebar_open {
+            self.set_sidebar_open(false);
+            return true;
+        }
         if self.confirm.take().is_some() {
             return true;
         }
@@ -767,7 +2049,11 @@ impl Screen {
                 Gesture::Tap { x, y } | Gesture::DoubleTap { x, y } => {
                     let y = y + bar;
                     self.message = None;
-                    let hit = self.rows.iter().find(|(_, r, _)| y >= r[1] && y < r[3]).copied();
+                    let hit = self
+                        .rows
+                        .iter()
+                        .find(|(_, r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                        .copied();
                     let Some((i, _, q)) = hit else {
                         self.confirm = None;
                         return None;
@@ -787,8 +2073,12 @@ impl Screen {
             }
             return None;
         };
+        let mut show_toast = false;
         match g {
-            Gesture::Pan { dx, dy } => v.scroll_by(dx, dy),
+            Gesture::Pan { dx, dy } => {
+                v.scroll_by(dx, dy);
+                show_toast = true;
+            }
             Gesture::Zoom { factor, cx, cy } => {
                 v.zoom_at(factor, cx, cy);
                 self.zoomed = true;
@@ -802,10 +2092,16 @@ impl Screen {
                     self.zoomed = true;
                 }
             }
-            Gesture::Fling { vx, vy } => self.fling = Some(Fling::new(vx, vy, t)),
+            Gesture::Fling { vx, vy } => {
+                self.fling = Some(Fling::new(vx, vy, t));
+                show_toast = true;
+            }
             Gesture::Tap { .. } | Gesture::LongPress { .. } => {
                 self.message = None;
             }
+        }
+        if show_toast {
+            self.show_page_toast();
         }
         None
     }
@@ -819,26 +2115,110 @@ impl Screen {
             return None;
         }
         match b {
+            Button::Sidebar => {
+                self.popover = None;
+                self.set_sidebar_open(!self.sidebar_open);
+                return None;
+            }
             Button::Tool(t) => {
-                self.ink = t;
+                if self.ink == t {
+                    // Volver a pulsar la herramienta activa abre/cierra su selector de grosor.
+                    if matches!(self.popover, Some(Popover::Size)) {
+                        self.popover = None;
+                    } else {
+                        self.open_size_picker();
+                    }
+                } else {
+                    self.ink = t;
+                    if t == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
+                        self.popover = None;
+                    } else if let Some(Popover::Color { .. }) = self.popover {
+                        self.open_color_picker();
+                    }
+                }
                 return None;
             }
             Button::Color(k) => {
-                if self.ink == Ink::Highlighter {
+                let already = if self.ink == Ink::Highlighter {
+                    let same = self.hl_color == k;
                     self.hl_color = k;
+                    same
                 } else {
+                    let same = self.pen_color == k;
                     self.pen_color = k;
+                    same
+                };
+                if already {
+                    if matches!(self.popover, Some(Popover::Color { .. })) {
+                        self.popover = None;
+                    } else {
+                        self.open_color_picker();
+                    }
+                } else if matches!(self.popover, Some(Popover::Color { .. })) {
+                    self.open_color_picker();
+                } else {
+                    self.popover = None;
+                }
+                return None;
+            }
+            Button::ColorPicker => {
+                if matches!(self.popover, Some(Popover::Color { .. })) {
+                    self.popover = None;
+                } else {
+                    self.open_color_picker();
+                }
+                return None;
+            }
+            Button::Width(k) => {
+                let already = match self.ink {
+                    Ink::Pen => {
+                        let s = self.pen_width_idx == k;
+                        self.pen_width_idx = k;
+                        s
+                    }
+                    Ink::Highlighter => {
+                        let s = self.hl_width_idx == k;
+                        self.hl_width_idx = k;
+                        s
+                    }
+                    Ink::Eraser => {
+                        let s = self.eraser_width_idx == k;
+                        self.eraser_width_idx = k;
+                        s
+                    }
+                };
+                if already {
+                    if matches!(self.popover, Some(Popover::Size)) {
+                        self.popover = None;
+                    } else {
+                        self.open_size_picker();
+                    }
+                } else if !matches!(self.popover, Some(Popover::Size)) {
+                    self.popover = None;
+                }
+                return None;
+            }
+            Button::WidthPicker => {
+                if matches!(self.popover, Some(Popover::Size)) {
+                    self.popover = None;
+                } else {
+                    self.open_size_picker();
                 }
                 return None;
             }
             _ => {}
         }
+        self.popover = None;
         let v = self.viewer.as_mut()?;
         match b {
-            Button::Prev => v.goto_page(v.current_page().saturating_sub(1)),
+            Button::Prev => {
+                v.goto_page(v.current_page().saturating_sub(1));
+                self.show_page_toast();
+            }
             Button::Next => {
                 let n = v.page_count();
                 v.goto_page((v.current_page() + 1).min(n.saturating_sub(1)));
+                self.show_page_toast();
             }
             Button::FitPage => {
                 v.fit_page();
@@ -855,12 +2235,12 @@ impl Screen {
                     }
                 }
             }
-            Button::Back | Button::Import | Button::Tool(_) | Button::Color(_) => {}
+            _ => {}
         }
         None
     }
 
-    /// Avanza el deslizamiento y la pulsación larga. Devuelve si hay que repintar.
+    /// Avanza el deslizamiento (documento y panel lateral) y la pulsación larga.
     pub fn tick(&mut self) -> bool {
         let t = self.now();
         let mut again = false;
@@ -868,7 +2248,10 @@ impl Screen {
             match f.step(t) {
                 Some((dx, dy)) => {
                     match self.viewer.as_mut() {
-                        Some(v) => v.scroll_by(dx, dy),
+                        Some(v) => {
+                            v.scroll_by(dx, dy);
+                            self.show_page_toast();
+                        }
                         None => {
                             let max = self.list_max_scroll();
                             self.list_scroll = (self.list_scroll + dy).clamp(0.0, max);
@@ -877,6 +2260,15 @@ impl Screen {
                     again = true;
                 }
                 None => self.fling = None,
+            }
+        }
+        if let Some(f) = self.sidebar_fling.as_mut() {
+            match f.step(t) {
+                Some((_, dy)) => {
+                    self.sidebar_scroll = (self.sidebar_scroll + dy).clamp(0.0, self.sidebar_max_scroll);
+                    again = true;
+                }
+                None => self.sidebar_fling = None,
             }
         }
         if let Some(g) = self.gestures.poll(t) {
@@ -889,6 +2281,7 @@ impl Screen {
     /// La ventana cambió de tamaño.
     pub fn resized(&mut self, w: u32, h: u32) {
         let bar = self.bar_height() as u32;
+        self.width = w as f64;
         self.height = h as f64;
         if let Some(v) = self.viewer.as_mut() {
             v.resize(w, h.saturating_sub(bar));
@@ -970,8 +2363,6 @@ impl App {
         self.screen.open(p, notify);
     }
 
-    /// Lo que llega del sistema: documentos importados o abiertos desde
-    /// otra app, y si sigue copiando.
     fn poll_platform(&mut self) -> bool {
         let mut changed = false;
         while let Some(r) = self.platform.take() {
@@ -1024,8 +2415,6 @@ impl App {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
-        // En Android la ventana se pierde al salir de la app y se crea de
-        // nuevo al volver; el documento sigue abierto.
         if self.window.is_none() {
             let attrs = Window::default_attributes().with_title("Cota PDF");
             let window = match el.create_window(attrs) {
@@ -1046,7 +2435,6 @@ impl ApplicationHandler<Wake> for App {
         if let Some(p) = self.to_open.take() {
             self.open(&p);
         }
-        // Al volver del selector de archivos o desde otra app.
         self.poll_platform();
         self.screen.refresh_library();
         self.redraw();
@@ -1094,9 +2482,23 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::Touch(t) => self.touch(t.id, t.phase, t.location.x, t.location.y),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let back = matches!(event.logical_key, Key::Named(NamedKey::GoBack | NamedKey::BrowserBack | NamedKey::Escape));
-                if back && self.screen.back() {
-                    self.redraw();
+                match &event.logical_key {
+                    Key::Named(NamedKey::GoBack | NamedKey::BrowserBack | NamedKey::Escape) => {
+                        if self.screen.back() {
+                            self.redraw();
+                        }
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        self.screen.backspace_hex();
+                        self.redraw();
+                    }
+                    Key::Character(s) => {
+                        for ch in s.chars() {
+                            self.screen.push_hex_char(ch);
+                        }
+                        self.redraw();
+                    }
+                    _ => {}
                 }
             }
             // Escritorio: el ratón hace de dedo y la rueda de pellizco.
@@ -1151,7 +2553,6 @@ impl ApplicationHandler<Wake> for App {
                 let Ok(mut buf) = surface.buffer_mut() else { return };
                 let mut wake = visor_core::motor::sync::guard(|| self.screen.paint(&mut buf, w.get() as usize, h.get() as usize)).flatten();
                 let _ = buf.present();
-                // Mientras se importa, mirar de vez en cuando si ya terminó.
                 if busy {
                     let soon = Instant::now() + Duration::from_millis(300);
                     wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
@@ -1166,8 +2567,7 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// Arranca la app con su bucle de eventos. `library`: carpeta de la
-/// biblioteca; `open`: un PDF para abrir al empezar.
+/// Arranca la app con su bucle de eventos.
 pub fn run(el: EventLoop<Wake>, platform: Box<dyn Platform>, library: Option<PathBuf>, open: Option<PathBuf>) {
     let mut screen = Screen::new(1.0);
     if let Some(dir) = library {
@@ -1191,8 +2591,7 @@ pub fn run(el: EventLoop<Wake>, platform: Box<dyn Platform>, library: Option<Pat
     }
 }
 
-/// Punto de entrada en Android. Allí no se usa winit: lee los toques de
-/// Android directamente, que dicen si son de un dedo o del lápiz.
+/// Punto de entrada en Android.
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: winit::platform::android::activity::AndroidApp) {
@@ -1215,6 +2614,19 @@ mod tests {
     }
 
     #[test]
+    fn color_hex_y_hsv_ida_y_vuelta() {
+        assert_eq!(parse_hex("#FF6B00"), Some(0xFF6B00));
+        assert_eq!(parse_hex("0f8"), Some(0x00FF88));
+        assert_eq!(parse_hex("zzzzzz"), None);
+        for &c in &[0x18191D, 0x1D5CE5, 0xD92D20, 0xFFE629, 0x7CF05B, 0xFFFFFF, 0x000000] {
+            let (h, s, v) = u32_to_hsv(c);
+            let back = hsv_to_u32(h, s, v);
+            let diff = |sh: u32| (((c >> sh) & 0xFF) as i32 - ((back >> sh) & 0xFF) as i32).abs();
+            assert!(diff(16) <= 1 && diff(8) <= 1 && diff(0) <= 1, "c={c:#08X} back={back:#08X}");
+        }
+    }
+
+    #[test]
     fn lapiz_pinta_subraya_borra_y_la_mano_no_pinta() {
         let dir = std::env::temp_dir().join(format!("cota-lapiz-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1232,7 +2644,10 @@ mod tests {
         let top = s.bar_height();
         let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
 
-        // Bolígrafo: un trazo.
+        // Bolígrafo con color HEX personalizado y grosor personalizado.
+        assert!(s.set_active_hex("#FF6B00"));
+        assert_eq!(s.active_color_u32(), 0xFF6B00);
+        s.set_active_width(4.5);
         s.pen(TouchPhase::Started, 200.0, top + 300.0, false);
         for i in 1..=20 {
             s.pen(TouchPhase::Moved, 200.0 + i as f64 * 10.0, top + 300.0 + i as f64 * 3.0, false);
@@ -1246,19 +2661,28 @@ mod tests {
         s.pen(TouchPhase::Ended, 400.0, top + 360.0, false);
         assert_eq!(inks(&s), 1);
 
-        // Subrayador amarillo (segundo color: verde).
-        s.ink = Ink::Highlighter;
-        s.hl_color = 1;
+        // Subrayador con color personalizado via teclado HEX del popover.
+        s.set_ink(Ink::Highlighter);
+        s.open_color_picker();
+        for ch in "7CF05B".chars() {
+            s.push_hex_char(ch);
+        }
+        assert_eq!(s.active_color_u32(), 0x7CF05B);
+        s.popover = None;
         s.pen(TouchPhase::Started, 150.0, top + 500.0, false);
         s.pen(TouchPhase::Moved, 450.0, top + 500.0, false);
         s.pen(TouchPhase::Ended, 450.0, top + 500.0, false);
         let list = s.viewer.as_ref().unwrap().annotations(0);
         let hl = list.iter().find(|a| a.subject == "Subrayador").expect("subrayador");
-        assert_eq!(hl.color, Some(HL_COLORS[1]));
+        let want = u32_to_rgb_f32(0x7CF05B);
+        let got = hl.color.expect("color subrayador");
+        for i in 0..3 {
+            assert!((got[i] - want[i]).abs() < 0.01, "canal {i}: got={} want={}", got[i], want[i]);
+        }
 
-        // Borrador: tocar cerca de la línea del subrayador lo borra; tocar
-        // dentro de la caja del trazo del bolígrafo, pero lejos de su línea, no.
-        s.ink = Ink::Eraser;
+        // Borrador con grosor pequeño: lejos de la línea no borra; encima sí.
+        s.set_ink(Ink::Eraser);
+        s.set_active_width(14.0);
         s.pen(TouchPhase::Started, 210.0, top + 360.0, false);
         s.pen(TouchPhase::Ended, 210.0, top + 360.0, false);
         assert_eq!(inks(&s), 2, "lejos de la línea no borra");
@@ -1282,6 +2706,58 @@ mod tests {
     }
 
     #[test]
+    fn panel_lateral_paginas_abre_y_salta() {
+        let dir = std::env::temp_dir().join(format!("cota-sidebar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // PDF mínimo de 4 páginas.
+        let pdf_path = dir.join("varias.pdf");
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_string(),
+        ];
+        for _ in 0..4 {
+            objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string());
+        }
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        std::fs::write(&pdf_path, out).unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.open(&pdf_path, Box::new(|| {}));
+        let (w, h) = (1000, 700);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+
+        // Abrir el panel lateral y tocar la miniatura de la página 3 (índice 2).
+        s.set_sidebar_open(true);
+        s.paint(&mut buf, w, h);
+        let (_, r2) = s.sidebar_thumbs.iter().find(|&&(p, _)| p == 2).copied().expect("miniatura 3 visible");
+        let (tx, ty) = ((r2[0] + r2[2]) * 0.5, (r2[1] + r2[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, tx, ty);
+        s.touch(1, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 2);
+
+        // Atrás cierra primero el panel lateral.
+        assert!(s.back());
+        assert!(!s.sidebar_open);
+
+        s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn biblioteca_abrir_y_quitar_con_dos_toques() {
         let dir = std::env::temp_dir().join(format!("cota-biblioteca-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1296,19 +2772,21 @@ mod tests {
         let mut buf = vec![0u32; w * h];
         s.paint(&mut buf, w, h);
         // Tocar la fila: abrir.
-        let y = s.bar_height() + 8.0 + s.row_height() / 2.0;
-        s.touch(1, TouchPhase::Started, 200.0, y);
-        let (a, _) = s.touch(1, TouchPhase::Ended, 200.0, y);
+        let (_, row_r, q_r) = s.rows[0];
+        let y = (row_r[1] + row_r[3]) * 0.5;
+        s.touch(1, TouchPhase::Started, row_r[0] + 80.0, y);
+        let (a, _) = s.touch(1, TouchPhase::Ended, row_r[0] + 80.0, y);
         assert_eq!(a, Some(Action::Open(dir.join("Planta baja.pdf"))));
         // «Quitar»: el primer toque pregunta, el segundo quita.
-        let x = w as f64 - 40.0;
-        s.touch(1, TouchPhase::Started, x, y);
-        assert_eq!(s.touch(1, TouchPhase::Ended, x, y).0, None);
+        let qx = (q_r[0] + q_r[2]) * 0.5;
+        s.touch(1, TouchPhase::Started, qx, y);
+        assert_eq!(s.touch(1, TouchPhase::Ended, qx, y).0, None);
         s.paint(&mut buf, w, h);
-        s.touch(1, TouchPhase::Started, x, y + 400.0 * 0.0);
-        // (el segundo toque, lejos en el tiempo del primero, no es doble toque)
+        let (_, _, q_r2) = s.rows[0];
+        let qx2 = (q_r2[0] + q_r2[2]) * 0.5;
+        s.touch(1, TouchPhase::Started, qx2, y);
         std::thread::sleep(std::time::Duration::from_millis(350));
-        let (a, _) = s.touch(1, TouchPhase::Ended, x, y);
+        let (a, _) = s.touch(1, TouchPhase::Ended, qx2, y);
         assert_eq!(a, Some(Action::Remove(dir.join("Planta baja.pdf"))));
         let _ = std::fs::remove_dir_all(&dir);
     }
