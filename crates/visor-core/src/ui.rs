@@ -83,22 +83,43 @@ impl Canvas<'_> {
             return;
         }
         let a = cov as u32;
-        let mix = |s: u32, d: u32| (s * a + d * (255 - a) + 127) / 255;
-        let r = mix(c >> 16 & 0xFF, *d >> 16 & 0xFF);
-        let g = mix(c >> 8 & 0xFF, *d >> 8 & 0xFF);
-        let b = mix(c & 0xFF, *d & 0xFF);
-        *d = r << 16 | g << 8 | b;
+        let ia = 255 - a;
+        let dv = *d;
+        let r = (((((c >> 16) & 0xFF) * a + ((dv >> 16) & 0xFF) * ia) + 128) * 257) >> 16;
+        let g = (((((c >> 8) & 0xFF) * a + ((dv >> 8) & 0xFF) * ia) + 128) * 257) >> 16;
+        let b = ((((c & 0xFF) * a + (dv & 0xFF) * ia) + 128) * 257) >> 16;
+        *d = (r << 16) | (g << 8) | b;
     }
 
-    /// Rellena un polígono con antialiasing.
+    /// Rellena un polígono con antialiasing (rasteriza solo en su caja envolvente).
     pub fn poly(&mut self, pts: &[(f32, f32)], c: u32) {
-        let (w, h) = (self.w as u32, self.h as u32);
-        let mut ras = Rasterizer::new(w, h);
-        let p: Vec<Pt> = pts.iter().map(|&(x, y)| Pt::new(x, y)).collect();
+        if pts.len() < 3 {
+            return;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(x, y) in pts {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        let bx0 = (x0.floor() as i32).clamp(0, self.w as i32);
+        let by0 = (y0.floor() as i32).clamp(0, self.h as i32);
+        let bx1 = (x1.ceil() as i32).clamp(0, self.w as i32);
+        let by1 = (y1.ceil() as i32).clamp(0, self.h as i32);
+        if bx1 <= bx0 || by1 <= by0 {
+            return;
+        }
+        let mut ras = Rasterizer::new((bx1 - bx0) as u32, (by1 - by0) as u32);
+        let ox = bx0 as f32;
+        let oy = by0 as f32;
+        let p: Vec<Pt> = pts.iter().map(|&(x, y)| Pt::new(x - ox, y - oy)).collect();
         ras.add_polygon(&p);
         ras.render(false, |y, x, cov| {
+            let py = by0 + y as i32;
+            let px0 = bx0 + x as i32;
             for (i, &v) in cov.iter().enumerate() {
-                self.blend(x as i32 + i as i32, y as i32, v, c);
+                self.blend(px0 + i as i32, py, v, c);
             }
         });
     }
@@ -2227,22 +2248,130 @@ impl Menu {
 // Trazos y panel para dibujar la firma
 // ----------------------------------------------------------------------
 
-/// Dibuja una línea quebrada gruesa (con extremos redondeados aproximados).
-pub fn draw_stroke(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32) {
+/// Rasteriza un trazo grueso (con uniones y remates redondeados) una sola vez
+/// sobre su caja envolvente y llama a `cb(x, y, cov)` por cada tramo.
+fn rasterize_stroke(
+    cv_w: usize,
+    cv_h: usize,
+    pts: &[(f32, f32)],
+    width: f32,
+    mut cb: impl FnMut(i32, i32, &[u8]),
+) {
+    if pts.is_empty() {
+        return;
+    }
     let r = (width / 2.0).max(0.6);
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    let pad = r + 2.0;
+    let bx0 = ((x0 - pad).floor() as i32).clamp(0, cv_w as i32);
+    let by0 = ((y0 - pad).floor() as i32).clamp(0, cv_h as i32);
+    let bx1 = ((x1 + pad).ceil() as i32).clamp(0, cv_w as i32);
+    let by1 = ((y1 + pad).ceil() as i32).clamp(0, cv_h as i32);
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+    let ox = bx0 as f32;
+    let oy = by0 as f32;
+    let mut ras = Rasterizer::new((bx1 - bx0) as u32, (by1 - by0) as u32);
     for w in pts.windows(2) {
-        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
-        let (dx, dy) = (x1 - x0, y1 - y0);
+        let ((ax, ay), (bx, by)) = (w[0], w[1]);
+        let (dx, dy) = (bx - ax, by - ay);
         let len = (dx * dx + dy * dy).sqrt();
         if len < 0.01 {
             continue;
         }
         let (nx, ny) = (-dy / len * r, dx / len * r);
-        cv.poly(&[(x0 + nx, y0 + ny), (x1 + nx, y1 + ny), (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)], c);
+        let (ax, ay, bx, by) = (ax - ox, ay - oy, bx - ox, by - oy);
+        // Orientación positiva garantizada para que nonzero una los solapes.
+        ras.add_polygon(&[
+            Pt::new(ax - nx, ay - ny),
+            Pt::new(bx - nx, by - ny),
+            Pt::new(bx + nx, by + ny),
+            Pt::new(ax + nx, ay + ny),
+        ]);
     }
+    // Círculo unidad de 10 lados (orientación positiva) para uniones y remates.
+    const N: usize = 10;
+    const UNIT: [(f32, f32); N] = [
+        (1.0, 0.0),
+        (0.809017, 0.58778524),
+        (0.309017, 0.95105654),
+        (-0.309017, 0.95105654),
+        (-0.809017, 0.58778524),
+        (-1.0, 0.0),
+        (-0.809017, -0.58778524),
+        (-0.309017, -0.95105654),
+        (0.309017, -0.95105654),
+        (0.809017, -0.58778524),
+    ];
+    let mut ring = [Pt::default(); N];
     for &(x, y) in pts {
-        cv.poly(&arc(x, y, r, 0.0, std::f32::consts::TAU, 10), c);
+        let (cx, cy) = (x - ox, y - oy);
+        for (dst, &(ux, uy)) in ring.iter_mut().zip(&UNIT) {
+            *dst = Pt::new(cx + ux * r, cy + uy * r);
+        }
+        ras.add_polygon(&ring);
     }
+    ras.render(false, |y, x, cov| {
+        cb(bx0 + x as i32, by0 + y as i32, cov);
+    });
+}
+
+/// Dibuja una línea quebrada gruesa (con extremos redondeados aproximados)
+/// en una sola pasada de rasterizado sobre la caja del trazo.
+pub fn draw_stroke(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32) {
+    let (w, h) = (cv.w, cv.h);
+    rasterize_stroke(w, h, pts, width, |px0, py, cov| {
+        for (i, &v) in cov.iter().enumerate() {
+            cv.blend(px0 + i as i32, py, v, c);
+        }
+    });
+}
+
+/// Dibuja un trazo de subrayador (fusión multiplicar directa, sin reservar un
+/// búfer temporal del tamaño del trazo).
+pub fn draw_stroke_multiply(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32, min_y: i32) {
+    let (w, h) = (cv.w, cv.h);
+    let (cr, cg, cb) = ((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+    rasterize_stroke(w, h, pts, width, |px0, py, cov| {
+        if py < min_y || py < 0 || py as usize >= h {
+            return;
+        }
+        let row = py as usize * w;
+        for (i, &v) in cov.iter().enumerate() {
+            if v == 0 {
+                continue;
+            }
+            let x = px0 + i as i32;
+            if x < 0 || x as usize >= w {
+                continue;
+            }
+            let d = &mut cv.px[row + x as usize];
+            let dv = *d;
+            let (dr, dg, db) = ((dv >> 16) & 0xFF, (dv >> 8) & 0xFF, dv & 0xFF);
+            let (sr, sg, sb) = if v == 255 {
+                (cr, cg, cb)
+            } else {
+                let a = v as u32;
+                let ia = 255 - a;
+                (
+                    (((cr * a + 255 * ia) + 128) * 257) >> 16,
+                    (((cg * a + 255 * ia) + 128) * 257) >> 16,
+                    (((cb * a + 255 * ia) + 128) * 257) >> 16,
+                )
+            };
+            let r = (((dr * sr) + 128) * 257) >> 16;
+            let g = (((dg * sg) + 128) * 257) >> 16;
+            let b = (((db * sb) + 128) * 257) >> 16;
+            *d = (r << 16) | (g << 8) | b;
+        }
+    });
 }
 
 /// Botones del panel de firma.

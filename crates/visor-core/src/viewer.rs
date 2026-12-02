@@ -532,7 +532,7 @@ impl Viewer {
     }
 
     /// Pinta resaltados (búsqueda y selección) de las páginas visibles.
-    fn draw_text_overlays(&self, fb: &mut [u32], fw: usize, fh: usize, first: usize, last: usize) {
+    fn draw_text_overlays(&self, fb: &mut [u32], stride: usize, fw: usize, fh: usize, first: usize, last: usize) {
         if let Some(s) = &self.search {
             let h = s.hits.lk();
             for (p, ms) in h.iter().filter(|(p, _)| (first..=last).contains(p)) {
@@ -541,7 +541,7 @@ impl Viewer {
                     let (c, a) = if cur { HIT_CURRENT } else { HIT };
                     for q in &m.quads {
                         if let Some(b) = self.screen_box(*p, q) {
-                            tint(fb, fw, fh, b, c, a);
+                            tint(fb, stride, fw, fh, b, c, a);
                         }
                     }
                 }
@@ -554,7 +554,7 @@ impl Viewer {
                 };
                 for q in t.range_quads(a, b) {
                     if let Some(bx) = self.screen_box(p, &q) {
-                        tint(fb, fw, fh, bx, SELECT.0, SELECT.1);
+                        tint(fb, stride, fw, fh, bx, SELECT.0, SELECT.1);
                     }
                 }
             }
@@ -656,16 +656,15 @@ impl Viewer {
     }
 
     /// Pinta el tinte de los campos rellenables visibles.
-    fn draw_fields(&self, fb: &mut [u32], fw: usize, fh: usize, first: usize, last: usize) {
-        for f in &self.fields {
+    fn draw_fields(&self, fb: &mut [u32], stride: usize, fw: usize, fh: usize, first: usize, last: usize) {
+        for (fi, f) in self.fields.iter().enumerate() {
             if f.read_only || matches!(f.kind, motor::forms::FieldKind::Button | motor::forms::FieldKind::Signature | motor::forms::FieldKind::Other) {
                 continue;
             }
             for (wi, w) in f.widgets.iter().enumerate() {
                 if w.page.is_some_and(|p| (first..=last).contains(&p)) {
-                    let fi = self.fields.iter().position(|g| g.id == f.id).unwrap_or(0);
                     if let Some(b) = self.widget_box(fi, wi) {
-                        tint(fb, fw, fh, b, FIELD_TINT.0, FIELD_TINT.1);
+                        tint(fb, stride, fw, fh, b, FIELD_TINT.0, FIELD_TINT.1);
                     }
                 }
             }
@@ -1900,6 +1899,12 @@ impl Viewer {
     /// Compone el fotograma en `fb` (0RGB, `w`×`h`). Devuelve cuándo hay que
     /// volver a pintar aunque no pase nada (para asentar el zoom), si hace falta.
     pub fn render(&mut self, fb: &mut [u32], w: u32, h: u32) -> Option<Instant> {
+        self.render_strided(fb, w as usize, w, h)
+    }
+
+    /// Compone el fotograma directamente en un búfer con paso entre filas `stride`
+    /// (permite pintar directo en una subregión de la ventana sin copiar un búfer intermedio).
+    pub fn render_strided(&mut self, fb: &mut [u32], stride: usize, w: u32, h: u32) -> Option<Instant> {
         if w != self.w || h != self.h {
             self.resize(w, h);
         }
@@ -1931,7 +1936,6 @@ impl Viewer {
             }
         }
 
-        fb.fill(BACKGROUND);
         let gen = shared.gen();
         let old = self.old_gen;
         let (fw, fh) = (w as usize, h as usize);
@@ -1940,9 +1944,41 @@ impl Viewer {
         let mut want_tiles: Vec<(f64, Job)> = Vec::new();
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
 
-        if !self.layout.is_empty() {
+        // Si una única hoja cubre el 100 % de la vista (muy común con zoom),
+        // ahorramos rellenar el fondo gris entero.
+        let mut bg_filled = false;
+        let fill_bg = |fb: &mut [u32], filled: &mut bool| {
+            if !*filled {
+                if stride == fw {
+                    fb[..fw * fh].fill(BACKGROUND);
+                } else {
+                    for row in 0..fh {
+                        fb[row * stride..row * stride + fw].fill(BACKGROUND);
+                    }
+                }
+                *filled = true;
+            }
+        };
+
+        if self.layout.is_empty() {
+            fill_bg(fb, &mut bg_filled);
+        } else {
             let first = self.layout.page_at(self.y);
             let last = self.layout.page_at(self.y + h as f64 / z);
+            let mut single_full_cover = false;
+            if first == last {
+                let (px, py, pw, ph) = self.layout.rect(first);
+                let sx = (px - self.x) * z;
+                let sy = (py - self.y) * z;
+                if sx <= -1.0 && sy <= -1.0 && sx + pw * z >= w as f64 + 1.0 && sy + ph * z >= h as f64 + 1.0 {
+                    single_full_cover = true;
+                }
+            }
+            if !single_full_cover {
+                fill_bg(fb, &mut bg_filled);
+            }
+
+            let mut cur_tiles: Vec<(f64, f64, Option<Arc<Bitmap>>, Job, TileKey)> = Vec::with_capacity(64);
             for i in first..=last {
                 let (px, py, pw, ph) = self.layout.rect(i);
                 let sx = (px - self.x) * z;
@@ -1951,92 +1987,121 @@ impl Viewer {
                 if sy > h as f64 || sy + sh < 0.0 {
                     continue;
                 }
-                // 1. Hoja con borde.
-                fill_rect(
-                    fb,
-                    fw,
-                    fh,
-                    sx - 1.0,
-                    sy - 1.0,
-                    sw + 2.0,
-                    sh + 2.0,
-                    PAGE_BORDER,
-                );
-                fill_rect(fb, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
                 // Página que falló: no se vuelve a pedir (la interfaz pone el aviso).
                 if shared.is_failed(i) {
+                    fill_rect(fb, stride, fw, fh, sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0, PAGE_BORDER);
+                    fill_rect(fb, stride, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
                     continue;
                 }
 
-                // 2. Vista previa.
                 let av = shared.annot_version(i);
+                let plain = shared.annots_empty(i) == Some(true);
                 let pj = Job::Preview(i, gen, av);
+
+                // Comprobamos primero qué mosaicos nítidos del zoom asentado ya están listos.
+                let lz = self.settled;
+                let s = z / lz;
+                let (tw, th) = (((pw * lz).ceil() as u32).max(1), ((ph * lz).ceil() as u32).max(1));
+                let step = TILE as f64 * s;
+                let tx0 = ((-sx / step).floor().max(0.0)) as u32;
+                let ty0 = ((-sy / step).floor().max(0.0)) as u32;
+                let tx1 = (((w as f64 - sx) / step).ceil().max(0.0) as u32).min(tw.div_ceil(TILE));
+                let ty1 = (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
+
+                cur_tiles.clear();
+                let mut all_sharp = tx0 < tx1 && ty0 < ty1;
+                for ty in ty0..ty1 {
+                    for tx in tx0..tx1 {
+                        let key = TileKey::new(i, gen, lz, tx, ty);
+                        let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
+                        let ox = sx + tx as f64 * step;
+                        let oy = sy + ty as f64 * step;
+                        let bmp = shared.tile(&job);
+                        if bmp.is_none() {
+                            all_sharp = false;
+                        }
+                        cur_tiles.push((ox, oy, bmp, job, key));
+                    }
+                }
+
+                // Si todos los mosaicos visibles están listos, evitamos sobrepintar
+                // la hoja blanca, la vista previa escalada y el zoom anterior.
+                if all_sharp {
+                    if !single_full_cover {
+                        // Borde de 1 px alrededor de la hoja + margen de 1 px blanco
+                        // por si sx/sy cae en posición fraccionaria.
+                        draw_page_frame(fb, stride, fw, fh, sx, sy, sw, sh);
+                    }
+                    for (ox, oy, bmp, _, _) in cur_tiles.drain(..) {
+                        if let Some(b) = bmp {
+                            blit(fb, stride, fw, fh, &b, ox, oy, s);
+                        }
+                    }
+                    if !shared.has_tile(&pj) {
+                        want_preview.push(pj);
+                    }
+                    continue;
+                }
+
+                // 1. Hoja con borde (solo si falta algún mosaico).
+                if !single_full_cover {
+                    fill_rect(fb, stride, fw, fh, sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0, PAGE_BORDER);
+                }
+                fill_rect(fb, stride, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
+
+                // 2. Vista previa.
                 match shared.tile(&pj) {
-                    Some(b) => blit(fb, fw, fh, &b, sx, sy, z / b.zoom),
+                    Some(b) => blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom),
                     None => {
                         let fallback = shared
                             .tile(&Job::Preview(i, gen, av.wrapping_sub(1)))
                             .or_else(|| old.and_then(|g| shared.tile(&Job::Preview(i, g, av))));
                         if let Some(b) = fallback {
-                            blit(fb, fw, fh, &b, sx, sy, z / b.zoom);
+                            blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom);
                         }
-                        want_preview.push(pj)
+                        want_preview.push(pj);
                     }
                 }
 
-                // 3 y 4. Mosaicos (zoom anterior como respaldo, luego el actual).
-                let mut layers = Vec::with_capacity(2);
+                // 3. Mosaicos del zoom anterior como respaldo.
                 if let Some(p) = self.prev_settled {
-                    let s = z / p;
-                    if (p - self.settled).abs() > 1e-9 && (0.25..=4.0).contains(&s) {
-                        layers.push((p, false));
+                    let ps = z / p;
+                    if (p - self.settled).abs() > 1e-9 && (0.25..=4.0).contains(&ps) {
+                        let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
+                        let pstep = TILE as f64 * ps;
+                        let ptx0 = ((-sx / pstep).floor().max(0.0)) as u32;
+                        let pty0 = ((-sy / pstep).floor().max(0.0)) as u32;
+                        let ptx1 = (((w as f64 - sx) / pstep).ceil().max(0.0) as u32).min(ptw.div_ceil(TILE));
+                        let pty1 = (((h as f64 - sy) / pstep).ceil().max(0.0) as u32).min(pth.div_ceil(TILE));
+                        for ty in pty0..pty1 {
+                            for tx in ptx0..ptx1 {
+                                let key = TileKey::new(i, gen, p, tx, ty);
+                                let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
+                                if let Some(b) = shared.tile(&job) {
+                                    blit(fb, stride, fw, fh, &b, sx + tx as f64 * pstep, sy + ty as f64 * pstep, ps);
+                                }
+                            }
+                        }
                     }
                 }
-                layers.push((self.settled, true));
-                for (lz, request) in layers {
-                    let s = z / lz;
-                    let (tw, th) = (
-                        ((pw * lz).ceil() as u32).max(1),
-                        ((ph * lz).ceil() as u32).max(1),
-                    );
-                    let step = TILE as f64 * s;
-                    // Solo los mosaicos que se ven.
-                    let tx0 = ((-sx / step).floor().max(0.0)) as u32;
-                    let ty0 = ((-sy / step).floor().max(0.0)) as u32;
-                    let tx1 =
-                        (((w as f64 - sx) / step).ceil().max(0.0) as u32).min(tw.div_ceil(TILE));
-                    let ty1 =
-                        (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
-                    for ty in ty0..ty1 {
-                        for tx in tx0..tx1 {
-                            // Con anotaciones: el mosaico compuesto (dibujo +
-                            // anotaciones); sin ellas, el del dibujo a secas.
-                            let key = TileKey::new(i, gen, lz, tx, ty);
-                            let plain = shared.annots_empty(i) == Some(true);
-                            let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
-                            let ox = sx + tx as f64 * step;
-                            let oy = sy + ty as f64 * step;
-                            match shared.tile(&job) {
-                                Some(b) => blit(fb, fw, fh, &b, ox, oy, s),
-                                None if request => {
-                                    // Mientras llega: el compuesto de antes de la
-                                    // última edición, el dibujo solo o lo pintado
-                                    // antes del cambio de capas.
-                                    let stale = (!plain)
-                                        .then(|| shared.tile(&Job::Composite(key, av.wrapping_sub(1))))
-                                        .flatten()
-                                        .or_else(|| (!plain).then(|| shared.tile(&Job::Tile(key))).flatten())
-                                        .or_else(|| {
-                                            old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, tx, ty))))
-                                        });
-                                    if let Some(b) = stale {
-                                        blit(fb, fw, fh, &b, ox, oy, s);
-                                    }
-                                    let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
-                                    want_tiles.push((d, job));
-                                }
-                                None => {}
+
+                // 4. Mosaicos del zoom actual (o respaldo si aún no han llegado).
+                for (ox, oy, bmp, job, key) in cur_tiles.drain(..) {
+                    match bmp {
+                        Some(b) => blit(fb, stride, fw, fh, &b, ox, oy, s),
+                        None => {
+                            let stale = (!plain)
+                                .then(|| shared.tile(&Job::Composite(key, av.wrapping_sub(1))))
+                                .flatten()
+                                .or_else(|| (!plain).then(|| shared.tile(&Job::Tile(key))).flatten())
+                                .or_else(|| {
+                                    old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty))))
+                                });
+                            if let Some(b) = stale {
+                                blit(fb, stride, fw, fh, &b, ox, oy, s);
                             }
+                            let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
+                            want_tiles.push((d, job));
                         }
                     }
                 }
@@ -2046,8 +2111,8 @@ impl Viewer {
             for i in first..=last.min(first + 3) {
                 self.texts.prefetch(&shared, i, self.notify.clone());
             }
-            self.draw_fields(fb, fw, fh, first, last);
-            self.draw_text_overlays(fb, fw, fh, first, last);
+            self.draw_fields(fb, stride, fw, fh, first, last);
+            self.draw_text_overlays(fb, stride, fw, fh, first, last);
 
             // Cola: vistas previas visibles, mosaicos por cercanía al centro y,
             // con menos prioridad, interpretar las páginas vecinas.
@@ -2095,28 +2160,87 @@ impl Viewer {
     }
 }
 
+/// Borde exterior de la hoja (1 px) + anillo interior de 1 px blanco (evita
+/// rellenar toda la hoja cuando todos los mosaicos nítidos ya la cubren).
+#[allow(clippy::too_many_arguments)]
+fn draw_page_frame(fb: &mut [u32], stride: usize, fw: usize, fh: usize, sx: f64, sy: f64, sw: f64, sh: f64) {
+    let bx0 = (sx - 1.0).floor().max(0.0) as usize;
+    let by0 = (sy - 1.0).floor().max(0.0) as usize;
+    let bx1 = ((sx + sw + 1.0).ceil().max(0.0) as usize).min(fw);
+    let by1 = ((sy + sh + 1.0).ceil().max(0.0) as usize).min(fh);
+    let wx0 = sx.floor().max(0.0) as usize;
+    let wy0 = sy.floor().max(0.0) as usize;
+    let wx1 = ((sx + sw).ceil().max(0.0) as usize).min(fw);
+    let wy1 = ((sy + sh).ceil().max(0.0) as usize).min(fh);
+    if bx0 < bx1 && by0 < by1 {
+        // Borde superior e inferior.
+        for row in by0..wy0.min(by1) {
+            fb[row * stride + bx0..row * stride + bx1].fill(PAGE_BORDER);
+        }
+        for row in wy1.max(by0)..by1 {
+            fb[row * stride + bx0..row * stride + bx1].fill(PAGE_BORDER);
+        }
+        // Borde izquierdo y derecho.
+        let r0 = wy0.max(by0);
+        let r1 = wy1.min(by1);
+        for row in r0..r1 {
+            let base = row * stride;
+            if bx0 < wx0 {
+                fb[base + bx0..base + wx0.min(bx1)].fill(PAGE_BORDER);
+            }
+            if wx1 < bx1 {
+                fb[base + wx1.max(bx0)..base + bx1].fill(PAGE_BORDER);
+            }
+        }
+    }
+    if wx0 < wx1 && wy0 < wy1 {
+        // 1 px interior blanco por los 4 bordes (por si `sx`/`sy` es fraccionario).
+        fb[wy0 * stride + wx0..wy0 * stride + wx1].fill(0xFFFFFF);
+        fb[(wy1 - 1) * stride + wx0..(wy1 - 1) * stride + wx1].fill(0xFFFFFF);
+        for row in wy0..wy1 {
+            let base = row * stride;
+            fb[base + wx0] = 0xFFFFFF;
+            fb[base + wx1 - 1] = 0xFFFFFF;
+        }
+    }
+}
+
+#[inline(always)]
+fn div255(t: u32) -> u32 {
+    ((t + 128) * 257) >> 16
+}
+
 /// Tiñe un rectángulo de pantalla con un color semitransparente.
-fn tint(fb: &mut [u32], fw: usize, fh: usize, b: (f64, f64, f64, f64), c: u32, a: u32) {
+fn tint(fb: &mut [u32], stride: usize, fw: usize, fh: usize, b: (f64, f64, f64, f64), c: u32, a: u32) {
     let x0 = b.0.floor().max(0.0) as usize;
     let y0 = b.1.floor().max(0.0) as usize;
     let x1 = (b.2.ceil().max(0.0) as usize).min(fw);
     let y1 = (b.3.ceil().max(0.0) as usize).min(fh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
     // Multiplicar: el texto negro sigue negro y el fondo blanco toma el color.
     let (cr, cg, cb) = (c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF);
+    let ia = 255 - a;
     for y in y0..y1 {
-        for p in &mut fb[y * fw + x0..y * fw + x1.max(x0)] {
-            let mix = |d: u32, s: u32| {
-                let m = d * s / 255;
-                (m * a + d * (255 - a)) / 255
-            };
+        for p in &mut fb[y * stride + x0..y * stride + x1] {
             let d = *p;
-            *p = mix(d >> 16 & 0xFF, cr) << 16 | mix(d >> 8 & 0xFF, cg) << 8 | mix(d & 0xFF, cb);
+            let dr = (d >> 16) & 0xFF;
+            let dg = (d >> 8) & 0xFF;
+            let db = d & 0xFF;
+            let mr = div255(dr * cr);
+            let mg = div255(dg * cg);
+            let mb = div255(db * cb);
+            let r = div255(mr * a + dr * ia);
+            let g = div255(mg * a + dg * ia);
+            let bl = div255(mb * a + db * ia);
+            *p = (r << 16) | (g << 8) | bl;
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fill_rect(fb: &mut [u32], fw: usize, fh: usize, x: f64, y: f64, w: f64, h: f64, c: u32) {
+fn fill_rect(fb: &mut [u32], stride: usize, fw: usize, fh: usize, x: f64, y: f64, w: f64, h: f64, c: u32) {
     let x0 = x.floor().max(0.0) as usize;
     let y0 = y.floor().max(0.0) as usize;
     let x1 = ((x + w).ceil().max(0.0) as usize).min(fw);
@@ -2125,12 +2249,13 @@ fn fill_rect(fb: &mut [u32], fw: usize, fh: usize, x: f64, y: f64, w: f64, h: f6
         return;
     }
     for row in y0..y1 {
-        fb[row * fw + x0..row * fw + x1].fill(c);
+        fb[row * stride + x0..row * stride + x1].fill(c);
     }
 }
 
 /// Vuelca `b` en (ox, oy) escalado por `s` (vecino más cercano; copia directa a escala 1).
-fn blit(fb: &mut [u32], fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64, s: f64) {
+#[allow(clippy::too_many_arguments)]
+fn blit(fb: &mut [u32], stride: usize, fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64, s: f64) {
     let (bw, bh) = (b.w as usize, b.h as usize);
     // Solo los píxeles cuyo centro cae dentro del mosaico: así dos mosaicos
     // vecinos en posición fraccionaria no se pisan ni repiten una columna.
@@ -2141,29 +2266,50 @@ fn blit(fb: &mut [u32], fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64,
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    let exact = (s - 1.0).abs() < 1e-9 && ox.fract() == 0.0 && oy.fract() == 0.0;
-    if exact {
-        let sx0 = (x0 as f64 - ox) as usize;
+    // A escala 1:1 (desplazamiento normal, incluso con ox/oy fraccionarios),
+    // cada píxel avanza exactamente 1 columna y 1 fila → copy_from_slice directo.
+    if (s - 1.0).abs() < 1e-9 {
+        let sx0 = ((x0 as f64 + 0.5 - ox).floor().max(0.0) as usize).min(bw);
         let n = (x1 - x0).min(bw - sx0);
-        for row in y0..y1 {
-            let sy = (row as f64 - oy) as usize;
+        if n == 0 {
+            return;
+        }
+        let sy0 = (y0 as f64 + 0.5 - oy).floor().max(0.0) as usize;
+        for (k, row) in (y0..y1).enumerate() {
+            let sy = sy0 + k;
             if sy >= bh {
                 break;
             }
-            fb[row * fw + x0..row * fw + x0 + n]
+            fb[row * stride + x0..row * stride + x0 + n]
                 .copy_from_slice(&b.px[sy * bw + sx0..sy * bw + sx0 + n]);
         }
         return;
     }
-    let cols: Vec<usize> = (x0..x1)
-        .map(|x| (((x as f64 + 0.5 - ox) / s) as usize).min(bw - 1))
-        .collect();
+    let width = x1 - x0;
+    let inv_s = 1.0 / s;
+    let max_x = bw - 1;
+    let max_y = bh - 1;
+    let mut stack_cols = [0u32; 2048];
+    let mut heap_cols;
+    let cols: &mut [u32] = if width <= stack_cols.len() {
+        &mut stack_cols[..width]
+    } else {
+        heap_cols = vec![0u32; width];
+        &mut heap_cols
+    };
+    let mut u = (x0 as f64 + 0.5 - ox) * inv_s;
+    for c in cols.iter_mut() {
+        *c = (u.max(0.0) as usize).min(max_x) as u32;
+        u += inv_s;
+    }
+    let mut v = (y0 as f64 + 0.5 - oy) * inv_s;
     for row in y0..y1 {
-        let sy = (((row as f64 + 0.5 - oy) / s) as usize).min(bh - 1);
+        let sy = (v.max(0.0) as usize).min(max_y);
+        v += inv_s;
         let src = &b.px[sy * bw..sy * bw + bw];
-        let dst = &mut fb[row * fw + x0..row * fw + x1];
-        for (d, &c) in dst.iter_mut().zip(&cols) {
-            *d = src[c];
+        let dst = &mut fb[row * stride + x0..row * stride + x1];
+        for (d, &c) in dst.iter_mut().zip(cols.iter()) {
+            *d = src[c as usize];
         }
     }
 }
@@ -2235,8 +2381,8 @@ mod tests {
             };
             let (fw, fh) = (40usize, 1usize);
             let mut fb = vec![999u32; fw * fh];
-            blit(&mut fb, fw, fh, &mk(0), ox, 0.0, 1.0);
-            blit(&mut fb, fw, fh, &mk(bw as u32), ox + bw as f64, 0.0, 1.0);
+            blit(&mut fb, fw, fw, fh, &mk(0), ox, 0.0, 1.0);
+            blit(&mut fb, fw, fw, fh, &mk(bw as u32), ox + bw as f64, 0.0, 1.0);
             // La columna x muestra el píxel lógico floor(x + 0.5 - ox).
             for x in (ox.ceil() as usize)..(ox + 2.0 * bw as f64).floor() as usize {
                 let want = (x as f64 + 0.5 - ox).floor() as u32;

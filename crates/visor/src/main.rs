@@ -67,6 +67,9 @@ struct App {
     layers: Vec<LayerRow>,
     /// Búfer donde se pinta el documento cuando el panel ocupa parte de la ventana.
     view_buf: Vec<u32>,
+    /// Búferes reutilizados para las miniaturas y el panel lateral (evita reservar cada fotograma).
+    thumb_buf: Vec<u32>,
+    panel_buf: Vec<u32>,
     /// El arrastre empezó sobre el documento (no sobre el panel).
     drag_view: bool,
     /// Arrastrando para seleccionar texto (en vez de mover la página).
@@ -2044,20 +2047,30 @@ impl App {
                 let scale = win.scale_factor() as f32;
                 let (fw, fh) = (w.get() as usize, h.get() as usize);
                 let (vw, vh) = (z.vw as usize, z.vh as usize);
-                buf.fill(0x3B3E43);
                 if self.ui_text.is_none() {
                     self.ui_text = Text::new(false);
                 }
-                // 1. Documento y lo que va encima (en su propia zona).
-                self.view_buf.resize(vw * vh, 0);
+                // 1. Documento y lo que va encima: cuando no hay paneles laterales,
+                // pintamos directamente en `buf` sin copiar un búfer intermedio.
+                let direct = z.left == 0 && vw == fw && (z.top as usize + vh) <= fh;
+                let view_px: &mut [u32] = if direct {
+                    let top = z.top as usize * fw;
+                    &mut buf[top..top + vw * vh]
+                } else {
+                    if self.viewer.is_none() {
+                        buf.fill(0x3B3E43);
+                    }
+                    self.view_buf.resize(vw * vh, 0);
+                    &mut self.view_buf
+                };
                 let wake = match &mut self.viewer {
                     Some(v) => {
                         self.panel.note = (!v.current_page_uses_layers())
                             .then(|| "Esta hoja no usa capas".to_string());
-                        v.render(&mut self.view_buf, vw as u32, vh as u32)
+                        v.render(view_px, vw as u32, vh as u32)
                     }
                     None => {
-                        self.view_buf.fill(0x3B3E43);
+                        view_px.fill(0x3B3E43);
                         None
                     }
                 };
@@ -2087,7 +2100,7 @@ impl App {
                 self.badge_btn = None;
                 {
                     let mut cv = Canvas {
-                        px: &mut self.view_buf,
+                        px: view_px,
                         w: vw,
                         h: vh,
                     };
@@ -2500,17 +2513,19 @@ impl App {
                         }
                     }
                 }
-                for row in 0..vh {
-                    let o = (row + z.top as usize) * fw + z.left as usize;
-                    buf[o..o + vw].copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
+                if !direct {
+                    for row in 0..vh {
+                        let o = (row + z.top as usize) * fw + z.left as usize;
+                        buf[o..o + vw].copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
+                    }
                 }
                 // 2. Miniaturas a la izquierda.
                 if z.left > 0 {
                     if let (Some(v), Some(t)) = (self.viewer.as_ref(), self.ui_text.as_mut()) {
                         let lw = z.left as usize;
-                        let mut tb = vec![0u32; lw * vh];
+                        self.thumb_buf.resize(lw * vh, 0);
                         let mut cv = Canvas {
-                            px: &mut tb,
+                            px: &mut self.thumb_buf,
                             w: lw,
                             h: vh,
                         };
@@ -2530,7 +2545,7 @@ impl App {
                         );
                         for row in 0..vh {
                             let o = (row + z.top as usize) * fw;
-                            buf[o..o + lw].copy_from_slice(&tb[row * lw..(row + 1) * lw]);
+                            buf[o..o + lw].copy_from_slice(&self.thumb_buf[row * lw..(row + 1) * lw]);
                         }
                         if let Some(v) = self.viewer.as_mut() {
                             v.want_thumbnails(a, b);
@@ -2542,9 +2557,9 @@ impl App {
                 // 3. Panel de capas a la derecha.
                 if z.pw > 0 {
                     let pw = z.pw as usize;
-                    let mut pb = vec![0u32; pw * vh];
+                    self.panel_buf.resize(pw * vh, 0);
                     let mut cv = Canvas {
-                        px: &mut pb,
+                        px: &mut self.panel_buf,
                         w: pw,
                         h: vh,
                     };
@@ -2559,7 +2574,7 @@ impl App {
                     }
                     for row in 0..vh {
                         let o = (row + z.top as usize) * fw + (z.left + z.vw) as usize;
-                        buf[o..o + pw].copy_from_slice(&pb[row * pw..(row + 1) * pw]);
+                        buf[o..o + pw].copy_from_slice(&self.panel_buf[row * pw..(row + 1) * pw]);
                     }
                 }
                 // Panel de firma (encima de todo, al final).
@@ -3309,6 +3324,8 @@ fn main() {
         panel: LayerPanel::new(),
         layers: Vec::new(),
         view_buf: Vec::new(),
+        thumb_buf: Vec::new(),
+        panel_buf: Vec::new(),
         drag_view: false,
         drag_select: false,
         search_open: false,

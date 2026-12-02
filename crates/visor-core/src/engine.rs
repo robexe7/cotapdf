@@ -160,6 +160,7 @@ struct Queue {
     running: HashSet<Job>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Budgets {
     pub lists: usize,
     pub tiles: usize,
@@ -167,9 +168,20 @@ pub struct Budgets {
 
 impl Default for Budgets {
     fn default() -> Self {
-        Budgets {
-            lists: 768 << 20,
-            tiles: 512 << 20,
+        #[cfg(target_os = "android")]
+        {
+            // En Android/tablets evitamos disparar presión de memoria o zRAM.
+            Budgets {
+                lists: 160 << 20,
+                tiles: 96 << 20,
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Budgets {
+                lists: 768 << 20,
+                tiles: 512 << 20,
+            }
         }
     }
 }
@@ -211,19 +223,22 @@ pub type TextSink = Box<dyn Fn(usize, Arc<motor::render::text::TextPage>) + Send
 
 /// Mosaico pintado → imagen para la pantalla (0RGB).
 fn to_bitmap(pix: &render::pixmap::Pixmap, zoom: f64) -> Bitmap {
-    let px: Vec<u32> = pix
-        .data
-        .chunks_exact(4)
-        .map(|p| (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32)
-        .collect();
+    let n = pix.width as usize * pix.height as usize;
+    let mut px = Vec::with_capacity(n);
+    for p in pix.data.chunks_exact(4) {
+        px.push((p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32);
+    }
     Bitmap { w: pix.width, h: pix.height, px, zoom }
 }
 
 /// Imagen de un mosaico → lienzo para pintar encima (opaco).
 fn to_pixmap(b: &Bitmap) -> render::pixmap::Pixmap {
-    let mut data = Vec::with_capacity(b.px.len() * 4);
-    for &c in &b.px {
-        data.extend_from_slice(&[(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]);
+    let mut data = vec![0u8; b.px.len() * 4];
+    for (dst, &c) in data.chunks_exact_mut(4).zip(&b.px) {
+        dst[0] = (c >> 16) as u8;
+        dst[1] = (c >> 8) as u8;
+        dst[2] = c as u8;
+        dst[3] = 255;
     }
     render::pixmap::Pixmap { width: b.w, height: b.h, data }
 }
@@ -391,8 +406,8 @@ impl Shared {
                 let (_, w, h) = render::page_matrix(&page, z);
                 // El dibujo de la hoja a baja resolución: de antes o se pinta ahora.
                 let base_job = Job::PreviewBase(page_idx, gen);
-                let base = match self.tile(&base_job) {
-                    Some(b) => b,
+                let (base, fresh_pix) = match self.tile(&base_job) {
+                    Some(b) => (b, None),
                     None => {
                         let Some(pix) = motor::sync::guard(|| render::render_tile(&list, &page, z, 0, 0, w, h)) else {
                             return fail();
@@ -400,7 +415,7 @@ impl Shared {
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
                         self.tiles.lk().insert(base_job, bmp.clone(), bytes, now);
-                        bmp
+                        (bmp, Some(pix))
                     }
                 };
                 if matches!(job, Job::PreviewBase(..)) {
@@ -412,7 +427,7 @@ impl Shared {
                     return;
                 };
                 let Some(pix) = motor::sync::guard(|| {
-                    let mut pix = to_pixmap(&base);
+                    let mut pix = fresh_pix.unwrap_or_else(|| to_pixmap(&base));
                     render::render_tile_over(&annots, &page, z, 0, 0, &mut pix);
                     pix
                 }) else {
@@ -434,9 +449,9 @@ impl Shared {
             Job::Composite(k, _) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
                 // El dibujo de la hoja: guardado de antes (lo normal al anotar)
-                // o se pinta ahora.
-                let base = match self.tile(&Job::Tile(k)) {
-                    Some(b) => b,
+                // o se pinta ahora (reaprovechando el Pixmap si hace falta).
+                let (base, fresh_pix) = match self.tile(&Job::Tile(k)) {
+                    Some(b) => (b, None),
                     None => {
                         let Some(pix) = motor::sync::guard(|| render::render_tile(&list, &page, z, x, y, w, h)) else {
                             return fail();
@@ -444,7 +459,7 @@ impl Shared {
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
                         self.tiles.lk().insert(Job::Tile(k), bmp.clone(), bytes, now);
-                        bmp
+                        (bmp, Some(pix))
                     }
                 };
                 let Some(annots) = self.annot_list(page_idx, gen) else { return };
@@ -454,7 +469,7 @@ impl Shared {
                     return;
                 }
                 let Some(pix) = motor::sync::guard(|| {
-                    let mut pix = to_pixmap(&base);
+                    let mut pix = fresh_pix.unwrap_or_else(|| to_pixmap(&base));
                     render::render_tile_over(&annots, &page, z, x, y, &mut pix);
                     pix
                 }) else {
@@ -470,6 +485,7 @@ impl Shared {
 
 pub struct Engine {
     pub shared: Arc<Shared>,
+    budgets: Budgets,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -495,19 +511,21 @@ impl Engine {
             aver: Mutex::new(HashMap::new()),
             aver_base: AtomicU32::new(0),
         });
-        // Dejamos un núcleo libre para la interfaz.
+        // Dejamos un núcleo libre para la interfaz y acotamos para evitar
+        // saturación térmica en móviles/tablets big.LITTLE.
+        let max_workers = if cfg!(target_os = "android") { 4 } else { 12 };
         let n = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .saturating_sub(1)
-            .max(1);
+            .clamp(1, max_workers);
         let workers = (0..n)
             .map(|_| {
                 let s = shared.clone();
                 std::thread::spawn(move || worker(s))
             })
             .collect();
-        Engine { shared, workers }
+        Engine { shared, budgets, workers }
     }
 }
 
@@ -516,7 +534,7 @@ impl Engine {
     /// que la edición no ha tocado: al anotar no se vuelve a leer la hoja
     /// (en un plano, más de un segundo), solo se repintan las anotaciones.
     pub fn successor(&self, doc: Document, scope: &Scope, notify: Box<dyn Fn() + Send + Sync>) -> Engine {
-        let e = Engine::new(doc, Budgets::default(), notify);
+        let e = Engine::new(doc, self.budgets, notify);
         if *scope == Scope::All {
             return e;
         }
