@@ -28,7 +28,7 @@ use std::time::{Duration, Instant, SystemTime};
 use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
 use visor_core::motor::render::geom::Pt;
-use visor_core::ui::{draw_stroke, Canvas, Text};
+use visor_core::ui::{draw_stroke, draw_stroke_multiply, Canvas, Text};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -133,7 +133,6 @@ pub struct Screen {
     /// Aviso abajo (o en el centro si no hay nada más).
     message: Option<String>,
     buttons: Vec<(Button, [f64; 4])>,
-    view: Vec<u32>,
     /// Tras un doble toque (el siguiente vuelve al ancho de página).
     zoomed: bool,
     /// Ya se ajustó la primera vez que hubo tamaño.
@@ -174,7 +173,6 @@ impl Screen {
             scale,
             message: None,
             buttons: Vec::new(),
-            view: Vec::new(),
             zoomed: false,
             fitted: false,
             library: None,
@@ -328,7 +326,6 @@ impl Screen {
         let bar = (self.bar_height() as usize).min(h);
         let (vw, vh) = (w, h - bar);
         self.height = h as f64;
-        buf.fill(BG);
         let mut wake = None;
         if let Some(v) = self.viewer.as_mut() {
             if vw > 0 && vh > 0 {
@@ -337,24 +334,24 @@ impl Screen {
                     v.fit_width();
                     self.fitted = true;
                 }
-                self.view.resize(vw * vh, 0);
-                wake = v.render(&mut self.view, vw as u32, vh as u32);
-                for row in 0..vh {
-                    let o = (row + bar) * w;
-                    buf[o..o + vw].copy_from_slice(&self.view[row * vw..(row + 1) * vw]);
-                }
+                // Pinta directamente en la zona de la hoja dentro de `buf` (sin búfer intermedio ni copia extra).
+                wake = v.render(&mut buf[bar * w..h * w], vw as u32, vh as u32);
             }
             self.paint_stroke(buf, w, h, bar);
         } else if self.library.is_some() {
             self.paint_library(buf, w, h, bar);
         } else {
+            buf[bar * w..h * w].fill(BG);
             self.paint_welcome(buf, w, h);
         }
         self.paint_message(buf, w, h);
         self.paint_bar(buf, w, h, bar);
         // Deslizamiento en curso, o pulsación larga por detectar.
         if self.fling.is_some() {
-            let soon = Instant::now() + Duration::from_millis(16);
+            // En Android NativeWindow sincroniza con VSync (60/90/120 Hz);
+            // 8 ms permite aprovechar pantallas de 120 Hz sin saltarse cuadros.
+            let step = if cfg!(target_os = "android") { 8 } else { 14 };
+            let soon = Instant::now() + Duration::from_millis(step);
             wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
         }
         if let Some(t) = self.gestures.next_poll() {
@@ -373,7 +370,7 @@ impl Screen {
     }
 
     /// El trazo que se está pintando (el subrayador, mezclado con la página
-    /// como quedará en el PDF).
+    /// como quedará en el PDF, sin reservar un búfer temporal gigante).
     fn paint_stroke(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let Some((tool, pts)) = &self.stroke else { return };
         if *tool == Ink::Eraser || pts.is_empty() {
@@ -382,41 +379,11 @@ impl Screen {
         let (width, rgb) = self.stroke_style(*tool);
         let color = rgb_u32(rgb);
         let sp: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
+        let mut cv = Canvas { px: buf, w, h };
         if *tool == Ink::Pen {
-            let mut cv = Canvas { px: buf, w, h };
             draw_stroke(&mut cv, &sp, width as f32, color);
-            return;
-        }
-        // Subrayador: se pinta aparte sobre blanco y se multiplica.
-        let m = width / 2.0 + 2.0;
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for &(x, y) in &sp {
-            x0 = x0.min(x as f64);
-            y0 = y0.min(y as f64);
-            x1 = x1.max(x as f64);
-            y1 = y1.max(y as f64);
-        }
-        let bx0 = (x0 - m).floor().max(0.0) as usize;
-        let by0 = (y0 - m).floor().max(bar as f64) as usize;
-        let bx1 = ((x1 + m).ceil() as usize).min(w);
-        let by1 = ((y1 + m).ceil() as usize).min(h);
-        if bx1 <= bx0 || by1 <= by0 {
-            return;
-        }
-        let (bw, bh) = (bx1 - bx0, by1 - by0);
-        let mut tmp = vec![0xFFFFFFu32; bw * bh];
-        let local: Vec<(f32, f32)> = sp.iter().map(|&(x, y)| (x - bx0 as f32, y - by0 as f32)).collect();
-        draw_stroke(&mut Canvas { px: &mut tmp, w: bw, h: bh }, &local, width as f32, color);
-        let mul = |a: u32, b: u32, sh: u32| (((a >> sh) & 0xFF) * ((b >> sh) & 0xFF) / 255) << sh;
-        for row in 0..bh {
-            for col in 0..bw {
-                let t = tmp[row * bw + col];
-                if t != 0xFFFFFF {
-                    let o = (by0 + row) * w + bx0 + col;
-                    let d = buf[o];
-                    buf[o] = mul(d, t, 16) | mul(d, t, 8) | mul(d, t, 0);
-                }
-            }
+        } else {
+            draw_stroke_multiply(&mut cv, &sp, width as f32, color, bar as i32);
         }
     }
 

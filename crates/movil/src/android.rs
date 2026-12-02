@@ -111,6 +111,8 @@ pub fn main(app: AndroidApp) {
     let mut redraw = true;
     let mut next: Option<Instant> = None;
     let mut was_busy = false;
+    let mut check_jni = true;
+    let mut last_jni = Instant::now();
     let mut quit = false;
     while !quit {
         let timeout = if redraw && window.is_some() {
@@ -125,6 +127,7 @@ pub fn main(app: AndroidApp) {
                     window = app.native_window();
                     size = (0, 0);
                     redraw = true;
+                    check_jni = true;
                 }
                 MainEvent::TerminateWindow { .. } => window = None,
                 MainEvent::ConfigChanged { .. } => {
@@ -133,9 +136,11 @@ pub fn main(app: AndroidApp) {
                 }
                 MainEvent::WindowResized { .. }
                 | MainEvent::RedrawNeeded { .. }
-                | MainEvent::ContentRectChanged { .. }
-                | MainEvent::GainedFocus
-                | MainEvent::Resume { .. } => redraw = true,
+                | MainEvent::ContentRectChanged { .. } => redraw = true,
+                MainEvent::GainedFocus | MainEvent::Resume { .. } => {
+                    redraw = true;
+                    check_jni = true;
+                }
                 // Al salir de la app se guarda lo pintado.
                 MainEvent::Pause | MainEvent::Stop | MainEvent::SaveState { .. } => {
                     if let Some(e) = screen.save() {
@@ -156,6 +161,7 @@ pub fn main(app: AndroidApp) {
         for a in actions {
             match a {
                 Action::Import => {
+                    check_jni = true;
                     if let Err(e) = platform.import() {
                         screen.set_message(e);
                     }
@@ -171,23 +177,31 @@ pub fn main(app: AndroidApp) {
             redraw = true;
         }
         // Lo que llega del sistema: importados, «Abrir con», «Compartir».
-        while let Some(r) = platform.take() {
-            match r {
-                Ok(p) => {
-                    screen.close();
-                    screen.open(&p, make_notify());
+        // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
+        // al volver a primer plano, al importar, o como mucho cada 250 ms.
+        let poll_jni = check_jni || was_busy || last_jni.elapsed() >= Duration::from_millis(250);
+        if poll_jni {
+            check_jni = false;
+            last_jni = Instant::now();
+            while let Some(r) = platform.take() {
+                match r {
+                    Ok(p) => {
+                        screen.close();
+                        screen.open(&p, make_notify());
+                    }
+                    Err(e) => screen.set_message(e),
                 }
-                Err(e) => screen.set_message(e),
+                redraw = true;
             }
-            redraw = true;
+            let busy = platform.busy();
+            if busy != was_busy {
+                was_busy = busy;
+                screen.set_importing(busy);
+                screen.refresh_library();
+                redraw = true;
+            }
         }
-        let busy = platform.busy();
-        if busy != was_busy {
-            was_busy = busy;
-            screen.set_importing(busy);
-            screen.refresh_library();
-            redraw = true;
-        }
+        let busy = was_busy;
         if pending.swap(false, Ordering::AcqRel) {
             redraw = true;
         }
@@ -218,20 +232,21 @@ pub fn main(app: AndroidApp) {
     let _ = screen.save();
 }
 
-/// Copia la imagen a la ventana (nuestros píxeles son 0xRRGGBB; la ventana,
-/// bytes R, G, B, X).
+/// Copia la imagen a la ventana (nuestros píxeles son 0x00RRGGBB; la ventana,
+/// bytes R, G, B, X). Sin comprobaciones de límites por píxel para que LLVM
+/// fusione a escrituras de 32 bits y vectorice con NEON en ARM64.
 fn present(win: &NativeWindow, buf: &[u32], w: usize, h: usize) {
     let Ok(mut lock) = win.lock(None) else { return };
     let lw = lock.width().min(w);
     let Some(lines) = lock.lines() else { return };
     for (row, line) in lines.enumerate().take(h) {
         let src = &buf[row * w..row * w + lw];
-        for (i, px) in src.iter().enumerate() {
-            let [b, g, r, _] = px.to_le_bytes();
-            line[i * 4].write(r);
-            line[i * 4 + 1].write(g);
-            line[i * 4 + 2].write(b);
-            line[i * 4 + 3].write(255);
+        for (dst, &px) in line.chunks_exact_mut(4).take(lw).zip(src) {
+            let [r, g, b, a] = ((px.swap_bytes() >> 8) | 0xFF00_0000).to_le_bytes();
+            dst[0].write(r);
+            dst[1].write(g);
+            dst[2].write(b);
+            dst[3].write(a);
         }
     }
 }
