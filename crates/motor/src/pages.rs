@@ -14,11 +14,13 @@ use crate::error::{Error, Result};
 use crate::object::{Dict, ObjRef, Object, Stream, StreamData};
 use crate::writer::Update;
 
-/// Una página del resultado: de este documento o del otro, con un giro extra.
+/// Una página del resultado: de este documento, de otro o una hoja en blanco.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageSrc {
     Own(usize),
     Other(usize),
+    /// Página en blanco con ancho y alto en puntos PDF (guardados como bits IEEE-754).
+    Blank { w_bits: u64, h_bits: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,16 @@ impl PageSpec {
     pub fn own(i: usize) -> PageSpec {
         PageSpec {
             src: PageSrc::Own(i),
+            rotate: 0,
+        }
+    }
+
+    pub fn blank(width: f64, height: f64) -> PageSpec {
+        PageSpec {
+            src: PageSrc::Blank {
+                w_bits: width.max(1.0).to_bits(),
+                h_bits: height.max(1.0).to_bits(),
+            },
             rotate: 0,
         }
     }
@@ -171,9 +183,38 @@ fn flat_page(pg: &Page, extra_rot: i32) -> Dict {
     d
 }
 
+/// Clona las anotaciones de una página duplicada como objetos independientes
+/// para que pintar, mover o borrar en la copia no altere la página original.
+fn clone_annots(doc: &Document, annots_obj: &Object, new_page: ObjRef, up: &mut Update) -> Object {
+    let Ok(resolved) = doc.resolve(annots_obj) else {
+        return Object::Array(Vec::new());
+    };
+    let Some(items) = resolved.as_array() else {
+        return Object::Array(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Ok(obj) = doc.resolve(item) else { continue };
+        let cloned = match &*obj {
+            Object::Dict(d) => {
+                let mut d = d.clone();
+                if d.get(b"P").is_some() {
+                    d.insert(b"P".to_vec(), Object::Ref(new_page));
+                }
+                Object::Dict(d)
+            }
+            other => other.clone(),
+        };
+        let r = up.add(cloned);
+        out.push(Object::Ref(r));
+    }
+    Object::Array(out)
+}
+
 /// Rehace la lista de páginas del documento según `specs` (en ese orden):
-/// sirve para girar, borrar, mover, duplicar e insertar páginas de `other`.
-/// Devuelve el PDF completo nuevo (actualización incremental).
+/// sirve para girar, borrar, mover, duplicar, insertar páginas en blanco e
+/// insertar páginas de `other`. Devuelve el PDF completo nuevo (actualización
+/// incremental).
 pub fn rebuild(doc: &Document, other: Option<&Document>, specs: &[PageSpec]) -> Result<Vec<u8>> {
     if doc.is_encrypted() || other.is_some_and(|o| o.is_encrypted()) {
         return Err(Error::Unsupported("organizar páginas de PDFs cifrados (todavía)".into()));
@@ -192,13 +233,35 @@ pub fn rebuild(doc: &Document, other: Option<&Document>, specs: &[PageSpec]) -> 
                 let pg = doc.page(i)?;
                 let mut d = flat_page(&pg, spec.rotate);
                 d.insert(b"Parent".to_vec(), Object::Ref(root));
-                // Una página que aparece dos veces necesita otro objeto.
+                // Una página que aparece dos veces necesita otro objeto y
+                // copias independientes de sus anotaciones.
                 let r = if used.insert(pg.id) {
                     up.set(pg.id, Object::Dict(d));
                     pg.id
                 } else {
-                    up.add(Object::Dict(d))
+                    let nr = up.reserve_ref();
+                    if let Some(annots) = d.get(b"Annots").cloned() {
+                        let cloned = clone_annots(doc, &annots, nr, &mut up);
+                        d.insert(b"Annots".to_vec(), cloned);
+                    }
+                    up.set(nr, Object::Dict(d));
+                    nr
                 };
+                kids.push(Object::Ref(r));
+            }
+            PageSrc::Blank { w_bits, h_bits } => {
+                let w = f64::from_bits(w_bits).max(1.0);
+                let h = f64::from_bits(h_bits).max(1.0);
+                let mut d = Dict::new();
+                d.insert(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+                d.insert(b"Parent".to_vec(), Object::Ref(root));
+                d.insert(b"MediaBox".to_vec(), rect_obj(&Rect { x0: 0.0, y0: 0.0, x1: w, y1: h }));
+                d.insert(b"Resources".to_vec(), Object::Dict(Dict::new()));
+                let rot = norm_rot(spec.rotate);
+                if rot != 0 {
+                    d.insert(b"Rotate".to_vec(), Object::Int(rot as i64));
+                }
+                let r = up.add(Object::Dict(d));
                 kids.push(Object::Ref(r));
             }
             PageSrc::Other(i) => {

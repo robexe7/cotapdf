@@ -1737,6 +1737,38 @@ impl Viewer {
         Ok(count)
     }
 
+    /// Inserta una página en blanco (del mismo tamaño que `after`) justo después
+    /// de `after`, salta a ella y devuelve su índice.
+    pub fn insert_blank_page_after(&mut self, after: usize) -> motor::Result<usize> {
+        let doc = &self.engine.shared.doc;
+        let n = doc.page_count();
+        let ref_page = after.min(n.saturating_sub(1));
+        let (w, h) = doc.page(ref_page).map(|p| p.size()).unwrap_or((595.28, 841.89));
+        let at = if n == 0 { 0 } else { (ref_page + 1).min(n) };
+        let mut specs = motor::pages::all_pages(doc);
+        specs.insert(at, motor::pages::PageSpec::blank(w, h));
+        let bytes = motor::pages::rebuild(doc, None, &specs)?;
+        self.apply_pages(bytes, at)?;
+        Ok(at)
+    }
+
+    /// Duplica `page` (con copias independientes de sus anotaciones) justo a
+    /// continuación, salta a la copia y devuelve su índice.
+    pub fn duplicate_page(&mut self, page: usize) -> motor::Result<usize> {
+        let doc = &self.engine.shared.doc;
+        let n = doc.page_count();
+        if n == 0 {
+            return Err(motor::Error::invalid("el documento no tiene páginas"));
+        }
+        let page = page.min(n - 1);
+        let at = page + 1;
+        let mut specs = motor::pages::all_pages(doc);
+        specs.insert(at, motor::pages::PageSpec::own(page));
+        let bytes = motor::pages::rebuild(doc, None, &specs)?;
+        self.apply_pages(bytes, at)?;
+        Ok(at)
+    }
+
     /// PDF nuevo con solo estas páginas.
     pub fn extract_pages(&self, pages: &[usize]) -> motor::Result<Vec<u8>> {
         motor::pages::extract(&self.engine.shared.doc, pages)

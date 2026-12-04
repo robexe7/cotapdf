@@ -37,11 +37,12 @@ mod ui_tablet;
 
 use ui_tablet::{
     downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
-    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_back, icon_close, icon_color_wheel,
-    icon_eraser, icon_fit_page, icon_fit_width, icon_grip, icon_highlighter, icon_next, icon_pen,
-    icon_sidebar, icon_undo, parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32,
-    ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG,
-    SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_back, icon_close,
+    icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
+    icon_highlighter, icon_next, icon_pen, icon_sidebar, icon_undo, parse_hex, stroke_circle,
+    stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG,
+    DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY,
+    TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
 };
 
 /// Aviso de que hay mosaicos nuevos que pintar.
@@ -79,6 +80,7 @@ enum Button {
     Prev,
     Next,
     Sidebar,
+    PageMenu,
     FitPage,
     FitWidth,
     Back,
@@ -126,6 +128,7 @@ enum Popover {
         hex_fresh: bool,
     },
     Size,
+    Page,
 }
 
 /// Acción dentro de un panel flotante.
@@ -137,6 +140,8 @@ enum PopHit {
     HexClear,
     SizePreset(usize),
     ToggleStraight,
+    InsertBlankPage,
+    DuplicatePage,
     Close,
 }
 
@@ -281,9 +286,13 @@ pub struct Screen {
     sidebar_drag: Option<SidebarDrag>,
     sidebar_width: f64,
     sidebar_close_rect: Option<[f64; 4]>,
+    sidebar_add_blank_rect: Option<[f64; 4]>,
+    sidebar_dup_rect: Option<[f64; 4]>,
     sidebar_thumbs: Vec<(usize, [f64; 4])>,
     sidebar_last_page: Option<usize>,
     thumb_cache: HashMap<(usize, usize, u32), Arc<(u32, u32, Vec<u32>)>>,
+    /// Caja del botón `+Página` en la barra superior (para anclar su menú).
+    page_btn_rect: Option<[f64; 4]>,
 
     /// Indicador flotante de página («Pág. 4 de 12») al desplazarse.
     page_toast_until: f64,
@@ -368,9 +377,12 @@ impl Screen {
             sidebar_drag: None,
             sidebar_width: 0.0,
             sidebar_close_rect: None,
+            sidebar_add_blank_rect: None,
+            sidebar_dup_rect: None,
             sidebar_thumbs: Vec::new(),
             sidebar_last_page: None,
             thumb_cache: HashMap::new(),
+            page_btn_rect: None,
             page_toast_until: f64::MIN,
             saved_pages: HashMap::new(),
             pending_page: None,
@@ -453,6 +465,53 @@ impl Screen {
     /// Abre el selector de grosor para la herramienta actual (bolígrafo, subrayador o borrador).
     pub fn open_size_picker(&mut self) {
         self.popover = Some(Popover::Size);
+    }
+
+    /// Abre el menú de páginas (añadir página en blanco o duplicar la actual).
+    pub fn open_page_menu(&mut self) {
+        self.popover = Some(Popover::Page);
+    }
+
+    /// Inserta una página en blanco (del mismo tamaño que la actual) justo a continuación.
+    pub fn add_blank_page(&mut self) -> bool {
+        self.popover = None;
+        let Some(v) = self.viewer.as_mut() else { return false };
+        let cur = v.current_page();
+        match v.insert_blank_page_after(cur) {
+            Ok(_) => {
+                self.thumb_cache.clear();
+                self.sidebar_last_page = None;
+                self.show_page_toast();
+                self.persist_current_page();
+                self.schedule_autosave();
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("No se pudo añadir página: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Duplica la página actual justo a continuación (con anotaciones independientes).
+    pub fn duplicate_current_page(&mut self) -> bool {
+        self.popover = None;
+        let Some(v) = self.viewer.as_mut() else { return false };
+        let cur = v.current_page();
+        match v.duplicate_page(cur) {
+            Ok(_) => {
+                self.thumb_cache.clear();
+                self.sidebar_last_page = None;
+                self.show_page_toast();
+                self.persist_current_page();
+                self.schedule_autosave();
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("No se pudo duplicar página: {e}"));
+                false
+            }
+        }
     }
 
     /// Aplica un color HEX (p. ej. `"#FF6B00"`) a la ranura activa del bolígrafo o subrayador.
@@ -799,6 +858,8 @@ impl Screen {
             } else {
                 self.sidebar_thumbs.clear();
                 self.sidebar_close_rect = None;
+                self.sidebar_add_blank_rect = None;
+                self.sidebar_dup_rect = None;
                 self.sidebar_width = 0.0;
                 if let Some(v) = self.viewer.as_mut() {
                     v.want_thumbnails(1, 0);
@@ -1010,10 +1071,11 @@ impl Screen {
         cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG);
         cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER);
 
-        // Cabecera del panel lateral.
+        // Cabecera + tira de acciones (+ Blanca / Duplicar) del panel lateral.
         let hh = 42.0 * s;
+        let act_h = 38.0 * s;
         let header_y = top;
-        let list_y = top + hh;
+        let list_y = top + hh + act_h;
         let list_h = (h as f32 - list_y).max(0.0);
 
         self.sidebar_thumbs.clear();
@@ -1137,9 +1199,9 @@ impl Screen {
             req_range = Some((first, (last + 2).min(n - 1)));
         }
 
-        // Cabecera pintada encima para recortar limpiamente el scroll.
-        cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, (header_y + hh) as i32, SIDEBAR_BG);
-        cv.fill(0, (header_y + hh - (1.0 * s).max(1.0)) as i32, sw as i32, (header_y + hh) as i32, DIVIDER);
+        // Cabecera + botones rápidos (+ Blanca / Duplicar) pintados encima para recortar el scroll.
+        cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, list_y as i32, SIDEBAR_BG);
+        cv.fill(0, (list_y - (1.0 * s).max(1.0)) as i32, sw as i32, list_y as i32, DIVIDER);
         if let Some(b) = self.bold.as_mut() {
             let title = format!("Páginas ({n})");
             let sz = 13.5 * s;
@@ -1152,6 +1214,30 @@ impl Screen {
         fill_rrect(&mut cv, cx0, cy0, cs, cs, cs * 0.5, SURFACE_ALT, 255);
         icon_close(&mut cv, cx0 + cs * 0.5, cy0 + cs * 0.5, s * 0.85, TEXT_SECONDARY);
         self.sidebar_close_rect = Some([cx0 as f64, cy0 as f64, (cx0 + cs) as f64, (cy0 + cs) as f64]);
+
+        // Dos accesos rápidos: [+ Blanca] y [Duplicar].
+        let apad = 10.0 * s;
+        let agap = 6.0 * s;
+        let abw = ((sw - 2.0 * apad - agap) * 0.5).max(30.0 * s);
+        let abh = 28.0 * s;
+        let aby = header_y + hh + (act_h - abh) * 0.5 - 1.0 * s;
+        let ax0 = apad;
+        let ax1 = apad + abw + agap;
+        fill_rrect(&mut cv, ax0, aby, abw, abh, 8.0 * s, ACCENT_SOFT, 255);
+        stroke_rrect(&mut cv, ax0, aby, abw, abh, 8.0 * s, (1.1 * s).max(1.0), ACCENT, 210);
+        fill_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, SURFACE_ALT, 255);
+        stroke_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, 200);
+        if let Some(t) = self.text.as_mut() {
+            let asz = 11.5 * s;
+            let l1 = t.fit("+ Blanca", asz, abw - 8.0 * s);
+            let w1 = t.width(&l1, asz);
+            t.draw(&mut cv, ax0 + (abw - w1) * 0.5, aby + abh * 0.5 + asz * 0.35, &l1, asz, TEXT_PRIMARY);
+            let l2 = t.fit("Duplicar", asz, abw - 8.0 * s);
+            let w2 = t.width(&l2, asz);
+            t.draw(&mut cv, ax1 + (abw - w2) * 0.5, aby + abh * 0.5 + asz * 0.35, &l2, asz, TEXT_PRIMARY);
+        }
+        self.sidebar_add_blank_rect = Some([ax0 as f64, aby as f64, (ax0 + abw) as f64, (aby + abh) as f64]);
+        self.sidebar_dup_rect = Some([ax1 as f64, aby as f64, (ax1 + abw) as f64, (aby + abh) as f64]);
 
         if let (Some(v), Some((a, b))) = (self.viewer.as_mut(), req_range) {
             v.want_thumbnails(a, b);
@@ -1317,9 +1403,11 @@ impl Screen {
         let info = self.viewer.as_ref().map(|v| (v.current_page(), v.page_count(), v.title().to_string()));
         let has_library = self.library.is_some();
         let sidebar_open = self.sidebar_open;
+        let page_open = matches!(self.popover, Some(Popover::Page));
 
         let mut cv = Canvas { px: buf, w, h };
         self.buttons.clear();
+        self.page_btn_rect = None;
 
         // Fondo de la barra de estado + cabecera limpia de 1 fila.
         cv.fill(0, 0, w as i32, top_end as i32, TOP_BAR_BG);
@@ -1368,7 +1456,34 @@ impl Screen {
                     if sidebar_open { ACCENT } else { TEXT_PRIMARY },
                 );
                 self.buttons.push((Button::Sidebar, [lx as f64, y0 as f64, (lx + sb_w) as f64, (y0 + bh) as f64]));
-                lx += sb_w + 12.0 * s;
+                lx += sb_w + 8.0 * s;
+
+                // Botón añadir / duplicar página (estilo GoodNotes).
+                let pg_w = 36.0 * s;
+                fill_rrect(
+                    &mut cv,
+                    lx,
+                    y0,
+                    pg_w,
+                    bh,
+                    9.0 * s,
+                    if page_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    255,
+                );
+                if page_open {
+                    stroke_rrect(&mut cv, lx, y0, pg_w, bh, 9.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
+                }
+                icon_add_page(
+                    &mut cv,
+                    lx + pg_w * 0.5,
+                    cy,
+                    s,
+                    if page_open { ACCENT } else { TEXT_PRIMARY },
+                );
+                let pgr = [lx as f64, y0 as f64, (lx + pg_w) as f64, (y0 + bh) as f64];
+                self.page_btn_rect = Some(pgr);
+                self.buttons.push((Button::PageMenu, pgr));
+                lx += pg_w + 12.0 * s;
 
                 // Derecha: [FitWidth] [FitPage] · [‹] [ 3 / 12 ] [›]
                 // (Deshacer vive ahora en la barra flotante de herramientas.)
@@ -1861,6 +1976,9 @@ impl Screen {
         let (cur_w, w_min, w_max) = self.active_width_info();
         let ink = self.ink;
         let straight_hl = self.straight_highlight;
+        let cur_page = self.viewer.as_ref().map(|v| v.current_page() + 1).unwrap_or(1);
+        let page_btn = self.page_btn_rect;
+        let bottom_inset = self.bottom_inset as f32;
         let (presets, sel_w) = {
             let (p, i) = self.active_width_presets();
             (*p, i)
@@ -2141,6 +2259,67 @@ impl Screen {
                     ));
                 }
             }
+            Popover::Page => {
+                let pw = (284.0 * s).min(wf - 20.0 * s);
+                let pad = 14.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 52.0 * s;
+                let gap = 8.0 * s;
+                let ph = pad + 24.0 * s + 18.0 * s + 10.0 * s + row_h * 2.0 + gap + pad;
+                let anchor_x = page_btn.map(|r| r[0] as f32).unwrap_or(14.0 * s);
+                let px = anchor_x.clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
+                let py = (bar as f32 + 8.0 * s).min((hf - bottom_inset - ph - 10.0 * s).max(bar as f32 + 6.0 * s));
+
+                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, "Añadir página", 14.5 * s, TEXT_PRIMARY);
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 24.0 * s;
+
+                let ctx = format!("Se insertará después de la pág. {cur_page}");
+                t.draw(&mut cv, px + pad, y + 12.0 * s, &ctx, 11.8 * s, TEXT_SECONDARY);
+                y += 18.0 * s + 10.0 * s;
+
+                // Opción 1: Página en blanco.
+                let sx = px + pad;
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                let bs = 34.0 * s;
+                let bx = sx + 10.0 * s;
+                let by = y + (row_h - bs) * 0.5;
+                fill_rrect(&mut cv, bx, by, bs, bs, 9.0 * s, ACCENT_SOFT, 255);
+                icon_add_page(&mut cv, bx + bs * 0.5, by + bs * 0.5, s * 0.92, ACCENT);
+                let tx = bx + bs + 12.0 * s;
+                bold.draw(&mut cv, tx, y + 22.0 * s, "Página en blanco", 13.8 * s, TEXT_PRIMARY);
+                t.draw(&mut cv, tx, y + 40.0 * s, "Hoja nueva del mismo tamaño", 11.5 * s, TEXT_SECONDARY);
+                self.popover_hits.push((
+                    PopHit::InsertBlankPage,
+                    [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                ));
+                y += row_h + gap;
+
+                // Opción 2: Duplicar página actual.
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                let by2 = y + (row_h - bs) * 0.5;
+                fill_rrect(&mut cv, bx, by2, bs, bs, 9.0 * s, TOP_BAR_BG, 255);
+                icon_duplicate_page(&mut cv, bx + bs * 0.5, by2 + bs * 0.5, s * 0.95, TEXT_PRIMARY);
+                bold.draw(&mut cv, tx, y + 22.0 * s, "Duplicar página", 13.8 * s, TEXT_PRIMARY);
+                let dup_sub = format!("Copia la página {cur_page} tal cual está");
+                t.draw(&mut cv, tx, y + 40.0 * s, &dup_sub, 11.5 * s, TEXT_SECONDARY);
+                self.popover_hits.push((
+                    PopHit::DuplicatePage,
+                    [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                ));
+            }
         }
     }
 
@@ -2306,6 +2485,12 @@ impl Screen {
                 self.straight_highlight = !self.straight_highlight;
                 self.persist_prefs();
             }
+            PopHit::InsertBlankPage => {
+                self.add_blank_page();
+            }
+            PopHit::DuplicatePage => {
+                self.duplicate_current_page();
+            }
         }
     }
 
@@ -2424,6 +2609,18 @@ impl Screen {
             if let Some(cr) = self.sidebar_close_rect {
                 if x >= cr[0] - 6.0 && x <= cr[2] + 6.0 && y >= cr[1] - 6.0 && y <= cr[3] + 6.0 {
                     self.set_sidebar_open(false);
+                    return Some(true);
+                }
+            }
+            if let Some(br) = self.sidebar_add_blank_rect {
+                if x >= br[0] && x < br[2] && y >= br[1] && y < br[3] {
+                    self.add_blank_page();
+                    return Some(true);
+                }
+            }
+            if let Some(dr) = self.sidebar_dup_rect {
+                if x >= dr[0] && x < dr[2] && y >= dr[1] && y < dr[3] {
+                    self.duplicate_current_page();
                     return Some(true);
                 }
             }
@@ -2827,6 +3024,14 @@ impl Screen {
                 self.set_sidebar_open(!self.sidebar_open);
                 return None;
             }
+            Button::PageMenu => {
+                if matches!(self.popover, Some(Popover::Page)) {
+                    self.popover = None;
+                } else {
+                    self.open_page_menu();
+                }
+                return None;
+            }
             Button::Tool(t) => {
                 if self.ink == t {
                     // Volver a pulsar la herramienta activa abre/cierra su selector de grosor.
@@ -2946,8 +3151,18 @@ impl Screen {
             }
             Button::Undo => {
                 if v.can_undo() {
+                    let prev_pages = v.page_count();
                     match v.undo() {
-                        Ok(()) => self.schedule_autosave(),
+                        Ok(()) => {
+                            let changed_pages = v.page_count() != prev_pages;
+                            if changed_pages {
+                                self.thumb_cache.clear();
+                                self.sidebar_last_page = None;
+                                self.show_page_toast();
+                                self.persist_current_page();
+                            }
+                            self.schedule_autosave();
+                        }
                         Err(e) => self.message = Some(format!("No se pudo deshacer: {e}")),
                     }
                 }
@@ -3806,6 +4021,106 @@ mod tests {
         assert_eq!(s2.dock(), Dock::Right);
 
         s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anadir_pagina_en_blanco_y_duplicar_con_anotaciones_independientes() {
+        let dir = std::env::temp_dir().join(format!("cota-paginas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("cuaderno.pdf");
+        // PDF de 2 páginas con tamaños distintos (pág 0 vertical 300×400, pág 1 apaisada 500×300).
+        let objs = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 300] >>",
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        std::fs::write(&pdf_path, &out).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+
+        // Subrayar en la página 1 (índice 0).
+        s.set_ink(Ink::Highlighter);
+        let top = s.bar_height();
+        s.pen(TouchPhase::Started, 150.0, top + 300.0, false);
+        s.pen(TouchPhase::Moved, 450.0, top + 300.0, false);
+        s.pen(TouchPhase::Ended, 450.0, top + 300.0, false);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count(), 1);
+
+        // Abrir el menú [+Página] de la barra superior y pulsar «Duplicar página».
+        s.paint(&mut buf, w, h);
+        let pbtn = s.buttons.iter().find(|(b, _)| *b == Button::PageMenu).expect("botón +Página").1;
+        s.touch(1, TouchPhase::Started, (pbtn[0] + pbtn[2]) * 0.5, (pbtn[1] + pbtn[3]) * 0.5);
+        assert_eq!(s.popover, Some(Popover::Page));
+        s.paint(&mut buf, w, h);
+        let dup_hit = s.popover_hits.iter().find(|(h, _)| *h == PopHit::DuplicatePage).expect("opción Duplicar").1;
+        s.touch(2, TouchPhase::Started, (dup_hit[0] + dup_hit[2]) * 0.5, (dup_hit[1] + dup_hit[3]) * 0.5);
+
+        let v = s.viewer.as_ref().unwrap();
+        assert_eq!(v.page_count(), 3);
+        assert_eq!(v.current_page(), 1);
+        assert_eq!(v.annotations(1).iter().filter(|a| a.subtype == "Ink").count(), 1, "la copia conserva el subrayado");
+
+        // Pintar otro trazo en la copia (pág 1) y comprobar que la original (pág 0) NO se altera.
+        s.paint(&mut buf, w, h);
+        s.pen(TouchPhase::Started, 150.0, top + 450.0, false);
+        s.pen(TouchPhase::Moved, 450.0, top + 450.0, false);
+        s.pen(TouchPhase::Ended, 450.0, top + 450.0, false);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count(), 1);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).iter().filter(|a| a.subtype == "Ink").count(), 2);
+
+        // Ir a la página apaisada (índice 2), abrir panel lateral y pulsar [+ Blanca].
+        s.viewer.as_mut().unwrap().goto_page(2);
+        s.set_sidebar_open(true);
+        s.paint(&mut buf, w, h);
+        let blank_btn = s.sidebar_add_blank_rect.expect("botón + Blanca en sidebar");
+        s.touch(3, TouchPhase::Started, (blank_btn[0] + blank_btn[2]) * 0.5, (blank_btn[1] + blank_btn[3]) * 0.5);
+
+        let v = s.viewer.as_ref().unwrap();
+        assert_eq!(v.page_count(), 4);
+        assert_eq!(v.current_page(), 3);
+        assert_eq!(v.annotations(3).len(), 0, "la nueva hoja debe estar en blanco");
+        // La hoja en blanco hereda la proporción apaisada (300/500 = 0.6) de la página anterior.
+        assert!((v.page_aspect(3) - 0.6).abs() < 0.02, "aspect={}", v.page_aspect(3));
+
+        // Guardar y reabrir desde disco: las 4 páginas y sus anotaciones siguen ahí.
+        s.close();
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf_path, Box::new(|| {}));
+        let v2 = s2.viewer.as_ref().unwrap();
+        assert_eq!(v2.page_count(), 4);
+        assert_eq!(v2.annotations(0).iter().filter(|a| a.subtype == "Ink").count(), 1);
+        assert_eq!(v2.annotations(1).iter().filter(|a| a.subtype == "Ink").count(), 2);
+        assert_eq!(v2.annotations(3).len(), 0);
+
+        // Deshacer sobre una inserción recién hecha la revierte limpiamente.
+        s2.paint(&mut buf, w, h);
+        assert!(s2.add_blank_page());
+        assert_eq!(s2.viewer.as_ref().unwrap().page_count(), 5);
+        s2.button(Button::Undo);
+        assert_eq!(s2.viewer.as_ref().unwrap().page_count(), 4);
+
+        s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -61,6 +61,10 @@ fn main() {
         s.set_dock(movil::Dock::Right);
         s.set_ink(movil::Ink::Highlighter);
         settle(&mut s, &mut buf);
+    } else if s.has_document() && mode == "paginas" {
+        s.set_sidebar_open(true);
+        s.open_page_menu();
+        settle(&mut s, &mut buf);
     } else if s.has_document() {
         // Pellizco: dos dedos que se separan en el centro.
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);

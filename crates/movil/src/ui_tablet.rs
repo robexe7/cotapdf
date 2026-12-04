@@ -363,6 +363,31 @@ pub fn icon_fit_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, cx + 2.5 * s, cy + 2.0 * s, cx, cy + 4.2 * s, (1.4 * s).max(1.0), c, 220);
 }
 
+/// Icono de añadir página (hoja con un signo «+» centrado).
+pub fn icon_add_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.6 * s).max(1.2);
+    let (w, h) = (13.5 * s, 16.5 * s);
+    stroke_rrect(cv, cx - w * 0.5, cy - h * 0.5, w, h, 2.5 * s, t, c, 255);
+    let arm = 3.4 * s;
+    draw_line(cv, cx - arm, cy, cx + arm, cy, t, c, 255);
+    draw_line(cv, cx, cy - arm, cx, cy + arm, t, c, 255);
+}
+
+/// Icono de duplicar página (dos hojas superpuestas).
+pub fn icon_duplicate_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.5 * s).max(1.2);
+    let (w, h) = (11.0 * s, 13.5 * s);
+    // Hoja trasera (esquina superior izquierda).
+    let bx = cx - w * 0.5 - 2.0 * s;
+    let by = cy - h * 0.5 - 2.0 * s;
+    stroke_rrect(cv, bx, by, w, h, 2.2 * s, t, c, 175);
+    // Hoja delantera (esquina inferior derecha).
+    let fx = cx - w * 0.5 + 2.0 * s;
+    let fy = cy - h * 0.5 + 2.0 * s;
+    fill_rrect(cv, fx, fy, w, h, 2.2 * s, POPOVER_BG, 240);
+    stroke_rrect(cv, fx, fy, w, h, 2.2 * s, t, c, 255);
+}
+
 /// Icono de ajustar al ancho.
 pub fn icon_fit_width(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.6 * s).max(1.2);
