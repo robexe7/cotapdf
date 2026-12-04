@@ -8,7 +8,7 @@ use jni::objects::{JObject, JString, JValue};
 use jni::JNIEnv;
 use winit::platform::android::activity::AndroidApp;
 
-use crate::{Platform, TextResult};
+use crate::{Platform, SearchResult, TextResult};
 
 pub struct AndroidPlatform {
     vm: jni::JavaVM,
@@ -105,6 +105,27 @@ impl Platform for AndroidPlatform {
             env.call_method(a, "compartir", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
                 .map(|_| ())
         })
+    }
+
+    fn search(&mut self, initial: &str) -> Result<(), String> {
+        let initial = initial.to_string();
+        self.call(|env, a| {
+            let js = env.new_string(&initial)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "buscarTexto", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        })
+    }
+
+    fn take_search(&mut self) -> Option<SearchResult> {
+        let raw = self.string("takeSearchEvent")?;
+        if let Some(rest) = raw.strip_prefix('Q') {
+            Some(SearchResult::Query(rest.to_string()))
+        } else if raw == "X" {
+            Some(SearchResult::Clear)
+        } else {
+            Some(SearchResult::Cancel)
+        }
     }
 }
 
@@ -236,6 +257,13 @@ pub fn main(app: AndroidApp) {
                         screen.set_message(e);
                     }
                 }
+                Action::Search(initial) => {
+                    check_jni = true;
+                    if let Err(e) = platform.search(&initial) {
+                        screen.cancel_search_input();
+                        screen.set_message(e);
+                    }
+                }
                 Action::Share(p) => {
                     check_jni = true;
                     if let Err(e) = platform.share(&p) {
@@ -245,10 +273,11 @@ pub fn main(app: AndroidApp) {
             }
             redraw = true;
         }
-        // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto.
+        // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto o búsqueda.
         // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
-        // al volver a primer plano, al importar, o como mucho cada 250 ms (100 ms si hay texto abierto).
-        let jni_interval = if screen.is_editing_text() {
+        // al volver a primer plano, al importar, o como mucho cada 250 ms (100 ms si hay diálogo abierto).
+        let dialog_open = screen.is_editing_text() || screen.is_searching_input();
+        let jni_interval = if dialog_open {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(250)
@@ -271,6 +300,11 @@ pub fn main(app: AndroidApp) {
                 screen.finish_text_edit(tr);
                 screen.invalidate_frame();
                 redraw = true;
+            }
+            if let Some(sr) = platform.take_search() {
+                if screen.finish_search_input(sr) {
+                    redraw = true;
+                }
             }
             let busy = platform.busy();
             if busy != was_busy {
@@ -314,8 +348,9 @@ pub fn main(app: AndroidApp) {
                     present(win, &buf, w, h, screen.last_dirty_rect());
                 }
             }
-            if busy || screen.is_editing_text() {
-                let soon = Instant::now() + Duration::from_millis(if screen.is_editing_text() { 120 } else { 300 });
+            let dialog_open = screen.is_editing_text() || screen.is_searching_input();
+            if busy || dialog_open {
+                let soon = Instant::now() + Duration::from_millis(if dialog_open { 120 } else { 300 });
                 next = Some(next.map_or(soon, |t| t.min(soon)));
             }
         }

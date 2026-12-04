@@ -41,12 +41,13 @@ mod ui_tablet;
 
 use ui_tablet::{
     downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
-    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_back, icon_close,
-    icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
-    icon_highlighter, icon_next, icon_pen, icon_redo, icon_share, icon_sidebar, icon_text,
-    icon_undo, parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT,
-    ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG,
-    SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down,
+    icon_arrow_up, icon_back, icon_close, icon_color_wheel, icon_duplicate_page, icon_eraser,
+    icon_fit_page, icon_fit_width, icon_grip, icon_highlighter, icon_next, icon_pen, icon_redo,
+    icon_rotate_cw, icon_search, icon_share, icon_sidebar, icon_text, icon_trash, icon_undo,
+    parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT,
+    BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT,
+    TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
 };
 
 /// Aviso de que hay mosaicos nuevos que pintar.
@@ -57,6 +58,14 @@ pub struct Wake;
 pub enum TextResult {
     Submit(String),
     Delete,
+    Cancel,
+}
+
+/// Resultado del cuadro nativo de búsqueda en el PDF.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchResult {
+    Query(String),
+    Clear,
     Cancel,
 }
 
@@ -92,6 +101,14 @@ pub trait Platform {
     fn share(&mut self, _path: &Path) -> Result<(), String> {
         Err("Compartir PDF está disponible en Android".into())
     }
+    /// Abre un cuadro nativo con teclado para buscar texto en el PDF.
+    fn search(&mut self, _initial: &str) -> Result<(), String> {
+        Err("El buscador con teclado nativo está disponible en Android".into())
+    }
+    /// Recoge el resultado del cuadro de búsqueda nativo.
+    fn take_search(&mut self) -> Option<SearchResult> {
+        None
+    }
 }
 
 /// Escritorio (pruebas): sin importar.
@@ -105,6 +122,7 @@ enum Button {
     Next,
     Sidebar,
     PageMenu,
+    Search,
     Share,
     FitPage,
     FitWidth,
@@ -169,6 +187,17 @@ enum PopHit {
     ToggleStraight,
     InsertBlankPage,
     DuplicatePage,
+    RotatePage,
+    DeletePage,
+    Close,
+}
+
+/// Acción dentro de la pastilla flotante de búsqueda de texto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SearchHit {
+    Edit,
+    Prev,
+    Next,
     Close,
 }
 
@@ -349,6 +378,12 @@ pub struct Screen {
     sidebar_close_rect: Option<[f64; 4]>,
     sidebar_add_blank_rect: Option<[f64; 4]>,
     sidebar_dup_rect: Option<[f64; 4]>,
+    sidebar_move_up_rect: Option<[f64; 4]>,
+    sidebar_move_down_rect: Option<[f64; 4]>,
+    sidebar_rotate_rect: Option<[f64; 4]>,
+    sidebar_delete_rect: Option<[f64; 4]>,
+    /// Página pendiente de confirmar borrado (doble toque para evitar borrados accidentales).
+    confirm_delete_page: Option<usize>,
     sidebar_thumbs: Vec<(usize, [f64; 4])>,
     sidebar_last_page: Option<usize>,
     thumb_cache: HashMap<(usize, usize, u32), Arc<(u32, u32, Vec<u32>)>>,
@@ -387,6 +422,16 @@ pub struct Screen {
     palette_drag: Option<PaletteDrag>,
     /// Estado del camino rápido de dibujo en vivo (evita repintar el PDF entero en cada punto del S Pen).
     live: LiveStrokeState,
+
+    // --- Buscador de texto en el PDF ---
+    /// Consulta activa en el visor (si `Some`, se muestra la pastilla flotante de resultados).
+    search_query: Option<String>,
+    /// Hay un cuadro nativo de búsqueda abierto esperando respuesta.
+    search_input_open: bool,
+    /// Caja actual de la pastilla flotante de búsqueda.
+    search_bar_rect: Option<[f64; 4]>,
+    /// Botones interactivos dentro de la pastilla de búsqueda.
+    search_hits: Vec<(SearchHit, [f64; 4])>,
 }
 
 #[derive(Default)]
@@ -466,6 +511,11 @@ impl Screen {
             sidebar_close_rect: None,
             sidebar_add_blank_rect: None,
             sidebar_dup_rect: None,
+            sidebar_move_up_rect: None,
+            sidebar_move_down_rect: None,
+            sidebar_rotate_rect: None,
+            sidebar_delete_rect: None,
+            confirm_delete_page: None,
             sidebar_thumbs: Vec::new(),
             sidebar_last_page: None,
             thumb_cache: HashMap::new(),
@@ -484,6 +534,10 @@ impl Screen {
             palette_buttons: Vec::new(),
             palette_drag: None,
             live: LiveStrokeState::default(),
+            search_query: None,
+            search_input_open: false,
+            search_bar_rect: None,
+            search_hits: Vec::new(),
         }
     }
 
@@ -570,14 +624,16 @@ impl Screen {
         self.popover = Some(Popover::Size);
     }
 
-    /// Abre el menú de páginas (añadir página en blanco o duplicar la actual).
+    /// Abre el menú de páginas (añadir, duplicar, girar o eliminar la actual).
     pub fn open_page_menu(&mut self) {
+        self.confirm_delete_page = None;
         self.popover = Some(Popover::Page);
     }
 
     /// Inserta una página en blanco (del mismo tamaño que la actual) justo a continuación.
     pub fn add_blank_page(&mut self) -> bool {
         self.popover = None;
+        self.confirm_delete_page = None;
         let Some(v) = self.viewer.as_mut() else { return false };
         let cur = v.current_page();
         match v.insert_blank_page_after(cur) {
@@ -587,6 +643,7 @@ impl Screen {
                 self.show_page_toast();
                 self.persist_current_page();
                 self.schedule_autosave();
+                self.invalidate_frame();
                 true
             }
             Err(e) => {
@@ -599,6 +656,7 @@ impl Screen {
     /// Duplica la página actual justo a continuación (con anotaciones independientes).
     pub fn duplicate_current_page(&mut self) -> bool {
         self.popover = None;
+        self.confirm_delete_page = None;
         let Some(v) = self.viewer.as_mut() else { return false };
         let cur = v.current_page();
         match v.duplicate_page(cur) {
@@ -608,12 +666,114 @@ impl Screen {
                 self.show_page_toast();
                 self.persist_current_page();
                 self.schedule_autosave();
+                self.invalidate_frame();
                 true
             }
             Err(e) => {
                 self.message = Some(format!("No se pudo duplicar página: {e}"));
                 false
             }
+        }
+    }
+
+    /// Gira la página actual 90° en sentido horario (deshacible con Deshacer).
+    pub fn rotate_current_page(&mut self) -> bool {
+        self.confirm_delete_page = None;
+        let Some(v) = self.viewer.as_mut() else { return false };
+        let cur = v.current_page();
+        match v.rotate_pages(&[cur], 90) {
+            Ok(()) => {
+                self.thumb_cache.clear();
+                self.sidebar_last_page = None;
+                self.schedule_autosave();
+                self.invalidate_frame();
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("No se pudo girar la página: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Mueve la página actual una posición hacia arriba (`delta < 0`) o hacia abajo (`delta > 0`).
+    pub fn move_current_page(&mut self, delta: i32) -> bool {
+        self.confirm_delete_page = None;
+        let Some(v) = self.viewer.as_mut() else { return false };
+        let n = v.page_count();
+        let cur = v.current_page();
+        let target = if delta < 0 {
+            if cur == 0 {
+                return false;
+            }
+            cur - 1
+        } else if delta > 0 {
+            if cur + 1 >= n {
+                return false;
+            }
+            cur + 2
+        } else {
+            return false;
+        };
+        match v.move_pages(&[cur], target) {
+            Ok(_) => {
+                self.thumb_cache.clear();
+                self.sidebar_last_page = None;
+                self.show_page_toast();
+                self.persist_current_page();
+                self.schedule_autosave();
+                self.invalidate_frame();
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("No se pudo mover la página: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Borra directamente la página actual (si hay más de una).
+    pub fn delete_current_page(&mut self) -> bool {
+        self.popover = None;
+        self.confirm_delete_page = None;
+        let Some(v) = self.viewer.as_mut() else { return false };
+        if v.page_count() <= 1 {
+            self.message = Some("El PDF necesita al menos una página".into());
+            return false;
+        }
+        let cur = v.current_page();
+        match v.delete_pages(&[cur]) {
+            Ok(()) => {
+                self.thumb_cache.clear();
+                self.sidebar_last_page = None;
+                self.show_page_toast();
+                self.persist_current_page();
+                self.schedule_autosave();
+                self.invalidate_frame();
+                true
+            }
+            Err(e) => {
+                self.message = Some(format!("No se pudo borrar la página: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Pide confirmación en el primer toque y borra la página actual en el segundo.
+    fn request_delete_current_page(&mut self) -> bool {
+        let Some(v) = self.viewer.as_ref() else { return false };
+        if v.page_count() <= 1 {
+            self.confirm_delete_page = None;
+            self.message = Some("El PDF necesita al menos una página".into());
+            return false;
+        }
+        let cur = v.current_page();
+        if self.confirm_delete_page == Some(cur) {
+            self.delete_current_page()
+        } else {
+            self.confirm_delete_page = Some(cur);
+            self.invalidate_frame();
+            false
         }
     }
 
@@ -845,6 +1005,10 @@ impl Screen {
                 self.doc_path = Some(path.to_path_buf());
                 self.stroke = None;
                 self.live = LiveStrokeState::default();
+                self.search_query = None;
+                self.search_input_open = false;
+                self.search_bar_rect = None;
+                self.search_hits.clear();
                 self.pending_text = None;
                 self.text_drag = None;
                 self.text_tap = None;
@@ -861,6 +1025,7 @@ impl Screen {
                 self.sidebar_fling = None;
                 self.sidebar_drag = None;
                 self.sidebar_last_page = None;
+                self.confirm_delete_page = None;
                 self.thumb_cache.clear();
                 self.page_toast_until = f64::MIN;
                 self.autosave_at = None;
@@ -976,6 +1141,10 @@ impl Screen {
         }
         self.stroke = None;
         self.live = LiveStrokeState::default();
+        self.search_query = None;
+        self.search_input_open = false;
+        self.search_bar_rect = None;
+        self.search_hits.clear();
         self.pending_text = None;
         self.text_drag = None;
         self.text_tap = None;
@@ -989,6 +1158,7 @@ impl Screen {
         self.sidebar_open = false;
         self.sidebar_fling = None;
         self.sidebar_drag = None;
+        self.confirm_delete_page = None;
         self.thumb_cache.clear();
         self.pending_page = None;
         self.last_saved_page = None;
@@ -1021,6 +1191,68 @@ impl Screen {
     /// Cancela la edición de caja de texto pendiente.
     pub fn cancel_text_edit(&mut self) {
         self.pending_text = None;
+    }
+
+    /// Hay un cuadro nativo de búsqueda abierto esperando respuesta.
+    pub fn is_searching_input(&self) -> bool {
+        self.search_input_open
+    }
+
+    /// Cancela la espera del cuadro nativo de búsqueda.
+    pub fn cancel_search_input(&mut self) {
+        self.search_input_open = false;
+    }
+
+    /// Inicia una búsqueda de texto en el PDF (vacío = limpia la búsqueda).
+    pub fn start_search(&mut self, query: &str) {
+        let q = query.trim();
+        if q.is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.search_query = Some(q.to_string());
+        if let Some(v) = self.viewer.as_mut() {
+            v.search(q);
+        }
+        self.invalidate_frame();
+    }
+
+    /// Cierra la barra de búsqueda y quita el resaltado de coincidencias.
+    pub fn clear_search(&mut self) {
+        self.search_query = None;
+        self.search_input_open = false;
+        self.search_bar_rect = None;
+        self.search_hits.clear();
+        if let Some(v) = self.viewer.as_mut() {
+            v.clear_search();
+        }
+        self.invalidate_frame();
+    }
+
+    /// Aplica el resultado devuelto por el cuadro nativo de búsqueda.
+    pub fn finish_search_input(&mut self, res: SearchResult) -> bool {
+        self.search_input_open = false;
+        match res {
+            SearchResult::Cancel => false,
+            SearchResult::Clear => {
+                self.clear_search();
+                true
+            }
+            SearchResult::Query(q) => {
+                self.start_search(&q);
+                true
+            }
+        }
+    }
+
+    /// Salta a la siguiente (`forward = true`) o anterior coincidencia de búsqueda.
+    pub fn search_step(&mut self, forward: bool) {
+        if let Some(v) = self.viewer.as_mut() {
+            v.search_step(forward);
+        }
+        self.show_page_toast();
+        self.persist_current_page();
+        self.invalidate_frame();
     }
 
     /// Inicia una nueva caja de texto o abre para editar una existente bajo `(sx, sy_view)`.
@@ -1153,6 +1385,10 @@ impl Screen {
                 self.sidebar_close_rect = None;
                 self.sidebar_add_blank_rect = None;
                 self.sidebar_dup_rect = None;
+                self.sidebar_move_up_rect = None;
+                self.sidebar_move_down_rect = None;
+                self.sidebar_rotate_rect = None;
+                self.sidebar_delete_rect = None;
                 self.sidebar_width = 0.0;
                 if let Some(v) = self.viewer.as_mut() {
                     v.want_thumbnails(1, 0);
@@ -1167,11 +1403,14 @@ impl Screen {
         self.paint_bar(buf, w, h, bar);
         if self.viewer.is_some() {
             self.paint_palette(buf, w, h, bar);
+            self.paint_search_bar(buf, w, h, bar);
             self.paint_page_toast(buf, w, h, bar);
         } else {
             self.palette_rect = None;
             self.palette_handle_rect = None;
             self.palette_buttons.clear();
+            self.search_bar_rect = None;
+            self.search_hits.clear();
         }
         self.paint_popover(buf, w, h, bar);
         self.paint_message(buf, w, h);
@@ -1245,6 +1484,13 @@ impl Screen {
                         dirty = union_rect(Some(dr), Some(pi));
                     }
                 }
+                if let (Some(dr), Some(sr)) = (dirty, self.search_bar_rect) {
+                    let si = rect_f64_to_i32(sr, w, h);
+                    if rects_overlap(dr, si) {
+                        self.paint_search_bar(buf, w, h, bar);
+                        dirty = union_rect(Some(dr), Some(si));
+                    }
+                }
                 self.live.last_dirty = dirty;
                 true
             }
@@ -1279,6 +1525,13 @@ impl Screen {
                         dirty = union_rect(Some(dr), Some(pi));
                     }
                 }
+                if let (Some(dr), Some(sr)) = (dirty, self.search_bar_rect) {
+                    let si = rect_f64_to_i32(sr, w, h);
+                    if rects_overlap(dr, si) {
+                        self.paint_search_bar(buf, w, h, bar);
+                        dirty = union_rect(Some(dr), Some(si));
+                    }
+                }
                 self.live.last_dirty = dirty;
                 true
             }
@@ -1303,6 +1556,15 @@ impl Screen {
         }
         if self.bg_saver.is_active() {
             let soon = Instant::now() + Duration::from_millis(120);
+            wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
+        }
+        if self
+            .viewer
+            .as_ref()
+            .and_then(|v| v.search_status())
+            .is_some_and(|(_, _, done, _, _)| !done)
+        {
+            let soon = Instant::now() + Duration::from_millis(100);
             wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
         }
         if let Some(at) = self.state_save_at {
@@ -1508,11 +1770,12 @@ impl Screen {
         cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG);
         cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER);
 
-        // Cabecera + tira de acciones (+ Blanca / Duplicar) del panel lateral.
+        // Cabecera + 2 filas de acciones (+ Blanca / Duplicar y ↑ / ↓ / ↻ / 🗑).
         let hh = 42.0 * s;
-        let act_h = 38.0 * s;
+        let act1_h = 34.0 * s;
+        let act2_h = 38.0 * s;
         let header_y = top;
-        let list_y = top + hh + act_h;
+        let list_y = top + hh + act1_h + act2_h;
         let list_h = (h as f32 - list_y).max(0.0);
 
         self.sidebar_thumbs.clear();
@@ -1652,12 +1915,12 @@ impl Screen {
         icon_close(&mut cv, cx0 + cs * 0.5, cy0 + cs * 0.5, s * 0.85, TEXT_SECONDARY);
         self.sidebar_close_rect = Some([cx0 as f64, cy0 as f64, (cx0 + cs) as f64, (cy0 + cs) as f64]);
 
-        // Dos accesos rápidos: [+ Blanca] y [Duplicar].
+        // Fila 1 de accesos rápidos: [+ Blanca] y [Duplicar].
         let apad = 10.0 * s;
         let agap = 6.0 * s;
         let abw = ((sw - 2.0 * apad - agap) * 0.5).max(30.0 * s);
         let abh = 28.0 * s;
-        let aby = header_y + hh + (act_h - abh) * 0.5 - 1.0 * s;
+        let aby = header_y + hh + (act1_h - abh) * 0.5;
         let ax0 = apad;
         let ax1 = apad + abw + agap;
         fill_rrect(&mut cv, ax0, aby, abw, abh, 8.0 * s, ACCENT_SOFT, 255);
@@ -1675,6 +1938,74 @@ impl Screen {
         }
         self.sidebar_add_blank_rect = Some([ax0 as f64, aby as f64, (ax0 + abw) as f64, (aby + abh) as f64]);
         self.sidebar_dup_rect = Some([ax1 as f64, aby as f64, (ax1 + abw) as f64, (aby + abh) as f64]);
+
+        // Fila 2 de gestión sobre la página actual: [↑] [↓] [↻] [🗑].
+        let r2y = header_y + hh + act1_h + (act2_h - abh) * 0.5 - 1.0 * s;
+        let r2w = ((sw - 2.0 * apad - 3.0 * agap) * 0.25).max(24.0 * s);
+        let can_up = current > 0;
+        let can_down = current + 1 < n;
+        let can_del = n > 1;
+        let confirm_del = can_del && self.confirm_delete_page == Some(current);
+        let mut rx = apad;
+        let cy2 = r2y + abh * 0.5;
+
+        // Subir página (↑)
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, if can_up { 255 } else { 120 });
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, if can_up { 190 } else { 90 });
+        icon_arrow_up(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_up { TEXT_PRIMARY } else { TEXT_DISABLED });
+        self.sidebar_move_up_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
+        rx += r2w + agap;
+
+        // Bajar página (↓)
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, if can_down { 255 } else { 120 });
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, if can_down { 190 } else { 90 });
+        icon_arrow_down(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_down { TEXT_PRIMARY } else { TEXT_DISABLED });
+        self.sidebar_move_down_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
+        rx += r2w + agap;
+
+        // Girar 90° (↻)
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, 255);
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, 190);
+        icon_rotate_cw(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, TEXT_PRIMARY);
+        self.sidebar_rotate_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
+        rx += r2w + agap;
+
+        // Borrar página (🗑; en rojo al confirmar)
+        fill_rrect(
+            &mut cv,
+            rx,
+            r2y,
+            r2w,
+            abh,
+            8.0 * s,
+            if confirm_del { DANGER } else { SURFACE_ALT },
+            if can_del { 255 } else { 120 },
+        );
+        stroke_rrect(
+            &mut cv,
+            rx,
+            r2y,
+            r2w,
+            abh,
+            8.0 * s,
+            (1.0 * s).max(1.0),
+            if confirm_del { DANGER } else { BORDER },
+            if can_del { 200 } else { 90 },
+        );
+        icon_trash(
+            &mut cv,
+            rx + r2w * 0.5,
+            cy2,
+            s * 0.82,
+            if confirm_del {
+                0xFFFFFF
+            } else if can_del {
+                DANGER
+            } else {
+                TEXT_DISABLED
+            },
+        );
+        self.sidebar_delete_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
 
         if let (Some(v), Some((a, b))) = (self.viewer.as_mut(), req_range) {
             v.want_thumbnails(a, b);
@@ -1806,6 +2137,107 @@ impl Screen {
         }
     }
 
+    /// Pastilla flotante de resultados de búsqueda de texto (consulta, contador, ‹ › y ×).
+    fn paint_search_bar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        self.search_bar_rect = None;
+        self.search_hits.clear();
+        let Some(query) = self.search_query.clone() else { return };
+        let status = self.viewer.as_ref().and_then(|v| v.search_status());
+        let (count, cur_idx, done, scanned, total_pages) = status.unwrap_or((0, None, true, 0, 0));
+        let Some(t) = self.text.as_mut() else { return };
+
+        let s = self.scale as f32;
+        let wf = w as f32;
+        let pad_x = 10.0 * s;
+        let ph = 38.0 * s;
+        let bw = 28.0 * s;
+        let bh = 28.0 * s;
+        let gap = 4.0 * s;
+
+        let counter = if !done {
+            if count > 0 {
+                format!("{count}…")
+            } else if total_pages > 0 {
+                format!("{scanned}/{total_pages}")
+            } else {
+                "…".to_string()
+            }
+        } else if count == 0 {
+            "0".to_string()
+        } else {
+            format!("{}/{count}", cur_idx.unwrap_or(1))
+        };
+
+        let qsz = 13.0 * s;
+        let csz = 12.0 * s;
+        let counter_w = t.width(&counter, csz);
+        let right_controls = counter_w + 10.0 * s + bw * 3.0 + gap * 2.0 + pad_x;
+        let max_pw = (wf - 20.0 * s).min(380.0 * s);
+        let max_qw = (max_pw - pad_x - 24.0 * s - right_controls - 8.0 * s).max(40.0 * s);
+        let q_fit = t.fit(&query, qsz, max_qw);
+        let qw = t.width(&q_fit, qsz).max(44.0 * s);
+        let pw = (pad_x + 24.0 * s + qw + 10.0 * s + right_controls).min(max_pw);
+
+        // Colocar sin pisar la paleta flotante en ninguno de sus 4 bordes.
+        let mut x0 = (wf - pw - 12.0 * s).max(10.0 * s);
+        let mut y0 = bar as f32 + 10.0 * s;
+        if let Some(pr) = self.palette_rect {
+            match self.dock {
+                Dock::Top => {
+                    y0 = (pr[3] as f32 + 8.0 * s).min((h as f32 - self.bottom_inset as f32 - ph - 10.0 * s).max(bar as f32 + 8.0 * s));
+                    x0 = ((wf - pw) * 0.5).max(10.0 * s);
+                }
+                Dock::Right => {
+                    x0 = (pr[0] as f32 - pw - 10.0 * s).max(10.0 * s);
+                }
+                Dock::Left => {
+                    x0 = x0.max(pr[2] as f32 + 10.0 * s).min((wf - pw - 10.0 * s).max(10.0 * s));
+                }
+                Dock::Bottom => {}
+            }
+        }
+
+        let mut cv = Canvas { px: buf, w, h };
+        draw_popover_shadow(&mut cv, x0, y0, pw, ph, ph * 0.5, s);
+        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, POPOVER_BG, 248);
+        stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.2 * s).max(1.0), ACCENT, 220);
+        self.search_bar_rect = Some([x0 as f64, y0 as f64, (x0 + pw) as f64, (y0 + ph) as f64]);
+
+        let cy = y0 + ph * 0.5;
+        let by = y0 + (ph - bh) * 0.5;
+        let mut rx = x0 + pw - pad_x;
+
+        // Botón cerrar [×]
+        rx -= bw;
+        fill_rrect(&mut cv, rx, by, bw, bh, bh * 0.5, SURFACE_ALT, 255);
+        icon_close(&mut cv, rx + bw * 0.5, cy, s * 0.78, TEXT_SECONDARY);
+        self.search_hits.push((SearchHit::Close, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
+        rx -= gap;
+
+        // Botón siguiente [›]
+        rx -= bw;
+        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT, if count > 0 { 255 } else { 110 });
+        icon_next(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+        self.search_hits.push((SearchHit::Next, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
+        rx -= gap;
+
+        // Botón anterior [‹]
+        rx -= bw;
+        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT, if count > 0 { 255 } else { 110 });
+        icon_back(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+        self.search_hits.push((SearchHit::Prev, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
+
+        // Contador de coincidencias
+        let cx = rx - 8.0 * s - counter_w;
+        let cnt_col = if done && count == 0 { DANGER } else { TEXT_SECONDARY };
+        t.draw(&mut cv, cx, cy + csz * 0.35, &counter, csz, cnt_col);
+
+        // Zona clicable izquierda: icono lupa + texto de la consulta (tocar para editar)
+        icon_search(&mut cv, x0 + pad_x + 9.0 * s, cy, s * 0.82, ACCENT);
+        t.draw(&mut cv, x0 + pad_x + 22.0 * s, cy + qsz * 0.35, &q_fit, qsz, TEXT_PRIMARY);
+        self.search_hits.push((SearchHit::Edit, [x0 as f64, y0 as f64, rx as f64, (y0 + ph) as f64]));
+    }
+
     fn paint_message(&mut self, buf: &mut [u32], w: usize, h: usize) {
         let s = self.scale as f32;
         let msg = match (&self.message, self.importing) {
@@ -1842,6 +2274,7 @@ impl Screen {
         let can_share = self.doc_path.is_some();
         let sidebar_open = self.sidebar_open;
         let page_open = matches!(self.popover, Some(Popover::Page));
+        let search_open = self.search_query.is_some();
 
         let mut cv = Canvas { px: buf, w, h };
         self.buttons.clear();
@@ -1929,10 +2362,33 @@ impl Screen {
                     fill_rrect(&mut cv, lx, y0, sh_w, bh, 9.0 * s, SURFACE_ALT, 255);
                     icon_share(&mut cv, lx + sh_w * 0.5, cy, s, TEXT_PRIMARY);
                     self.buttons.push((Button::Share, [lx as f64, y0 as f64, (lx + sh_w) as f64, (y0 + bh) as f64]));
-                    lx += sh_w + 12.0 * s;
-                } else {
-                    lx += 4.0 * s;
+                    lx += sh_w + 8.0 * s;
                 }
+
+                // Botón buscar texto en el PDF.
+                let sr_w = 36.0 * s;
+                fill_rrect(
+                    &mut cv,
+                    lx,
+                    y0,
+                    sr_w,
+                    bh,
+                    9.0 * s,
+                    if search_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    255,
+                );
+                if search_open {
+                    stroke_rrect(&mut cv, lx, y0, sr_w, bh, 9.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
+                }
+                icon_search(
+                    &mut cv,
+                    lx + sr_w * 0.5,
+                    cy,
+                    s,
+                    if search_open { ACCENT } else { TEXT_PRIMARY },
+                );
+                self.buttons.push((Button::Search, [lx as f64, y0 as f64, (lx + sr_w) as f64, (y0 + bh) as f64]));
+                lx += sr_w + 10.0 * s;
 
                 // Derecha: [FitWidth] [FitPage] · [‹] [ 3 / 12 ] [›]
                 // (Deshacer vive ahora en la barra flotante de herramientas.)
@@ -2435,7 +2891,10 @@ impl Screen {
         let (cur_w, w_min, w_max) = self.active_width_info();
         let ink = self.ink;
         let straight_hl = self.straight_highlight;
-        let cur_page = self.viewer.as_ref().map(|v| v.current_page() + 1).unwrap_or(1);
+        let cur_page_idx = self.viewer.as_ref().map(|v| v.current_page()).unwrap_or(0);
+        let cur_page = cur_page_idx + 1;
+        let total_pages = self.viewer.as_ref().map(|v| v.page_count()).unwrap_or(1);
+        let confirm_del_page = total_pages > 1 && self.confirm_delete_page == Some(cur_page_idx);
         let page_btn = self.page_btn_rect;
         let bottom_inset = self.bottom_inset as f32;
         let (presets, sel_w) = {
@@ -2738,8 +3197,9 @@ impl Screen {
                 let pad = 14.0 * s;
                 let inner_w = pw - 2.0 * pad;
                 let row_h = 52.0 * s;
+                let row3_h = 38.0 * s;
                 let gap = 8.0 * s;
-                let ph = pad + 24.0 * s + 18.0 * s + 10.0 * s + row_h * 2.0 + gap + pad;
+                let ph = pad + 24.0 * s + 18.0 * s + 10.0 * s + row_h * 2.0 + gap * 2.0 + row3_h + pad;
                 let anchor_x = page_btn.map(|r| r[0] as f32).unwrap_or(14.0 * s);
                 let px = anchor_x.clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
                 let py = (bar as f32 + 8.0 * s).min((hf - bottom_inset - ph - 10.0 * s).max(bar as f32 + 6.0 * s));
@@ -2750,7 +3210,7 @@ impl Screen {
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
-                bold.draw(&mut cv, px + pad, y + 16.0 * s, "Añadir página", 14.5 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, "Página", 14.5 * s, TEXT_PRIMARY);
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
                 fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
@@ -2758,7 +3218,7 @@ impl Screen {
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 24.0 * s;
 
-                let ctx = format!("Se insertará después de la pág. {cur_page}");
+                let ctx = format!("Página {cur_page} de {total_pages}");
                 t.draw(&mut cv, px + pad, y + 12.0 * s, &ctx, 11.8 * s, TEXT_SECONDARY);
                 y += 18.0 * s + 10.0 * s;
 
@@ -2773,7 +3233,7 @@ impl Screen {
                 icon_add_page(&mut cv, bx + bs * 0.5, by + bs * 0.5, s * 0.92, ACCENT);
                 let tx = bx + bs + 12.0 * s;
                 bold.draw(&mut cv, tx, y + 22.0 * s, "Página en blanco", 13.8 * s, TEXT_PRIMARY);
-                t.draw(&mut cv, tx, y + 40.0 * s, "Hoja nueva del mismo tamaño", 11.5 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, tx, y + 40.0 * s, "Hoja nueva después de la actual", 11.5 * s, TEXT_SECONDARY);
                 self.popover_hits.push((
                     PopHit::InsertBlankPage,
                     [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
@@ -2792,6 +3252,57 @@ impl Screen {
                 self.popover_hits.push((
                     PopHit::DuplicatePage,
                     [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                ));
+                y += row_h + gap;
+
+                // Fila 3: [↻ Girar 90°] y [🗑 Eliminar / ¿Eliminar?].
+                let half_w = (inner_w - gap) * 0.5;
+                let cy3 = y + row3_h * 0.5;
+                fill_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, SURFACE_ALT, 255);
+                stroke_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                icon_rotate_cw(&mut cv, sx + 18.0 * s, cy3, s * 0.82, TEXT_PRIMARY);
+                t.draw(&mut cv, sx + 32.0 * s, cy3 + 4.5 * s, "Girar 90°", 12.6 * s, TEXT_PRIMARY);
+                self.popover_hits.push((
+                    PopHit::RotatePage,
+                    [sx as f64, y as f64, (sx + half_w) as f64, (y + row3_h) as f64],
+                ));
+
+                let dx = sx + half_w + gap;
+                let can_del = total_pages > 1;
+                fill_rrect(
+                    &mut cv,
+                    dx,
+                    y,
+                    half_w,
+                    row3_h,
+                    10.0 * s,
+                    if confirm_del_page { DANGER } else { SURFACE_ALT },
+                    if can_del { 255 } else { 120 },
+                );
+                stroke_rrect(
+                    &mut cv,
+                    dx,
+                    y,
+                    half_w,
+                    row3_h,
+                    10.0 * s,
+                    (1.0 * s).max(1.0),
+                    if confirm_del_page { DANGER } else { BORDER },
+                    if can_del { 190 } else { 90 },
+                );
+                let del_col = if confirm_del_page {
+                    0xFFFFFF
+                } else if can_del {
+                    DANGER
+                } else {
+                    TEXT_DISABLED
+                };
+                icon_trash(&mut cv, dx + 18.0 * s, cy3, s * 0.8, del_col);
+                let del_lbl = if confirm_del_page { "¿Eliminar?" } else { "Eliminar" };
+                t.draw(&mut cv, dx + 32.0 * s, cy3 + 4.5 * s, del_lbl, 12.6 * s, del_col);
+                self.popover_hits.push((
+                    PopHit::DeletePage,
+                    [dx as f64, y as f64, (dx + half_w) as f64, (y + row3_h) as f64],
                 ));
             }
         }
@@ -2966,6 +3477,12 @@ impl Screen {
             PopHit::DuplicatePage => {
                 self.duplicate_current_page();
             }
+            PopHit::RotatePage => {
+                self.rotate_current_page();
+            }
+            PopHit::DeletePage => {
+                self.request_delete_current_page();
+            }
         }
     }
 
@@ -3061,6 +3578,7 @@ impl Screen {
                             if let Some(v) = self.viewer.as_mut() {
                                 v.goto_page(page);
                             }
+                            self.confirm_delete_page = None;
                             self.sidebar_last_page = Some(page);
                             self.show_page_toast();
                             self.persist_current_page();
@@ -3083,6 +3601,7 @@ impl Screen {
             self.sidebar_fling = None;
             if let Some(cr) = self.sidebar_close_rect {
                 if x >= cr[0] - 6.0 && x <= cr[2] + 6.0 && y >= cr[1] - 6.0 && y <= cr[3] + 6.0 {
+                    self.confirm_delete_page = None;
                     self.set_sidebar_open(false);
                     return Some(true);
                 }
@@ -3099,6 +3618,31 @@ impl Screen {
                     return Some(true);
                 }
             }
+            if let Some(ur) = self.sidebar_move_up_rect {
+                if x >= ur[0] && x < ur[2] && y >= ur[1] && y < ur[3] {
+                    self.move_current_page(-1);
+                    return Some(true);
+                }
+            }
+            if let Some(mr) = self.sidebar_move_down_rect {
+                if x >= mr[0] && x < mr[2] && y >= mr[1] && y < mr[3] {
+                    self.move_current_page(1);
+                    return Some(true);
+                }
+            }
+            if let Some(rr) = self.sidebar_rotate_rect {
+                if x >= rr[0] && x < rr[2] && y >= rr[1] && y < rr[3] {
+                    self.rotate_current_page();
+                    return Some(true);
+                }
+            }
+            if let Some(tr) = self.sidebar_delete_rect {
+                if x >= tr[0] && x < tr[2] && y >= tr[1] && y < tr[3] {
+                    self.request_delete_current_page();
+                    return Some(true);
+                }
+            }
+            self.confirm_delete_page = None;
             self.sidebar_drag = Some(SidebarDrag {
                 id,
                 start_y: y,
@@ -3221,16 +3765,66 @@ impl Screen {
         Some((None, false))
     }
 
+    /// Intenta consumir un toque o lápiz en la pastilla flotante de resultados de búsqueda.
+    fn handle_search_bar(&mut self, phase: TouchPhase, x: f64, y: f64) -> Option<(Option<Action>, bool)> {
+        let sr = self.search_bar_rect?;
+        if x < sr[0] || x >= sr[2] || y < sr[1] || y >= sr[3] {
+            return None;
+        }
+        if phase != TouchPhase::Started {
+            return Some((None, false));
+        }
+        let hit = self
+            .search_hits
+            .iter()
+            .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            .map(|(h, _)| *h);
+        match hit {
+            Some(SearchHit::Prev) => {
+                self.search_step(false);
+                Some((None, true))
+            }
+            Some(SearchHit::Next) => {
+                self.search_step(true);
+                Some((None, true))
+            }
+            Some(SearchHit::Close) => {
+                self.clear_search();
+                Some((None, true))
+            }
+            Some(SearchHit::Edit) => {
+                self.search_input_open = true;
+                Some((Some(Action::Search(self.search_query.clone().unwrap_or_default())), true))
+            }
+            None => Some((None, false)),
+        }
+    }
+
     /// Un dedo (o el ratón) se apoya, se mueve o se levanta.
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> (Option<Action>, bool) {
         let t = self.now();
         if let Some(r) = self.handle_popover(id, phase, x, y) {
+            if r {
+                self.invalidate_frame();
+            }
             return (None, r);
         }
         if let Some(res) = self.handle_palette(id, phase, x, y) {
+            if res.1 || res.0.is_some() {
+                self.invalidate_frame();
+            }
+            return res;
+        }
+        if let Some(res) = self.handle_search_bar(phase, x, y) {
+            if res.1 || res.0.is_some() {
+                self.invalidate_frame();
+            }
             return res;
         }
         if let Some(r) = self.handle_sidebar(id, phase, x, y, t) {
+            if r {
+                self.invalidate_frame();
+            }
             return (None, r);
         }
         let bar = self.bar_height();
@@ -3296,6 +3890,12 @@ impl Screen {
             return (None, r);
         }
         if let Some(res) = self.handle_palette(PEN_ID, phase, x, y) {
+            if res.1 || res.0.is_some() {
+                self.invalidate_frame();
+            }
+            return res;
+        }
+        if let Some(res) = self.handle_search_bar(phase, x, y) {
             if res.1 || res.0.is_some() {
                 self.invalidate_frame();
             }
@@ -3502,14 +4102,20 @@ impl Screen {
         }
     }
 
-    /// La tecla Atrás: cierra popover, panel lateral, confirmación o documento.
+    /// La tecla Atrás: cierra popover, búsqueda, panel lateral, confirmación o documento.
     pub fn back(&mut self) -> bool {
         if self.popover.take().is_some() {
             self.drag_control = None;
+            self.confirm_delete_page = None;
             self.invalidate_frame();
             return true;
         }
+        if self.search_query.is_some() {
+            self.clear_search();
+            return true;
+        }
         if self.sidebar_open {
+            self.confirm_delete_page = None;
             self.set_sidebar_open(false);
             self.invalidate_frame();
             return true;
@@ -3614,12 +4220,19 @@ impl Screen {
                 return None;
             }
             Button::PageMenu => {
+                self.confirm_delete_page = None;
                 if matches!(self.popover, Some(Popover::Page)) {
                     self.popover = None;
                 } else {
                     self.open_page_menu();
                 }
                 return None;
+            }
+            Button::Search => {
+                self.popover = None;
+                self.confirm_delete_page = None;
+                self.search_input_open = true;
+                return Some(Action::Search(self.search_query.clone().unwrap_or_default()));
             }
             Button::Share => {
                 self.popover = None;
@@ -3919,6 +4532,7 @@ pub enum Action {
     Open(PathBuf),
     Remove(PathBuf),
     EditText { initial: String, allow_delete: bool },
+    Search(String),
     Share(PathBuf),
 }
 
@@ -4033,6 +4647,12 @@ impl App {
             Action::EditText { initial, allow_delete } => {
                 if let Err(e) = self.platform.edit_text(&initial, allow_delete) {
                     self.screen.cancel_text_edit();
+                    self.screen.set_message(e);
+                }
+            }
+            Action::Search(initial) => {
+                if let Err(e) = self.platform.search(&initial) {
+                    self.screen.cancel_search_input();
                     self.screen.set_message(e);
                 }
             }
@@ -5156,6 +5776,227 @@ mod tests {
         s.pen(TouchPhase::Ended, 360.0, y2, false);
         assert!(s.live.hl_base.is_empty(), "al soltar debe liberarse hl_base");
         assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 2);
+
+        s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gestion_paginas_girar_mover_y_borrar_con_confirmacion() {
+        use visor_core::motor::object::{Dict, ObjRef, Object};
+        use visor_core::motor::writer::write_fresh;
+
+        let dir = std::env::temp_dir().join(format!("cota-pages-ops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("paginas.pdf");
+
+        let mk_page = |w: i64, h: i64| {
+            let mut d = Dict::new();
+            d.insert(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            d.insert(b"Parent".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            d.insert(
+                b"MediaBox".to_vec(),
+                Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(w), Object::Int(h)]),
+            );
+            Object::Dict(d)
+        };
+        let mut cat = Dict::new();
+        cat.insert(b"Type".to_vec(), Object::Name(b"Catalog".to_vec()));
+        cat.insert(b"Pages".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+        let mut pages = Dict::new();
+        pages.insert(b"Type".to_vec(), Object::Name(b"Pages".to_vec()));
+        pages.insert(
+            b"Kids".to_vec(),
+            Object::Array(vec![
+                Object::Ref(ObjRef::new(3, 0)),
+                Object::Ref(ObjRef::new(4, 0)),
+                Object::Ref(ObjRef::new(5, 0)),
+            ]),
+        );
+        pages.insert(b"Count".to_vec(), Object::Int(3));
+        let bytes = write_fresh(
+            &[
+                Object::Dict(cat),
+                Object::Dict(pages),
+                mk_page(400, 600), // pág 0: aspecto 1.5
+                mk_page(500, 500), // pág 1: aspecto 1.0
+                mk_page(300, 600), // pág 2: aspecto 2.0
+            ],
+            ObjRef::new(1, 0),
+            None,
+        );
+        std::fs::write(&pdf_path, bytes).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.set_sidebar_open(true);
+        s.paint(&mut buf, w, h);
+
+        // 1. Girar pág 0 (aspecto 600/400 = 1.5 -> 400/600 = 0.666).
+        let asp0 = s.viewer.as_ref().unwrap().page_aspect(0);
+        assert!((asp0 - 1.5).abs() < 0.05);
+        let rot_r = s.sidebar_rotate_rect.expect("botón girar en sidebar");
+        s.touch(1, TouchPhase::Started, (rot_r[0] + rot_r[2]) * 0.5, (rot_r[1] + rot_r[3]) * 0.5);
+        let asp0_rot = s.viewer.as_ref().unwrap().page_aspect(0);
+        assert!((asp0_rot - (400.0 / 600.0)).abs() < 0.05, "debió girar 90°: {asp0_rot}");
+
+        // 2. Bajar pág 0 -> pasa a índice 1; la cuadrada (aspecto 1.0) sube a índice 0.
+        s.paint(&mut buf, w, h);
+        let down_r = s.sidebar_move_down_rect.expect("botón bajar en sidebar");
+        s.touch(2, TouchPhase::Started, (down_r[0] + down_r[2]) * 0.5, (down_r[1] + down_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 1);
+        assert!((s.viewer.as_ref().unwrap().page_aspect(0) - 1.0).abs() < 0.05);
+        assert!((s.viewer.as_ref().unwrap().page_aspect(1) - (400.0 / 600.0)).abs() < 0.05);
+
+        // 3. Subir pág 1 -> vuelve a índice 0.
+        s.paint(&mut buf, w, h);
+        let up_r = s.sidebar_move_up_rect.expect("botón subir en sidebar");
+        s.touch(3, TouchPhase::Started, (up_r[0] + up_r[2]) * 0.5, (up_r[1] + up_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+        assert!((s.viewer.as_ref().unwrap().page_aspect(0) - (400.0 / 600.0)).abs() < 0.05);
+
+        // 4. Borrar pág 0 requiere confirmación en 2 toques.
+        s.paint(&mut buf, w, h);
+        let del_r = s.sidebar_delete_rect.expect("botón borrar en sidebar");
+        s.touch(4, TouchPhase::Started, (del_r[0] + del_r[2]) * 0.5, (del_r[1] + del_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().page_count(), 3, "primer toque solo pide confirmación");
+        assert_eq!(s.confirm_delete_page, Some(0));
+
+        s.paint(&mut buf, w, h);
+        s.touch(5, TouchPhase::Started, (del_r[0] + del_r[2]) * 0.5, (del_r[1] + del_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().page_count(), 2, "segundo toque borra la página");
+        assert!(s.confirm_delete_page.is_none());
+
+        // 5. Deshacer restaura la página borrada.
+        s.button(Button::Undo);
+        assert_eq!(s.viewer.as_ref().unwrap().page_count(), 3);
+
+        s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn buscar_texto_en_pdf_y_navegar_coincidencias() {
+        use visor_core::motor::object::{Dict, ObjRef, Object};
+        use visor_core::motor::writer::{new_stream, write_fresh};
+
+        let dir = std::env::temp_dir().join(format!("cota-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("apuntes.pdf");
+
+        let mut font = Dict::new();
+        font.insert(b"Type".to_vec(), Object::Name(b"Font".to_vec()));
+        font.insert(b"Subtype".to_vec(), Object::Name(b"Type1".to_vec()));
+        font.insert(b"BaseFont".to_vec(), Object::Name(b"Helvetica".to_vec()));
+        let mut fonts = Dict::new();
+        fonts.insert(b"F1".to_vec(), Object::Ref(ObjRef::new(3, 0)));
+        let mut res = Dict::new();
+        res.insert(b"Font".to_vec(), Object::Dict(fonts));
+
+        let mk_page = |contents_id: u32| {
+            let mut d = Dict::new();
+            d.insert(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            d.insert(b"Parent".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            d.insert(
+                b"MediaBox".to_vec(),
+                Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(400), Object::Int(600)]),
+            );
+            d.insert(b"Resources".to_vec(), Object::Dict(res.clone()));
+            d.insert(b"Contents".to_vec(), Object::Ref(ObjRef::new(contents_id, 0)));
+            Object::Dict(d)
+        };
+        let mut cat = Dict::new();
+        cat.insert(b"Type".to_vec(), Object::Name(b"Catalog".to_vec()));
+        cat.insert(b"Pages".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+        let mut pages = Dict::new();
+        pages.insert(b"Type".to_vec(), Object::Name(b"Pages".to_vec()));
+        pages.insert(
+            b"Kids".to_vec(),
+            Object::Array(vec![Object::Ref(ObjRef::new(4, 0)), Object::Ref(ObjRef::new(6, 0))]),
+        );
+        pages.insert(b"Count".to_vec(), Object::Int(2));
+
+        let c1 = new_stream(None, b"BT /F1 18 Tf 50 500 Td (Tema de algebra lineal) Tj ET");
+        let c2 = new_stream(None, b"BT /F1 18 Tf 50 500 Td (Ejercicios de algebra) Tj ET");
+        let bytes = write_fresh(
+            &[
+                Object::Dict(cat),
+                Object::Dict(pages),
+                Object::Dict(font),
+                mk_page(5),
+                c1,
+                mk_page(7),
+                c2,
+            ],
+            ObjRef::new(1, 0),
+            None,
+        );
+        std::fs::write(&pdf_path, bytes).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+
+        // 1. Pulsar botón lupa en la barra superior emite Action::Search.
+        let sr_r = s
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Search)
+            .expect("botón buscar en barra superior")
+            .1;
+        let (act, _) = s.touch(1, TouchPhase::Started, (sr_r[0] + sr_r[2]) * 0.5, (sr_r[1] + sr_r[3]) * 0.5);
+        assert_eq!(act, Some(Action::Search(String::new())));
+        assert!(s.is_searching_input());
+
+        // 2. Enviar consulta y esperar resultados en las 2 páginas.
+        assert!(s.finish_search_input(SearchResult::Query("algebra".into())));
+        let t0 = Instant::now();
+        loop {
+            s.paint(&mut buf, w, h);
+            if let Some((count, cur, done, _, _)) = s.viewer.as_ref().unwrap().search_status() {
+                if done && count == 2 && cur == Some(1) {
+                    break;
+                }
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "la búsqueda no encontró las 2 coincidencias");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(s.search_bar_rect.is_some(), "debe mostrarse la pastilla de búsqueda");
+
+        // 3. Tocar [›] salta a la segunda coincidencia (página 1) y [‹] vuelve a página 0.
+        let next_r = s
+            .search_hits
+            .iter()
+            .find(|(h, _)| *h == SearchHit::Next)
+            .expect("botón siguiente en búsqueda")
+            .1;
+        s.touch(2, TouchPhase::Started, (next_r[0] + next_r[2]) * 0.5, (next_r[1] + next_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().search_status().and_then(|x| x.1), Some(2));
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 1);
+
+        s.paint(&mut buf, w, h);
+        let prev_r = s
+            .search_hits
+            .iter()
+            .find(|(h, _)| *h == SearchHit::Prev)
+            .expect("botón anterior en búsqueda")
+            .1;
+        s.touch(3, TouchPhase::Started, (prev_r[0] + prev_r[2]) * 0.5, (prev_r[1] + prev_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().search_status().and_then(|x| x.1), Some(1));
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+
+        // 4. Pulsar Atrás cierra la búsqueda sin cerrar el documento.
+        assert!(s.back());
+        assert!(s.search_query.is_none());
+        assert!(s.has_document());
 
         s.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);

@@ -425,6 +425,69 @@ pub fn icon_duplicate_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     stroke_rrect(cv, fx, fy, w, h, 2.2 * s, t, c, 255);
 }
 
+/// Icono de flecha hacia arriba (subir página en el orden).
+pub fn icon_arrow_up(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.7 * s).max(1.2);
+    draw_line(cv, cx, cy + 5.2 * s, cx, cy - 5.2 * s, t, c, 255);
+    draw_line(cv, cx, cy - 5.4 * s, cx - 4.0 * s, cy - 1.2 * s, t, c, 255);
+    draw_line(cv, cx, cy - 5.4 * s, cx + 4.0 * s, cy - 1.2 * s, t, c, 255);
+}
+
+/// Icono de flecha hacia abajo (bajar página en el orden).
+pub fn icon_arrow_down(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.7 * s).max(1.2);
+    draw_line(cv, cx, cy - 5.2 * s, cx, cy + 5.2 * s, t, c, 255);
+    draw_line(cv, cx, cy + 5.4 * s, cx - 4.0 * s, cy + 1.2 * s, t, c, 255);
+    draw_line(cv, cx, cy + 5.4 * s, cx + 4.0 * s, cy + 1.2 * s, t, c, 255);
+}
+
+/// Icono de girar 90° en sentido horario.
+pub fn icon_rotate_cw(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.7 * s).max(1.2);
+    let r = 5.4 * s;
+    // Arco circular de ~270° (de 135° a -45° en pantalla: abajo-izq -> arriba -> derecha).
+    let steps = 12;
+    let a0 = 2.45f32;
+    let a1 = 7.10f32;
+    let mut prev = (cx + r * a0.cos(), cy + r * a0.sin());
+    for k in 1..=steps {
+        let a = a0 + (a1 - a0) * (k as f32 / steps as f32);
+        let cur = (cx + r * a.cos(), cy + r * a.sin());
+        draw_line(cv, prev.0, prev.1, cur.0, cur.1, t, c, 255);
+        prev = cur;
+    }
+    // Punta de flecha al final del arco (arriba-derecha).
+    draw_line(cv, prev.0, prev.1, prev.0 - 3.8 * s, prev.1 - 0.6 * s, t, c, 255);
+    draw_line(cv, prev.0, prev.1, prev.0 - 0.4 * s, prev.1 - 4.0 * s, t, c, 255);
+}
+
+/// Icono de papelera (borrar página).
+pub fn icon_trash(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.55 * s).max(1.15);
+    // Tapa superior + asa.
+    draw_line(cv, cx - 6.0 * s, cy - 4.2 * s, cx + 6.0 * s, cy - 4.2 * s, t, c, 255);
+    draw_line(cv, cx - 2.3 * s, cy - 4.2 * s, cx - 2.3 * s, cy - 6.4 * s, t, c, 255);
+    draw_line(cv, cx - 2.3 * s, cy - 6.4 * s, cx + 2.3 * s, cy - 6.4 * s, t, c, 255);
+    draw_line(cv, cx + 2.3 * s, cy - 6.4 * s, cx + 2.3 * s, cy - 4.2 * s, t, c, 255);
+    // Cuerpo de la papelera.
+    draw_line(cv, cx - 4.6 * s, cy - 3.6 * s, cx - 3.9 * s, cy + 6.4 * s, t, c, 255);
+    draw_line(cv, cx - 3.9 * s, cy + 6.4 * s, cx + 3.9 * s, cy + 6.4 * s, t, c, 255);
+    draw_line(cv, cx + 3.9 * s, cy + 6.4 * s, cx + 4.6 * s, cy - 3.6 * s, t, c, 255);
+    // Barras interiores.
+    draw_line(cv, cx - 1.5 * s, cy - 1.2 * s, cx - 1.3 * s, cy + 4.0 * s, (1.25 * s).max(1.0), c, 220);
+    draw_line(cv, cx + 1.5 * s, cy - 1.2 * s, cx + 1.3 * s, cy + 4.0 * s, (1.25 * s).max(1.0), c, 220);
+}
+
+/// Icono de lupa (buscar texto en el PDF).
+pub fn icon_search(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.75 * s).max(1.25);
+    let lx = cx - 1.6 * s;
+    let ly = cy - 1.6 * s;
+    let r = 5.2 * s;
+    stroke_circle(cv, lx, ly, r, t, c, 255);
+    draw_line(cv, lx + 3.7 * s, ly + 3.7 * s, cx + 6.8 * s, cy + 6.8 * s, t * 1.15, c, 255);
+}
+
 /// Icono de ajustar al ancho.
 pub fn icon_fit_width(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.6 * s).max(1.2);

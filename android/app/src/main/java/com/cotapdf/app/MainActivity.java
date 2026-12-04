@@ -12,10 +12,12 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 
@@ -43,6 +45,7 @@ public class MainActivity extends NativeActivity {
     private String error;
     private int busy;
     private String textEvent;
+    private String searchEvent;
     private volatile int topInsetPx;
     private volatile int bottomInsetPx;
 
@@ -217,6 +220,97 @@ public class MainActivity extends NativeActivity {
     public synchronized String takeTextEvent() {
         String e = textEvent;
         textEvent = null;
+        return e;
+    }
+
+    /** Abre un cuadro nativo con el teclado de la tablet para buscar texto dentro del PDF. */
+    public void buscarTexto(final String inicial) {
+        synchronized (this) {
+            searchEvent = null;
+        }
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder b = new AlertDialog.Builder(
+                    this,
+                    android.R.style.Theme_Material_Dialog_Alert
+                );
+                float d = getResources().getDisplayMetrics().density;
+                int padH = (int) (20 * d);
+                int padV = (int) (12 * d);
+
+                LinearLayout box = new LinearLayout(b.getContext());
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(padH, padV, padH, padV / 2);
+
+                EditText edit = new EditText(b.getContext());
+                edit.setInputType(InputType.TYPE_CLASS_TEXT);
+                edit.setSingleLine(true);
+                edit.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+                edit.setHint("Buscar en el PDF…");
+                if (inicial != null && !inicial.isEmpty()) {
+                    edit.setText(inicial);
+                    edit.setSelection(0, inicial.length());
+                }
+                box.addView(edit);
+
+                b.setTitle("Buscar texto");
+                b.setView(box);
+                b.setPositiveButton("Buscar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        searchEvent = "Q" + edit.getText().toString();
+                    }
+                });
+                b.setNegativeButton("Cancelar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        searchEvent = "C";
+                    }
+                });
+                if (inicial != null && !inicial.isEmpty()) {
+                    b.setNeutralButton("Limpiar", (dlg, which) -> {
+                        synchronized (MainActivity.this) {
+                            searchEvent = "X";
+                        }
+                    });
+                }
+                AlertDialog dlg = b.create();
+                edit.setOnEditorActionListener((v, actionId, ev) -> {
+                    if (actionId == EditorInfo.IME_ACTION_SEARCH
+                        || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                        synchronized (MainActivity.this) {
+                            searchEvent = "Q" + edit.getText().toString();
+                        }
+                        dlg.dismiss();
+                        return true;
+                    }
+                    return false;
+                });
+                dlg.setOnCancelListener(d2 -> {
+                    synchronized (MainActivity.this) {
+                        if (searchEvent == null) {
+                            searchEvent = "C";
+                        }
+                    }
+                });
+                if (dlg.getWindow() != null) {
+                    dlg.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    );
+                }
+                dlg.show();
+                edit.requestFocus();
+            } catch (Exception e) {
+                synchronized (MainActivity.this) {
+                    searchEvent = "C";
+                }
+                setError("No se pudo abrir el buscador: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Resultado del cuadro de búsqueda: null (pendiente), "C" (cancelado), "X" (limpiar), "Q..." (consulta). */
+    public synchronized String takeSearchEvent() {
+        String e = searchEvent;
+        searchEvent = null;
         return e;
     }
 
