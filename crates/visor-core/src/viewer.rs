@@ -997,12 +997,10 @@ impl Viewer {
         };
         let scope = if relayout { Scope::All } else { scope };
         let n2 = self.notify.clone();
-        // Se conserva lo ya interpretado y pintado que la edición no toca: al
-        // anotar en un plano no se vuelve a leer la hoja.
-        self.engine = match scope {
-            Scope::All => Engine::new(doc, Budgets::default(), Box::new(move || n2())),
-            _ => self.engine.successor(doc, &scope, Box::new(move || n2())),
-        };
+        // Se conserva el mismo pool de hilos y todo lo ya interpretado y pintado
+        // que la edición no toca: al anotar en un plano no se vuelve a leer la hoja
+        // ni se crean hilos nuevos.
+        self.engine.replace(doc, &scope, Box::new(move || n2()));
         if relayout {
             let p = self.current_page();
             self.layout = Layout::new(sizes);
@@ -1016,25 +1014,39 @@ impl Viewer {
             self.texts = Arc::new(TextCache::new());
         }
         self.connect_texts();
-        self.fields = motor::forms::fields(&self.engine.shared.doc);
-        self.annots.lk().clear();
-        // El análisis para medir sigue valiendo si las hojas son las mismas
-        // (añadir una anotación apenas cambia el dibujo); si se han
-        // reordenado, borrado o girado, se rehace.
-        let ids: Vec<motor::ObjRef> =
-            (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
-        if ids != self.page_ids || relayout || scope == Scope::All {
-            self.measures.lk().clear();
-            self.scan_gen.fetch_add(1, Ordering::SeqCst);
-        } else if let Scope::Content(pages) = &scope {
-            let mut m = self.measures.lk();
-            for p in pages {
-                m.remove(p);
-            }
-            self.scan_gen.fetch_add(1, Ordering::SeqCst);
+        if !matches!(scope, Scope::Annotations(_)) || !self.fields.is_empty() {
+            self.fields = motor::forms::fields(&self.engine.shared.doc);
         }
-        self.page_ids = ids;
-        self.page_layers.clear();
+        match &scope {
+            Scope::Annotations(pages) | Scope::Content(pages) => {
+                let mut a = self.annots.lk();
+                for &p in pages {
+                    a.remove(&p);
+                }
+            }
+            Scope::AllAnnotations | Scope::All => self.annots.lk().clear(),
+        }
+        // El análisis para medir sigue valiendo si las hojas son las mismas
+        // (añadir una anotación nunca cambia el árbol de páginas); si se han
+        // reordenado, borrado o girado, se rehace.
+        if !matches!(scope, Scope::Annotations(_) | Scope::AllAnnotations) || relayout {
+            let ids: Vec<motor::ObjRef> =
+                (0..self.engine.shared.doc.page_count()).filter_map(|i| self.engine.shared.doc.page(i).ok().map(|p| p.id)).collect();
+            if ids != self.page_ids || relayout || scope == Scope::All {
+                self.measures.lk().clear();
+                self.scan_gen.fetch_add(1, Ordering::SeqCst);
+            } else if let Scope::Content(pages) = &scope {
+                let mut m = self.measures.lk();
+                for p in pages {
+                    m.remove(p);
+                }
+                self.scan_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            self.page_ids = ids;
+        }
+        if !matches!(scope, Scope::Annotations(_) | Scope::AllAnnotations) {
+            self.page_layers.clear();
+        }
         self.selection = None;
         self.old_gen = None;
         self.sharp = false;

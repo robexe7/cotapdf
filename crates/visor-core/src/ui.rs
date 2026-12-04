@@ -2326,8 +2326,16 @@ fn rasterize_stroke(
 /// Dibuja una línea quebrada gruesa (con extremos redondeados aproximados)
 /// en una sola pasada de rasterizado sobre la caja del trazo.
 pub fn draw_stroke(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32) {
+    draw_stroke_clipped(cv, pts, width, c, 0);
+}
+
+/// Igual que `draw_stroke`, recortando por arriba en `min_y` (p. ej. bajo la barra superior).
+pub fn draw_stroke_clipped(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: u32, min_y: i32) {
     let (w, h) = (cv.w, cv.h);
     rasterize_stroke(w, h, pts, width, |px0, py, cov| {
+        if py < min_y {
+            return;
+        }
         for (i, &v) in cov.iter().enumerate() {
             cv.blend(px0 + i as i32, py, v, c);
         }

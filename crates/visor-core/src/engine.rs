@@ -9,7 +9,7 @@
 use motor::sync::LockExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 
 use motor::render::{self, DisplayList};
@@ -192,6 +192,19 @@ impl Default for Budgets {
     }
 }
 
+struct PoolState {
+    /// Versión activa del documento que atienden los hilos del pool.
+    active: Arc<Shared>,
+    stop: bool,
+}
+
+/// Pool persistente de hilos de renderizado: se conserva entre ediciones
+/// (`Engine::replace`) para no crear ni destruir hilos del SO en cada trazo.
+struct Pool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
 pub struct Shared {
     pub doc: Document,
     /// Display lists por (página, versión de capas).
@@ -203,8 +216,10 @@ pub struct Shared {
     gen: AtomicU32,
     tiles: Mutex<Lru<Job, Bitmap>>,
     queue: Mutex<Queue>,
-    cv: Condvar,
-    stop: AtomicBool,
+    /// Referencia débil al pool persistente para despertar hilos al cambiar la cola.
+    pool: OnceLock<Weak<Pool>>,
+    /// Marcado cuando este `Shared` queda sustituido por una edición más nueva o se cierra el motor.
+    cancelled: AtomicBool,
     /// Fotograma actual (para la LRU).
     pub frame: AtomicU64,
     notify: Box<dyn Fn() + Send + Sync>,
@@ -413,11 +428,21 @@ impl Shared {
 
     /// Sustituye la cola de trabajo (por orden de prioridad).
     pub fn set_jobs(&self, jobs: Vec<Job>) {
-        let mut q = self.queue.lk();
-        q.jobs = jobs;
-        q.jobs.reverse(); // se sacan por el final
-        drop(q);
-        self.cv.notify_all();
+        if let Some(pool) = self.pool.get().and_then(Weak::upgrade) {
+            // Tomar `pool.state` antes de modificar `self.queue` garantiza el mismo orden
+            // de bloqueos que `worker()` y hace imposible perder un `notify_all()`.
+            let _guard = pool.state.lk();
+            let mut q = self.queue.lk();
+            q.jobs = jobs;
+            q.jobs.reverse(); // se sacan por el final
+            drop(q);
+            drop(_guard);
+            pool.cv.notify_all();
+        } else {
+            let mut q = self.queue.lk();
+            q.jobs = jobs;
+            q.jobs.reverse();
+        }
     }
 
     pub fn idle(&self) -> bool {
@@ -592,12 +617,13 @@ impl Shared {
 pub struct Engine {
     pub shared: Arc<Shared>,
     budgets: Budgets,
+    pool: Arc<Pool>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl Engine {
-    pub fn new(doc: Document, budgets: Budgets, notify: Box<dyn Fn() + Send + Sync>) -> Engine {
-        let shared = Arc::new(Shared {
+    fn make_shared(doc: Document, budgets: Budgets, notify: Box<dyn Fn() + Send + Sync>) -> Arc<Shared> {
+        Arc::new(Shared {
             doc,
             lists: Mutex::new(Lru::new(budgets.lists)),
             building: Mutex::new(HashSet::new()),
@@ -607,8 +633,8 @@ impl Engine {
                 jobs: Vec::new(),
                 running: HashSet::new(),
             }),
-            cv: Condvar::new(),
-            stop: AtomicBool::new(false),
+            pool: OnceLock::new(),
+            cancelled: AtomicBool::new(false),
             frame: AtomicU64::new(1),
             notify,
             text_sink: Mutex::new(None),
@@ -616,7 +642,19 @@ impl Engine {
             annots: Mutex::new(HashMap::new()),
             aver: Mutex::new(HashMap::new()),
             aver_base: AtomicU32::new(0),
+        })
+    }
+
+    pub fn new(doc: Document, budgets: Budgets, notify: Box<dyn Fn() + Send + Sync>) -> Engine {
+        let shared = Self::make_shared(doc, budgets, notify);
+        let pool = Arc::new(Pool {
+            state: Mutex::new(PoolState {
+                active: shared.clone(),
+                stop: false,
+            }),
+            cv: Condvar::new(),
         });
+        let _ = shared.pool.set(Arc::downgrade(&pool));
         // Dejamos un núcleo libre para la interfaz y acotamos para evitar
         // saturación térmica en móviles/tablets big.LITTLE.
         let max_workers = if cfg!(target_os = "android") { 4 } else { 12 };
@@ -627,84 +665,90 @@ impl Engine {
             .clamp(1, max_workers);
         let workers = (0..n)
             .map(|_| {
-                let s = shared.clone();
-                std::thread::spawn(move || worker(s))
+                let p = pool.clone();
+                std::thread::spawn(move || worker(p))
             })
             .collect();
-        Engine { shared, budgets, workers }
+        Engine { shared, budgets, pool, workers }
     }
-}
 
-impl Engine {
-    /// Motor para una versión editada del documento que se queda con todo lo
-    /// que la edición no ha tocado: al anotar no se vuelve a leer la hoja
-    /// (en un plano, más de un segundo), solo se repintan las anotaciones.
-    pub fn successor(&self, doc: Document, scope: &Scope, notify: Box<dyn Fn() + Send + Sync>) -> Engine {
-        let e = Engine::new(doc, self.budgets, notify);
-        if *scope == Scope::All {
-            return e;
-        }
-        let (old, new) = (&self.shared, &e.shared);
-        new.gen.store(old.gen(), Ordering::Release);
-        // Preservar el reloj de fotogramas para que la LRU no trate los mosaicos
-        // nuevos (used pequeño) como más viejos que los heredados (used alto).
-        new.frame.store(old.frame.load(Ordering::Acquire), Ordering::Release);
-        let content: HashSet<usize> = match scope {
-            Scope::Content(p) => p.iter().copied().collect(),
-            _ => HashSet::new(),
-        };
-        let old_base = old.aver_base.load(Ordering::Acquire);
-        let old_aver = old.aver.lk().clone();
-        let annot_touched: HashSet<usize> = match scope {
-            Scope::Annotations(p) | Scope::Content(p) => p.iter().copied().collect(),
-            _ => HashSet::new(),
-        };
-        // Lo interpretado y pintado del dibujo, salvo las páginas cuyo dibujo cambió.
-        old.lists.lk().transfer(&mut new.lists.lk(), |k| !content.contains(&k.0));
-        old.tiles.lk().transfer(&mut new.tiles.lk(), |j| {
-            let p = match j {
-                Job::List(p) | Job::Preview(p, _, _) | Job::PreviewBase(p, _) => *p,
-                Job::Tile(k) | Job::Composite(k, _) => k.page as usize,
+    /// Sustituye el documento por una versión editada **reutilizando el mismo
+    /// pool de hilos** (sin crear ni destruir hilos del SO en cada trazo) y
+    /// conservando en caché todo lo que la edición no ha tocado.
+    pub fn replace(&mut self, doc: Document, scope: &Scope, notify: Box<dyn Fn() + Send + Sync>) {
+        let new = Self::make_shared(doc, self.budgets, notify);
+        let _ = new.pool.set(Arc::downgrade(&self.pool));
+        let old = &self.shared;
+        if *scope != Scope::All {
+            new.gen.store(old.gen(), Ordering::Release);
+            // Preservar el reloj de fotogramas para que la LRU no trate los mosaicos
+            // nuevos (used pequeño) como más viejos que los heredados (used alto).
+            new.frame.store(old.frame.load(Ordering::Acquire), Ordering::Release);
+            let content: HashSet<usize> = match scope {
+                Scope::Content(p) => p.iter().copied().collect(),
+                _ => HashSet::new(),
             };
-            if content.contains(&p) {
-                return false;
-            }
-            // Para páginas cuyas anotaciones cambian, conservamos siempre la base
-            // (`Tile`/`PreviewBase`) y como mucho las 2 últimas versiones compuestas
-            // para evitar llenar la caché LRU con decenas de copias viejas al subrayar.
-            if annot_touched.contains(&p) {
-                let cur_av = old_base.wrapping_add(old_aver.get(&p).copied().unwrap_or(0));
-                if let Job::Composite(_, v) | Job::Preview(_, _, v) = *j {
-                    if cur_av.wrapping_sub(v) >= 2 {
-                        return false;
+            let old_base = old.aver_base.load(Ordering::Acquire);
+            let old_aver = old.aver.lk().clone();
+            let annot_touched: HashSet<usize> = match scope {
+                Scope::Annotations(p) | Scope::Content(p) => p.iter().copied().collect(),
+                _ => HashSet::new(),
+            };
+            // Lo interpretado y pintado del dibujo, salvo las páginas cuyo dibujo cambió.
+            old.lists.lk().transfer(&mut new.lists.lk(), |k| !content.contains(&k.0));
+            old.tiles.lk().transfer(&mut new.tiles.lk(), |j| {
+                let p = match j {
+                    Job::List(p) | Job::Preview(p, _, _) | Job::PreviewBase(p, _) => *p,
+                    Job::Tile(k) | Job::Composite(k, _) => k.page as usize,
+                };
+                if content.contains(&p) {
+                    return false;
+                }
+                // Para páginas cuyas anotaciones cambian, conservamos siempre la base
+                // (`Tile`/`PreviewBase`) y como mucho las 2 últimas versiones compuestas
+                // para evitar llenar la caché LRU con decenas de copias viejas al subrayar.
+                if annot_touched.contains(&p) {
+                    let cur_av = old_base.wrapping_add(old_aver.get(&p).copied().unwrap_or(0));
+                    if let Job::Composite(_, v) | Job::Preview(_, _, v) = *j {
+                        if cur_av.wrapping_sub(v) >= 2 {
+                            return false;
+                        }
                     }
                 }
-            }
-            true
-        });
-        // Anotaciones: las páginas tocadas suben de versión (sus mosaicos
-        // compuestos viejos quedan de respaldo hasta que lleguen los nuevos).
-        let mut aver = old_aver;
-        let mut base = old_base;
-        let mut annots = old.annots.lk().clone();
-        match scope {
-            Scope::Annotations(p) | Scope::Content(p) => {
-                for &pg in p {
-                    *aver.entry(pg).or_insert(0) += 1;
-                    annots.retain(|k, _| k.0 != pg);
+                true
+            });
+            // Anotaciones: las páginas tocadas suben de versión (sus mosaicos
+            // compuestos viejos quedan de respaldo hasta que lleguen los nuevos).
+            let mut aver = old_aver;
+            let mut base = old_base;
+            let mut annots = old.annots.lk().clone();
+            match scope {
+                Scope::Annotations(p) | Scope::Content(p) => {
+                    for &pg in p {
+                        *aver.entry(pg).or_insert(0) += 1;
+                        annots.retain(|k, _| k.0 != pg);
+                    }
                 }
+                Scope::AllAnnotations => {
+                    base = base.wrapping_add(1);
+                    annots.clear();
+                }
+                Scope::All => {}
             }
-            Scope::AllAnnotations => {
-                base = base.wrapping_add(1);
-                annots.clear();
-            }
-            Scope::All => {}
+            *new.aver.lk() = aver;
+            new.aver_base.store(base, Ordering::Release);
+            *new.annots.lk() = annots;
+            *new.failed.lk() = old.failed.lk().iter().copied().filter(|p| !content.contains(p)).collect();
         }
-        *new.aver.lk() = aver;
-        new.aver_base.store(base, Ordering::Release);
-        *new.annots.lk() = annots;
-        *new.failed.lk() = old.failed.lk().iter().copied().filter(|p| !content.contains(p)).collect();
-        e
+        // Cancelar trabajos obsoletos del documento anterior y conmutar el pool a `new`.
+        old.cancelled.store(true, Ordering::Release);
+        {
+            let mut st = self.pool.state.lk();
+            old.queue.lk().jobs.clear();
+            st.active = new.clone();
+        }
+        self.pool.cv.notify_all();
+        self.shared = new;
     }
 }
 
@@ -712,33 +756,104 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // No se espera a los hilos: si están a mitad de una página pesada,
         // esperar congelaría la interfaz. Terminan solos tras su trabajo.
-        self.shared.stop.store(true, Ordering::SeqCst);
-        self.shared.cv.notify_all();
+        self.shared.cancelled.store(true, Ordering::Release);
+        {
+            let mut st = self.pool.state.lk();
+            self.shared.queue.lk().jobs.clear();
+            st.stop = true;
+        }
+        self.pool.cv.notify_all();
         self.workers.clear();
     }
 }
 
-fn worker(s: Arc<Shared>) {
+fn worker(pool: Arc<Pool>) {
     loop {
-        let job = {
-            let mut q = s.queue.lk();
+        let (s, job) = {
+            let mut st = pool.state.lk();
             loop {
-                if s.stop.load(Ordering::SeqCst) {
+                if st.stop {
                     return;
                 }
-                match q.jobs.pop() {
-                    Some(j) if q.running.contains(&j) => continue,
-                    Some(j) => {
-                        q.running.insert(j);
-                        break j;
+                let s = st.active.clone();
+                let popped = {
+                    let mut q = s.queue.lk();
+                    let mut found = None;
+                    while let Some(j) = q.jobs.pop() {
+                        if !q.running.contains(&j) {
+                            q.running.insert(j);
+                            found = Some(j);
+                            break;
+                        }
                     }
-                    None => q = s.cv.wait(q).unwrap_or_else(|e| e.into_inner()),
+                    found
+                };
+                if let Some(j) = popped {
+                    break (s, j);
                 }
+                st = pool.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
         // Último seguro: un fallo no debe matar el hilo de trabajo.
-        let _ = motor::sync::guard(|| s.run(job));
+        if !s.cancelled.load(Ordering::Acquire) {
+            let _ = motor::sync::guard(|| s.run(job));
+        }
         s.queue.lk().running.remove(&job);
-        (s.notify)();
+        if !s.cancelled.load(Ordering::Acquire) {
+            (s.notify)();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn pdf_simple() -> Vec<u8> {
+        b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+          2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+          3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n\
+          xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+          trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n"
+            .to_vec()
+    }
+
+    #[test]
+    fn pool_de_hilos_se_reutiliza_entre_ediciones() {
+        let doc1 = Document::from_bytes(pdf_simple()).unwrap();
+        let mut eng = Engine::new(doc1, Budgets::default(), Box::new(|| {}));
+        let ids_iniciales: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
+        assert!(!ids_iniciales.is_empty());
+
+        // Pedir una vista previa en la primera versión.
+        eng.shared.set_jobs(vec![Job::Preview(0, 0, 0)]);
+        let t0 = Instant::now();
+        while !eng.shared.has_tile(&Job::Preview(0, 0, 0)) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "el pool no procesó el trabajo inicial");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Reemplazar por anotación: mismos hilos exactos + base conservada.
+        let doc2 = Document::from_bytes(pdf_simple()).unwrap();
+        eng.replace(doc2, &Scope::Annotations(vec![0]), Box::new(|| {}));
+        let ids_tras_annot: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
+        assert_eq!(ids_iniciales, ids_tras_annot);
+        assert!(eng.shared.has_tile(&Job::PreviewBase(0, 0)));
+
+        // El pool reutilizado atiende trabajos del documento nuevo.
+        let av = eng.shared.annot_version(0);
+        eng.shared.set_jobs(vec![Job::Preview(0, 0, av)]);
+        let t1 = Instant::now();
+        while !eng.shared.has_tile(&Job::Preview(0, 0, av)) {
+            assert!(t1.elapsed() < Duration::from_secs(5), "el pool reutilizado no procesó la nueva versión");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // También con Scope::All conserva exactamente los mismos hilos.
+        let doc3 = Document::from_bytes(pdf_simple()).unwrap();
+        eng.replace(doc3, &Scope::All, Box::new(|| {}));
+        let ids_tras_all: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
+        assert_eq!(ids_iniciales, ids_tras_all);
     }
 }

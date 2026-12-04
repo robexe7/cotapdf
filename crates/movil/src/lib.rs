@@ -23,7 +23,7 @@ use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
 use visor_core::motor::render::geom::Pt;
 use visor_core::motor::ObjRef;
-use visor_core::ui::{draw_stroke, draw_stroke_multiply, Canvas, Text};
+use visor_core::ui::{draw_stroke_clipped, draw_stroke_multiply, Canvas, Text};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, TouchPhase, WindowEvent};
@@ -385,6 +385,25 @@ pub struct Screen {
     palette_buttons: Vec<(Button, [f64; 4])>,
     /// Arrastre activo de la barra flotante.
     palette_drag: Option<PaletteDrag>,
+    /// Estado del camino rápido de dibujo en vivo (evita repintar el PDF entero en cada punto del S Pen).
+    live: LiveStrokeState,
+}
+
+#[derive(Default)]
+struct LiveStrokeState {
+    w: usize,
+    h: usize,
+    /// Solo llegó movimiento del lápiz (`Pen` o `Highlighter`) desde el último fotograma.
+    dirty_only: bool,
+    /// Instantánea limpia del framebuffer (sin el trazo) solo mientras se subraya.
+    hl_base: Vec<u32>,
+    hl_base_valid: bool,
+    /// Puntos del trazo ya pintados en `buf` (para pintar `Pen` de forma incremental O(1)).
+    drawn_pts: usize,
+    /// Caja sucia del subrayador en el fotograma anterior (para restaurar solo esa franja).
+    prev_hl_rect: Option<[i32; 4]>,
+    /// Caja sucia modificada en el último `paint()` (`None` = fotograma completo).
+    last_dirty: Option<[i32; 4]>,
 }
 
 impl Screen {
@@ -464,12 +483,26 @@ impl Screen {
             palette_handle_rect: None,
             palette_buttons: Vec::new(),
             palette_drag: None,
+            live: LiveStrokeState::default(),
         }
+    }
+
+    /// Fuerza un repintado completo en el próximo `paint()` (p. ej. al llegar mosaicos del motor).
+    pub fn invalidate_frame(&mut self) {
+        self.live.dirty_only = false;
+        self.live.hl_base_valid = false;
+        self.live.last_dirty = None;
+    }
+
+    /// Región exacta modificada en el último `paint()` (`None` = pantalla entera).
+    pub fn last_dirty_rect(&self) -> Option<[i32; 4]> {
+        self.live.last_dirty
     }
 
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
         self.gestures.set_scale(scale);
+        self.invalidate_frame();
     }
 
     /// Ajusta los márgenes del sistema (barra de estado arriba y gestos abajo),
@@ -488,6 +521,7 @@ impl Screen {
                 v.resize(self.width as u32, (self.height as u32).saturating_sub(bar));
             }
         }
+        self.invalidate_frame();
         true
     }
 
@@ -810,6 +844,7 @@ impl Screen {
                 self.viewer = Some(v);
                 self.doc_path = Some(path.to_path_buf());
                 self.stroke = None;
+                self.live = LiveStrokeState::default();
                 self.pending_text = None;
                 self.text_drag = None;
                 self.text_tap = None;
@@ -940,6 +975,7 @@ impl Screen {
             self.message = Some(e);
         }
         self.stroke = None;
+        self.live = LiveStrokeState::default();
         self.pending_text = None;
         self.text_drag = None;
         self.text_tap = None;
@@ -970,6 +1006,7 @@ impl Screen {
 
     pub fn set_message(&mut self, m: impl Into<String>) {
         self.message = Some(m.into());
+        self.invalidate_frame();
     }
 
     pub fn has_document(&self) -> bool {
@@ -1068,11 +1105,20 @@ impl Screen {
     }
 
     /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a pintar.
+    ///
+    /// Durante el dibujo en vivo con bolígrafo o subrayador (sin scroll, zoom ni
+    /// cambios en el PDF), usa un camino rápido que evita recomponer los mosaicos
+    /// y la interfaz entera, dejando en `last_dirty_rect()` la caja modificada.
     pub fn paint(&mut self, buf: &mut [u32], w: usize, h: usize) -> Option<Instant> {
         let bar = (self.bar_height() as usize).min(h);
         let (vw, vh) = (w, h - bar);
         self.width = w as f64;
         self.height = h as f64;
+
+        if self.try_paint_live_stroke(buf, w, h, bar) {
+            return self.next_wake(None);
+        }
+
         let mut wake = None;
         if let Some(v) = self.viewer.as_mut() {
             if vw > 0 && vh > 0 {
@@ -1086,6 +1132,16 @@ impl Screen {
                 }
                 // Pinta directamente en la zona del documento dentro de `buf`.
                 wake = v.render(&mut buf[bar * w..h * w], vw as u32, vh as u32);
+            }
+            if matches!(self.stroke, Some((Ink::Highlighter, _))) {
+                if !self.live.hl_base_valid || self.live.hl_base.len() != w * h {
+                    self.live.hl_base.resize(w * h, 0);
+                    self.live.hl_base[bar * w..h * w].copy_from_slice(&buf[bar * w..h * w]);
+                    self.live.hl_base_valid = true;
+                }
+            } else if !self.live.hl_base.is_empty() {
+                self.live.hl_base = Vec::new();
+                self.live.hl_base_valid = false;
             }
             self.paint_stroke(buf, w, h, bar);
             self.paint_eraser_cursor(buf, w, h);
@@ -1120,6 +1176,117 @@ impl Screen {
         self.paint_popover(buf, w, h, bar);
         self.paint_message(buf, w, h);
 
+        self.live.w = w;
+        self.live.h = h;
+        self.live.dirty_only = false;
+        self.live.last_dirty = None;
+        if let Some((tool, pts)) = &self.stroke {
+            let (width, _) = self.stroke_style(*tool);
+            self.live.drawn_pts = pts.len();
+            self.live.prev_hl_rect = if *tool == Ink::Highlighter {
+                stroke_bounds(pts, bar, width, w, h)
+            } else {
+                None
+            };
+        } else {
+            self.live.drawn_pts = 0;
+            self.live.prev_hl_rect = None;
+        }
+
+        self.next_wake(wake)
+    }
+
+    /// Camino rápido de pintado durante el trazo activo con el lápiz:
+    /// - `Ink::Pen`: rasteriza solo los segmentos nuevos desde el fotograma anterior ($O(1)$).
+    /// - `Ink::Highlighter`: restaura solo la franja del trazo desde `hl_base` y vuelve a multiplicar.
+    /// Devuelve `true` si se pudo aplicar sin repintar el PDF ni las barras.
+    fn try_paint_live_stroke(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) -> bool {
+        if !self.live.dirty_only
+            || self.live.w != w
+            || self.live.h != h
+            || self.live.drawn_pts == 0
+            || self.fling.is_some()
+            || self.sidebar_fling.is_some()
+            || self.sidebar_open
+            || self.popover.is_some()
+            || self.message.is_some()
+            || self.page_toast_until > self.now()
+            || !self.viewer.as_ref().is_some_and(|v| v.sharp())
+        {
+            return false;
+        }
+        let Some((tool, pts)) = &self.stroke else { return false };
+        let tool = *tool;
+        if pts.is_empty() {
+            return false;
+        }
+        let (width, _) = self.stroke_style(tool);
+        match tool {
+            Ink::Pen => {
+                if pts.len() < self.live.drawn_pts {
+                    return false;
+                }
+                let start = self.live.drawn_pts.saturating_sub(1);
+                let tail = &pts[start..];
+                let color = self.pen_palette[self.pen_color];
+                let sp: Vec<(f32, f32)> = tail
+                    .iter()
+                    .map(|&(x, y)| (x as f32, (y + bar as f64) as f32))
+                    .collect();
+                let mut cv = Canvas { px: buf, w, h };
+                draw_stroke_clipped(&mut cv, &sp, width as f32, color, bar as i32);
+                self.live.drawn_pts = pts.len();
+                self.live.dirty_only = false;
+                let mut dirty = stroke_bounds(tail, bar, width, w, h);
+                if let (Some(dr), Some(pr)) = (dirty, self.palette_rect) {
+                    let pi = rect_f64_to_i32(pr, w, h);
+                    if rects_overlap(dr, pi) {
+                        self.paint_palette(buf, w, h, bar);
+                        dirty = union_rect(Some(dr), Some(pi));
+                    }
+                }
+                self.live.last_dirty = dirty;
+                true
+            }
+            Ink::Highlighter => {
+                if !self.live.hl_base_valid || self.live.hl_base.len() != w * h {
+                    return false;
+                }
+                let new_rect = stroke_bounds(pts, bar, width, w, h);
+                let restore = union_rect(self.live.prev_hl_rect, new_rect);
+                if let Some([x0, y0, x1, y1]) = restore {
+                    for y in y0 as usize..y1 as usize {
+                        let row = y * w;
+                        buf[row + x0 as usize..row + x1 as usize]
+                            .copy_from_slice(&self.live.hl_base[row + x0 as usize..row + x1 as usize]);
+                    }
+                }
+                let color = self.hl_palette[self.hl_color];
+                let sp: Vec<(f32, f32)> = pts
+                    .iter()
+                    .map(|&(x, y)| (x as f32, (y + bar as f64) as f32))
+                    .collect();
+                let mut cv = Canvas { px: buf, w, h };
+                draw_stroke_multiply(&mut cv, &sp, width as f32, color, bar as i32);
+                self.live.drawn_pts = pts.len();
+                self.live.prev_hl_rect = new_rect;
+                self.live.dirty_only = false;
+                let mut dirty = restore;
+                if let (Some(dr), Some(pr)) = (dirty, self.palette_rect) {
+                    let pi = rect_f64_to_i32(pr, w, h);
+                    if rects_overlap(dr, pi) {
+                        self.paint_palette(buf, w, h, bar);
+                        dirty = union_rect(Some(dr), Some(pi));
+                    }
+                }
+                self.live.last_dirty = dirty;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn next_wake(&self, mut wake: Option<Instant>) -> Option<Instant> {
         // Deslizamiento en curso, indicador de página, autoguardado o pulsación larga.
         if self.fling.is_some() || self.sidebar_fling.is_some() {
             let step = if cfg!(target_os = "android") { 8 } else { 14 };
@@ -1232,7 +1399,7 @@ impl Screen {
         let sp: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
         let mut cv = Canvas { px: buf, w, h };
         if *tool == Ink::Pen {
-            draw_stroke(&mut cv, &sp, width as f32, color);
+            draw_stroke_clipped(&mut cv, &sp, width as f32, color, bar as i32);
         } else {
             draw_stroke_multiply(&mut cv, &sp, width as f32, color, bar as i32);
         }
@@ -3095,6 +3262,9 @@ impl Screen {
             }
         };
         let any = !events.is_empty();
+        if any {
+            self.invalidate_frame();
+        }
         let mut action = None;
         for e in events {
             if let Some(a) = self.gesture(e, t) {
@@ -3120,17 +3290,29 @@ impl Screen {
             return self.touch(PEN_ID, phase, x, y);
         }
         if let Some(r) = self.handle_popover(PEN_ID, phase, x, y) {
+            if r {
+                self.invalidate_frame();
+            }
             return (None, r);
         }
         if let Some(res) = self.handle_palette(PEN_ID, phase, x, y) {
+            if res.1 || res.0.is_some() {
+                self.invalidate_frame();
+            }
             return res;
         }
         if let Some(r) = self.handle_sidebar(PEN_ID, phase, x, y, t) {
+            if r {
+                self.invalidate_frame();
+            }
             return (None, r);
         }
         let top = self.bar_height();
         match phase {
             TouchPhase::Started => {
+                self.invalidate_frame();
+                self.live.drawn_pts = 0;
+                self.live.prev_hl_rect = None;
                 self.gestures.cancel();
                 self.fling = None;
                 if y < top {
@@ -3183,7 +3365,11 @@ impl Screen {
                     if !td.moved && (x - td.start_x).hypot(y - td.start_y) > 8.0 * self.scale {
                         td.moved = true;
                     }
-                    return (None, td.moved);
+                    let moved = td.moved;
+                    if moved {
+                        self.invalidate_frame();
+                    }
+                    return (None, moved);
                 }
                 let (vx, vy) = (x, y - top);
                 let Some((tool, pts)) = self.stroke.as_mut() else { return (None, false) };
@@ -3193,12 +3379,19 @@ impl Screen {
                 }
                 pts.push((vx, vy));
                 if tool == Ink::Eraser {
+                    self.invalidate_frame();
                     self.eraser_pos = Some((x, y));
                     self.erase(vx, vy);
+                } else if self.live.drawn_pts > 0 {
+                    self.live.dirty_only = true;
                 }
                 (None, true)
             }
             TouchPhase::Ended => {
+                self.invalidate_frame();
+                self.live.drawn_pts = 0;
+                self.live.prev_hl_rect = None;
+                self.live.hl_base = Vec::new();
                 self.eraser_pos = None;
                 if let Some(td) = self.text_drag.take() {
                     if td.moved {
@@ -3242,6 +3435,10 @@ impl Screen {
                 (None, true)
             }
             TouchPhase::Cancelled => {
+                self.invalidate_frame();
+                self.live.drawn_pts = 0;
+                self.live.prev_hl_rect = None;
+                self.live.hl_base = Vec::new();
                 self.eraser_pos = None;
                 self.stroke = None;
                 self.text_drag = None;
@@ -3293,6 +3490,7 @@ impl Screen {
 
     /// Rueda del ratón (escritorio): desplaza el panel lateral, hace zoom o desplaza la biblioteca.
     pub fn wheel(&mut self, dy: f64, x: f64, y: f64) {
+        self.invalidate_frame();
         let bar = self.bar_height();
         if self.sidebar_open && y >= bar && x < self.sidebar_width {
             self.sidebar_scroll = (self.sidebar_scroll - dy).clamp(0.0, self.sidebar_max_scroll);
@@ -3308,13 +3506,16 @@ impl Screen {
     pub fn back(&mut self) -> bool {
         if self.popover.take().is_some() {
             self.drag_control = None;
+            self.invalidate_frame();
             return true;
         }
         if self.sidebar_open {
             self.set_sidebar_open(false);
+            self.invalidate_frame();
             return true;
         }
         if self.confirm.take().is_some() {
+            self.invalidate_frame();
             return true;
         }
         self.library.is_some() && self.close()
@@ -3647,11 +3848,15 @@ impl Screen {
                 self.persist_current_page();
             }
         }
+        if again {
+            self.invalidate_frame();
+        }
         again
     }
 
     /// La ventana cambió de tamaño.
     pub fn resized(&mut self, w: u32, h: u32) {
+        self.invalidate_frame();
         let bar = self.bar_height() as u32;
         self.width = w as f64;
         self.height = h as f64;
@@ -3659,6 +3864,52 @@ impl Screen {
             v.resize(w, h.saturating_sub(bar));
         }
     }
+}
+
+/// Caja en pantalla `[x0, y0, x1, y1]` (recortada bajo `bar` y dentro de `w×h`)
+/// que cubre los puntos de un trazo con su radio + margen antialiasing.
+fn stroke_bounds(pts: &[(f64, f64)], bar: usize, width: f64, w: usize, h: usize) -> Option<[i32; 4]> {
+    if pts.is_empty() || w == 0 || h <= bar {
+        return None;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y + bar as f64);
+        x1 = x1.max(x);
+        y1 = y1.max(y + bar as f64);
+    }
+    let pad = (width * 0.5).max(0.6) + 3.0;
+    let ix0 = (x0 - pad).floor().clamp(0.0, w as f64) as i32;
+    let iy0 = (y0 - pad).floor().clamp(bar as f64, h as f64) as i32;
+    let ix1 = (x1 + pad).ceil().clamp(0.0, w as f64) as i32;
+    let iy1 = (y1 + pad).ceil().clamp(bar as f64, h as f64) as i32;
+    if ix1 <= ix0 || iy1 <= iy0 {
+        None
+    } else {
+        Some([ix0, iy0, ix1, iy1])
+    }
+}
+
+fn union_rect(a: Option<[i32; 4]>, b: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some([x[0].min(y[0]), x[1].min(y[1]), x[2].max(y[2]), x[3].max(y[3])]),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+fn rect_f64_to_i32(r: [f64; 4], w: usize, h: usize) -> [i32; 4] {
+    [
+        (r[0].floor() as i32 - 2).clamp(0, w as i32),
+        (r[1].floor() as i32 - 2).clamp(0, h as i32),
+        (r[2].ceil() as i32 + 2).clamp(0, w as i32),
+        (r[3].ceil() as i32 + 2).clamp(0, h as i32),
+    ]
+}
+
+fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
 /// Lo que pide el usuario y hace la app (con el sistema).
@@ -4824,6 +5075,89 @@ mod tests {
         assert_eq!(annots.iter().filter(|a| a.subtype == "Ink").count(), 2);
 
         s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trazo_en_vivo_usa_camino_rapido_y_caja_sucia_ajustada() {
+        let dir = std::env::temp_dir().join(format!("cota-live-fast-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("rapido.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        // Esperar a que el motor deje la página nítida.
+        let t0 = Instant::now();
+        loop {
+            s.paint(&mut buf, w, h);
+            if s.settled() {
+                break;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(5), "no terminó de pintar el PDF");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let top = s.bar_height();
+        let y = top + 360.0;
+
+        // 1. Bolígrafo: Started pinta fotograma completo; Moved usa camino rápido O(1) con caja sucia pequeña.
+        s.set_ink(Ink::Pen);
+        s.pen(TouchPhase::Started, 220.0, y, false);
+        s.paint(&mut buf, w, h);
+        assert!(s.last_dirty_rect().is_none());
+        assert!(s.live.hl_base.is_empty(), "bolígrafo no debe duplicar el framebuffer");
+
+        s.pen(TouchPhase::Moved, 260.0, y, false);
+        s.paint(&mut buf, w, h);
+        let dr = s.last_dirty_rect().expect("Moved con bolígrafo debe usar caja sucia");
+        assert!(dr[2] - dr[0] < 160 && dr[3] - dr[1] < 160, "caja sucia demasiado grande: {dr:?}");
+        // En el punto medio del segmento (x=240) debe haber tinta oscura, no blanco del papel.
+        let px_mid = buf[y as usize * w + 240];
+        assert_ne!(px_mid, 0xFFFFFF, "el segmento incremental debe haberse pintado en buf");
+
+        s.pen(TouchPhase::Ended, 280.0, y, false);
+        s.paint(&mut buf, w, h);
+        assert!(s.last_dirty_rect().is_none());
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 1);
+
+        // Esperar a que el motor re-componga con el trazo guardado.
+        let t1 = Instant::now();
+        loop {
+            s.paint(&mut buf, w, h);
+            if s.settled() {
+                break;
+            }
+            assert!(t1.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. Subrayador: guarda base en Started, restaura solo franja en Moved y libera memoria en Ended.
+        s.set_ink(Ink::Highlighter);
+        let y2 = top + 520.0;
+        s.pen(TouchPhase::Started, 200.0, y2, false);
+        s.paint(&mut buf, w, h);
+        assert!(!s.live.hl_base.is_empty());
+
+        s.pen(TouchPhase::Moved, 320.0, y2, false);
+        s.paint(&mut buf, w, h);
+        let dr_hl = s.last_dirty_rect().expect("Moved con subrayador debe usar caja sucia");
+        assert!(dr_hl[3] - dr_hl[1] < 220, "franja del subrayador demasiado alta: {dr_hl:?}");
+
+        s.pen(TouchPhase::Ended, 360.0, y2, false);
+        assert!(s.live.hl_base.is_empty(), "al soltar debe liberarse hl_base");
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 2);
+
+        s.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

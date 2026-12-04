@@ -119,7 +119,7 @@ use std::time::{Duration, Instant};
 use winit::event::TouchPhase;
 use winit::platform::android::activity::input::{InputEvent, KeyAction, Keycode, MotionAction, ToolType};
 use winit::platform::android::activity::ndk::hardware_buffer_format::HardwareBufferFormat;
-use winit::platform::android::activity::ndk::native_window::NativeWindow;
+use winit::platform::android::activity::ndk::native_window::{NativeWindow, Rect as ARect};
 use winit::platform::android::activity::{InputStatus, MainEvent, PollEvent};
 
 use crate::{Action, Desktop, Screen};
@@ -168,21 +168,30 @@ pub fn main(app: AndroidApp) {
                 MainEvent::InitWindow { .. } => {
                     window = app.native_window();
                     size = (0, 0);
+                    screen.invalidate_frame();
                     redraw = true;
                     check_jni = true;
                 }
-                MainEvent::TerminateWindow { .. } => window = None,
+                MainEvent::TerminateWindow { .. } => {
+                    window = None;
+                    screen.invalidate_frame();
+                }
                 MainEvent::ConfigChanged { .. } => {
                     screen.set_scale(density(&app));
                     redraw = true;
                     check_jni = true;
                 }
                 MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
+                    screen.invalidate_frame();
                     redraw = true;
                     check_jni = true;
                 }
-                MainEvent::RedrawNeeded { .. } => redraw = true,
+                MainEvent::RedrawNeeded { .. } => {
+                    screen.invalidate_frame();
+                    redraw = true;
+                }
                 MainEvent::GainedFocus | MainEvent::Resume { .. } => {
+                    screen.invalidate_frame();
                     redraw = true;
                     check_jni = true;
                 }
@@ -260,6 +269,7 @@ pub fn main(app: AndroidApp) {
             }
             if let Some(tr) = platform.take_text() {
                 screen.finish_text_edit(tr);
+                screen.invalidate_frame();
                 redraw = true;
             }
             let busy = platform.busy();
@@ -267,6 +277,7 @@ pub fn main(app: AndroidApp) {
                 was_busy = busy;
                 screen.set_importing(busy);
                 screen.refresh_library();
+                screen.invalidate_frame();
                 redraw = true;
             }
             let scale = density(&app);
@@ -282,6 +293,7 @@ pub fn main(app: AndroidApp) {
         }
         let busy = was_busy;
         if pending.swap(false, Ordering::AcqRel) {
+            screen.invalidate_frame();
             redraw = true;
         }
 
@@ -299,7 +311,7 @@ pub fn main(app: AndroidApp) {
                     }
                     buf.resize(w * h, 0);
                     next = visor_core::motor::sync::guard(|| screen.paint(&mut buf, w, h)).flatten();
-                    present(win, &buf, w, h);
+                    present(win, &buf, w, h, screen.last_dirty_rect());
                 }
             }
             if busy || screen.is_editing_text() {
@@ -311,16 +323,37 @@ pub fn main(app: AndroidApp) {
     let _ = screen.save();
 }
 
-/// Copia la imagen a la ventana (nuestros píxeles son 0x00RRGGBB; la ventana,
-/// bytes R, G, B, X). Sin comprobaciones de límites por píxel para que LLVM
-/// fusione a escrituras de 32 bits y vectorice con NEON en ARM64.
-fn present(win: &NativeWindow, buf: &[u32], w: usize, h: usize) {
-    let Ok(mut lock) = win.lock(None) else { return };
+/// Copia la imagen (o solo la región sucia `dirty` durante un trazo del lápiz)
+/// a la ventana de Android. Nuestros píxeles son 0x00RRGGBB; la ventana, bytes
+/// R, G, B, X. Sin comprobaciones por píxel para que LLVM vectorice con NEON.
+fn present(win: &NativeWindow, buf: &[u32], w: usize, h: usize, dirty: Option<[i32; 4]>) {
+    let mut bounds = dirty.map(|[l, t, r, b]| ARect {
+        left: l.clamp(0, w as i32),
+        top: t.clamp(0, h as i32),
+        right: r.clamp(0, w as i32),
+        bottom: b.clamp(0, h as i32),
+    });
+    let Ok(mut lock) = win.lock(bounds.as_mut()) else { return };
     let lw = lock.width().min(w);
+    let lh = lock.height().min(h);
+    let (x0, y0, x1, y1) = match bounds {
+        Some(r) => {
+            let x0 = (r.left.max(0) as usize).min(lw);
+            let y0 = (r.top.max(0) as usize).min(lh);
+            let x1 = (r.right.max(0) as usize).clamp(x0, lw);
+            let y1 = (r.bottom.max(0) as usize).clamp(y0, lh);
+            (x0, y0, x1, y1)
+        }
+        None => (0, 0, lw, lh),
+    };
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
     let Some(lines) = lock.lines() else { return };
-    for (row, line) in lines.enumerate().take(h) {
-        let src = &buf[row * w..row * w + lw];
-        for (dst, &px) in line.chunks_exact_mut(4).take(lw).zip(src) {
+    for (row, line) in lines.enumerate().skip(y0).take(y1 - y0) {
+        let src = &buf[row * w + x0..row * w + x1];
+        let dst_row = &mut line[x0 * 4..x1 * 4];
+        for (dst, &px) in dst_row.chunks_exact_mut(4).zip(src) {
             let [r, g, b, a] = ((px.swap_bytes() >> 8) | 0xFF00_0000).to_le_bytes();
             dst[0].write(r);
             dst[1].write(g);
