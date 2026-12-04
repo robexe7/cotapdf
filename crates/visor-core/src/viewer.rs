@@ -929,6 +929,30 @@ impl Viewer {
         self.dirty
     }
 
+    /// Revisión actual del documento (cambia en cada edición, deshacer o rehacer).
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Instantánea de los bytes actuales del PDF para guardarlo en segundo plano
+    /// sin bloquear el hilo de interfaz.
+    pub fn save_snapshot(&self) -> (u64, Vec<u8>, Option<std::path::PathBuf>) {
+        (
+            self.rev,
+            self.engine.shared.doc.data().to_vec(),
+            self.backup_dir.clone(),
+        )
+    }
+
+    /// Registra que una revisión ya quedó escrita en disco desde un hilo en segundo plano.
+    pub fn mark_saved_rev(&mut self, rev: u64, backup: Option<std::path::PathBuf>) {
+        if backup.is_some() {
+            self.last_backup = backup;
+        }
+        self.saved_rev = rev;
+        self.dirty = self.rev != self.saved_rev;
+    }
+
     /// Guarda el documento (con sus cambios) en `path`, de forma segura:
     /// primero en un fichero temporal y después se sustituye el original.
     pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {

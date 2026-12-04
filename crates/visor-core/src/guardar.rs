@@ -13,9 +13,12 @@
 //! Además: recuperación (copias automáticas mientras se trabaja, para volver
 //! a ellas si el programa se cierra de golpe).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+/// Tamaño de bloque para verificar lo escrito en disco sin duplicar el PDF en RAM.
+const VERIFY_CHUNK: usize = 64 * 1024;
 
 /// Copias de seguridad que se conservan (las más recientes) y su tamaño total máximo.
 const MAX_BACKUPS: usize = 20;
@@ -72,10 +75,9 @@ pub fn guardar_con(
         fallo(Paso::ForzarDisco).map_err(limpiar)?;
         f.sync_all().map_err(limpiar)?;
     }
-    // 2. Comprobar lo escrito.
+    // 2. Comprobar lo escrito leyendo por bloques de 64 KB (evita duplicar el PDF entero en RAM).
     fallo(Paso::Comprobar).map_err(limpiar)?;
-    let leido = std::fs::read(&tmp).map_err(limpiar)?;
-    if leido != data {
+    if !coincide_con_disco(&tmp, data).map_err(limpiar)? {
         return Err(limpiar(std::io::Error::other(
             "lo escrito en el disco no coincide con el documento (¿disco lleno o dañado?)",
         )));
@@ -114,6 +116,27 @@ pub fn guardar_con(
             tmp.display()
         ),
     ))
+}
+
+/// Compara un fichero en disco con `data` leyendo por bloques de 64 KB, sin cargar
+/// una segunda copia completa en memoria.
+fn coincide_con_disco(path: &Path, data: &[u8]) -> std::io::Result<bool> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; VERIFY_CHUNK];
+    let mut pos = 0usize;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            return Ok(pos == data.len());
+        }
+        let Some(esperado) = data.get(pos..pos + n) else {
+            return Ok(false);
+        };
+        if &buf[..n] != esperado {
+            return Ok(false);
+        }
+        pos += n;
+    }
 }
 
 /// Fecha y hora local aproximada (UTC) para nombres de fichero: 20261128-153012.
@@ -323,6 +346,35 @@ mod tests {
         guardar_recuperacion(&rec, &f, b"OTRA VEZ").unwrap();
         borrar_recuperacion(&rec, &f);
         assert!(recuperacion_pendiente(&rec, &f).is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn verificacion_por_bloques_detecta_coincidencia_y_corrupcion() {
+        let d = carpeta("streaming");
+        let f = d.join("grande.pdf");
+        // Más de 2 bloques de 64 KB para probar múltiples lecturas consecutivas.
+        let data: Vec<u8> = (0..(VERIFY_CHUNK * 2 + 1234))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        guardar(&f, &data, None).unwrap();
+        assert!(coincide_con_disco(&f, &data).unwrap());
+
+        // Byte alterado en el último bloque.
+        let mut alterado = data.clone();
+        *alterado.last_mut().unwrap() ^= 0xFF;
+        assert!(!coincide_con_disco(&f, &alterado).unwrap());
+
+        // Fichero truncado en disco.
+        std::fs::write(&f, &data[..data.len() - 1]).unwrap();
+        assert!(!coincide_con_disco(&f, &data).unwrap());
+
+        // Bytes extra al final en disco.
+        let mut extra = data.clone();
+        extra.push(0xAA);
+        std::fs::write(&f, &extra).unwrap();
+        assert!(!coincide_con_disco(&f, &data).unwrap());
+
         let _ = std::fs::remove_dir_all(&d);
     }
 }

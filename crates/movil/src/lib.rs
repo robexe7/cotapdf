@@ -33,6 +33,9 @@ use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "android")]
 mod android;
+mod saver;
+
+use saver::{BgSaver, SaveDone, SaveJob};
 mod prefs;
 mod ui_tablet;
 
@@ -366,6 +369,8 @@ pub struct Screen {
     autosave_at: Option<Instant>,
     /// Guardado diferido de la página actual tras desplazarse.
     state_save_at: Option<Instant>,
+    /// Hilo de guardado en segundo plano para no congelar la interfaz durante el autoguardado.
+    bg_saver: BgSaver,
 
     // --- Subrayador recto automático y barra flotante acoplable ---
     /// Enderezar el subrayador en línea recta (estilo GoodNotes).
@@ -452,6 +457,7 @@ impl Screen {
             last_saved_page: None,
             autosave_at: None,
             state_save_at: None,
+            bg_saver: BgSaver::new(),
             straight_highlight: true,
             dock: Dock::Top,
             palette_rect: None,
@@ -842,11 +848,85 @@ impl Screen {
         }
     }
 
-    /// Guarda preferencias, página actual y lo pintado en el documento (solo biblioteca).
+    /// Aplica los resultados completados del hilo de autoguardado.
+    fn apply_bg_done(&mut self, finished: Vec<SaveDone>) -> Option<String> {
+        let mut last_err = None;
+        for done in finished {
+            if self.doc_path.as_ref() != Some(&done.path) {
+                continue;
+            }
+            match done.result {
+                Ok(backup) => {
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.mark_saved_rev(done.rev, backup);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        last_err
+    }
+
+    /// Recoge resultados del guardado en segundo plano sin bloquear la UI.
+    fn poll_bg_saver(&mut self) -> bool {
+        let finished = self.bg_saver.poll();
+        if finished.is_empty() {
+            return false;
+        }
+        let err = self.apply_bg_done(finished);
+        // Si el usuario deshizo o pintó mientras se escribía una revisión anterior,
+        // volvemos a programar autoguardado para dejar el disco al día.
+        if self.autosave_at.is_none()
+            && !self.bg_saver.is_active()
+            && self.viewer.as_ref().is_some_and(|v| v.is_dirty())
+            && self
+                .doc_path
+                .as_ref()
+                .is_some_and(|p| self.library.as_ref().is_some_and(|d| p.starts_with(d)))
+        {
+            self.schedule_autosave();
+        }
+        if let Some(e) = err {
+            self.message = Some(e);
+            return true;
+        }
+        false
+    }
+
+    /// Lanza el autoguardado en segundo plano sin bloquear el hilo de interfaz.
+    fn autosave_background(&mut self) -> Option<String> {
+        self.autosave_at = None;
+        self.persist_prefs();
+        self.persist_current_page();
+        let _ = self.poll_bg_saver();
+        let (Some(v), Some(p)) = (self.viewer.as_mut(), self.doc_path.as_ref()) else {
+            return None;
+        };
+        if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
+            return None;
+        }
+        let (rev, data, backup_dir) = v.save_snapshot();
+        let path = p.clone();
+        if self.bg_saver.enqueue(SaveJob {
+            path,
+            rev,
+            data,
+            backup_dir,
+        }) {
+            return None;
+        }
+        // Respaldo síncrono solo si el sistema no dejara crear el hilo de fondo.
+        v.save_to(p).err().map(|e| format!("No se pudo guardar: {e}"))
+    }
+
+    /// Guarda preferencias, página actual y lo pintado en el documento de forma síncrona
+    /// (esperando antes a que termine cualquier autoguardado en segundo plano).
     pub fn save(&mut self) -> Option<String> {
         self.autosave_at = None;
         self.persist_prefs();
         self.persist_current_page();
+        let finished = self.bg_saver.wait_idle();
+        let _ = self.apply_bg_done(finished);
         let (Some(v), Some(p)) = (self.viewer.as_mut(), self.doc_path.as_ref()) else { return None };
         if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
             return None;
@@ -1053,6 +1133,10 @@ impl Screen {
         }
         if let Some(at) = self.autosave_at {
             wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
+        }
+        if self.bg_saver.is_active() {
+            let soon = Instant::now() + Duration::from_millis(120);
+            wake = Some(wake.map_or(soon, |w: Instant| w.min(soon)));
         }
         if let Some(at) = self.state_save_at {
             wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
@@ -3543,12 +3627,15 @@ impl Screen {
             self.gesture(g, t);
             again = true;
         }
-        // Autoguardado silencioso tras dejar de pintar/borrar (~2 s).
+        if self.poll_bg_saver() {
+            again = true;
+        }
+        // Autoguardado silencioso en segundo plano tras dejar de pintar/borrar (~2 s).
         if let Some(at) = self.autosave_at {
             if Instant::now() >= at {
                 if self.stroke.is_some() {
                     self.schedule_autosave();
-                } else if let Some(e) = self.save() {
+                } else if let Some(e) = self.autosave_background() {
                     self.message = Some(e);
                     again = true;
                 }
@@ -4154,11 +4241,22 @@ mod tests {
             s.pen(TouchPhase::Ended, 450.0, top + 200.0, false);
             assert!(s.autosave_at.is_some(), "debe programar autoguardado");
 
-            // Simular que pasaron 2 segundos sin cerrar ni pausar la app.
+            // Simular que pasaron 2 segundos sin cerrar ni pausar la app:
+            // el autoguardado se despacha al hilo en segundo plano sin bloquear `tick()`.
             s.autosave_at = Some(Instant::now() - Duration::from_millis(10));
             s.tick();
             assert!(s.autosave_at.is_none());
-            assert!(std::fs::metadata(&pdf_path).unwrap().len() > orig_len, "el autoguardado debió escribir el PDF");
+            // Esperar a que termine el hilo en segundo plano y recoger el resultado con `tick()`.
+            let finished = s.bg_saver.wait_idle();
+            assert!(s.apply_bg_done(finished).is_none());
+            assert!(
+                !s.viewer.as_ref().unwrap().is_dirty(),
+                "al terminar el autoguardado en segundo plano debe limpiarse dirty"
+            );
+            assert!(
+                std::fs::metadata(&pdf_path).unwrap().len() > orig_len,
+                "el autoguardado debió escribir el PDF"
+            );
             // Soltamos `s` sin llamar a `close()` (simula cierre brusco).
         }
 
@@ -4672,6 +4770,59 @@ mod tests {
         assert_eq!(s2.viewer.as_ref().unwrap().annotations(0).len(), 1);
 
         s.viewer = None;
+        s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoguardado_en_segundo_plano_no_pierde_edicion_concurrente() {
+        let dir = std::env::temp_dir().join(format!("cota-bg-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("concurrente.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        {
+            let mut s = Screen::new(2.0);
+            s.set_library(dir.clone());
+            s.open(&pdf_path, Box::new(|| {}));
+            s.paint(&mut buf, w, h);
+
+            let top = s.bar_height();
+            // Trazo 1 -> lanzar autoguardado en segundo plano.
+            s.pen(TouchPhase::Started, 150.0, top + 200.0, false);
+            s.pen(TouchPhase::Moved, 400.0, top + 200.0, false);
+            s.pen(TouchPhase::Ended, 400.0, top + 200.0, false);
+            s.autosave_at = Some(Instant::now() - Duration::from_millis(10));
+            s.tick();
+
+            // Trazo 2 inmediatamente (mientras el hilo de fondo puede seguir guardando el trazo 1).
+            s.pen(TouchPhase::Started, 150.0, top + 340.0, false);
+            s.pen(TouchPhase::Moved, 400.0, top + 340.0, false);
+            s.pen(TouchPhase::Ended, 400.0, top + 340.0, false);
+
+            // Cerrar debe sincronizar el hilo de fondo y volcar el trazo 2 sin colisiones.
+            assert!(s.close());
+            assert!(s.message.is_none(), "no debería haber error al guardar: {:?}", s.message);
+        }
+
+        // No debe quedar ningún fichero temporal `.guardando`.
+        assert!(!visor_core::guardar::temporal(&pdf_path).exists());
+
+        // Al reabrir deben estar ambos trazos intactos.
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf_path, Box::new(|| {}));
+        let annots = s2.viewer.as_ref().unwrap().annotations(0);
+        assert_eq!(annots.iter().filter(|a| a.subtype == "Ink").count(), 2);
+
         s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

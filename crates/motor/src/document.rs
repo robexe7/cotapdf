@@ -362,6 +362,17 @@ impl Document {
         self.xref.startxref
     }
 
+    /// Entrada de la tabla xref para un objeto concreto, sin clonar la tabla entera.
+    pub fn xref_entry(&self, num: u32) -> Option<XrefEntry> {
+        let idx = num as usize;
+        if let Some(Some(e)) = self.xref.entries.get(idx) {
+            return Some(*e);
+        }
+        self.recovered
+            .get()
+            .and_then(|rec| rec.get(idx).copied().flatten())
+    }
+
     /// Dónde está cada objeto (con lo reparado al abrir, si hizo falta).
     pub fn xref_entries(&self) -> Vec<Option<XrefEntry>> {
         let mut e = self.xref.entries.clone();

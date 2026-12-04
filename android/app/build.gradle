@@ -8,23 +8,39 @@ android {
     namespace 'com.cotapdf.app'
     compileSdk 35
 
+    def vCode = (System.getenv('ANDROID_VERSION_CODE') ?: '2').toInteger()
+    def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
+    def hasReleaseKeystore = ksPath != null && !ksPath.trim().isEmpty() && file(ksPath).exists()
+
     defaultConfig {
         applicationId 'com.cotapdf.app'
         minSdk 26
         // 34: con 35, Android 15 obliga a pintar debajo de la barra de estado.
         targetSdk 34
-        versionCode 1
-        versionName '0.1.0'
+        versionCode vCode
+        versionName "0.1.${vCode}"
         ndk {
             abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseKeystore) {
+                storeFile file(ksPath)
+                storeType 'PKCS12'
+                storePassword System.getenv('ANDROID_KEYSTORE_PASS')
+                keyAlias System.getenv('ANDROID_KEY_ALIAS')
+                keyPassword System.getenv('ANDROID_KEY_PASS')
+            }
         }
     }
 
     buildTypes {
         release {
             minifyEnabled false
-            // Versión de pruebas: firmada con la clave de depuración.
-            signingConfig signingConfigs.debug
+            // Usa el keystore estable de CI cuando está disponible; en local cae a debug.
+            signingConfig hasReleaseKeystore ? signingConfigs.release : signingConfigs.debug
         }
     }
 

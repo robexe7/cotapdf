@@ -5,9 +5,9 @@
 # (libmovil.so, con cargo-ndk) y luego la app con Gradle (android/), que le
 # añade la parte en Java (importar, «Abrir con», «Compartir»).
 #
-# Firmado con una clave de pruebas: sirve para instalarlo directamente (para
-# actualizar hay que desinstalar la anterior); para Google Play hará falta la
-# clave de publicación.
+# Firmado con el keystore de publicación guardado en GitHub Secrets
+# (ANDROID_KEYSTORE_B64 / _PASS / _ALIAS / _KEY_PASS) y versionCode creciente,
+# para poder instalar cada APK encima del anterior sin perder la biblioteca.
 
 name: Android
 
@@ -64,7 +64,22 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Empaquetar el APK
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/cotapdf-release.p12"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+            keytool -list -keystore "$ANDROID_KEYSTORE_PATH" -storetype PKCS12 -storepass "$ANDROID_KEYSTORE_PASS" | head -n 10
+            echo "Firmando APK con keystore estable (versionCode=$ANDROID_VERSION_CODE)"
+          else
+            echo "Aviso: sin ANDROID_KEYSTORE_B64, usando firma debug (versionCode=$ANDROID_VERSION_CODE)"
+          fi
           gradle -p android assembleRelease
           cp android/app/build/outputs/apk/release/app-release.apk CotaPDF.apk
 
