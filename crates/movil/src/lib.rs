@@ -40,10 +40,10 @@ use ui_tablet::{
     downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_back, icon_close,
     icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
-    icon_highlighter, icon_next, icon_pen, icon_sidebar, icon_text, icon_undo, parse_hex,
-    stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER,
-    CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT,
-    TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+    icon_highlighter, icon_next, icon_pen, icon_redo, icon_share, icon_sidebar, icon_text,
+    icon_undo, parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT,
+    ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG,
+    SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
 };
 
 /// Aviso de que hay mosaicos nuevos que pintar.
@@ -85,6 +85,10 @@ pub trait Platform {
     fn take_text(&mut self) -> Option<TextResult> {
         None
     }
+    /// Comparte o exporta el PDF guardado a otras aplicaciones (Android).
+    fn share(&mut self, _path: &Path) -> Result<(), String> {
+        Err("Compartir PDF está disponible en Android".into())
+    }
 }
 
 /// Escritorio (pruebas): sin importar.
@@ -98,6 +102,7 @@ enum Button {
     Next,
     Sidebar,
     PageMenu,
+    Share,
     FitPage,
     FitWidth,
     Back,
@@ -108,6 +113,7 @@ enum Button {
     Width(usize),
     WidthPicker,
     Undo,
+    Redo,
 }
 
 /// Qué hace el lápiz (o el toque en modo texto).
@@ -1582,6 +1588,7 @@ impl Screen {
         let wf = w as f32;
         let info = self.viewer.as_ref().map(|v| (v.current_page(), v.page_count(), v.title().to_string()));
         let has_library = self.library.is_some();
+        let can_share = self.doc_path.is_some();
         let sidebar_open = self.sidebar_open;
         let page_open = matches!(self.popover, Some(Popover::Page));
 
@@ -1663,7 +1670,18 @@ impl Screen {
                 let pgr = [lx as f64, y0 as f64, (lx + pg_w) as f64, (y0 + bh) as f64];
                 self.page_btn_rect = Some(pgr);
                 self.buttons.push((Button::PageMenu, pgr));
-                lx += pg_w + 12.0 * s;
+                lx += pg_w + 8.0 * s;
+
+                // Botón compartir / exportar el PDF anotado.
+                if can_share {
+                    let sh_w = 36.0 * s;
+                    fill_rrect(&mut cv, lx, y0, sh_w, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_share(&mut cv, lx + sh_w * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::Share, [lx as f64, y0 as f64, (lx + sh_w) as f64, (y0 + bh) as f64]));
+                    lx += sh_w + 12.0 * s;
+                } else {
+                    lx += 4.0 * s;
+                }
 
                 // Derecha: [FitWidth] [FitPage] · [‹] [ 3 / 12 ] [›]
                 // (Deshacer vive ahora en la barra flotante de herramientas.)
@@ -1765,9 +1783,10 @@ impl Screen {
         let wheel_m = 30.0 * s;
         let w_m = 28.0 * s;
         let w_gap = 3.0 * s;
-        let undo_m = 36.0 * s;
+        let undo_m = 34.0 * s;
+        let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (4.0 * tool_m + 3.0 * tool_gap) + div_m + undo_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (4.0 * tool_m + 3.0 * tool_gap) + div_m + undo_pair_m;
         let widths_full = div_m + 3.0 * w_m + 2.0 * w_gap + 4.0 * s + size_pill_main;
         let widths_compact = div_m + size_pill_main;
 
@@ -1873,6 +1892,7 @@ impl Screen {
         let sidebar_x = if self.sidebar_open { self.sidebar_width as f32 } else { 0.0 };
 
         let can_undo = self.viewer.as_ref().is_some_and(|v| v.can_undo());
+        let can_redo = self.viewer.as_ref().is_some_and(|v| v.can_redo());
         let ink = self.ink;
         let color_open = matches!(self.popover, Some(Popover::Color { .. }));
         let size_open = matches!(self.popover, Some(Popover::Size));
@@ -1945,7 +1965,7 @@ impl Screen {
         let wheel_m = 30.0 * s;
         let w_m = 28.0 * s;
         let w_gap = 3.0 * s;
-        let undo_m = 36.0 * s;
+        let undo_m = 34.0 * s;
 
         let cross_center = if horiz { py + ph * 0.5 } else { px + pw * 0.5 };
         let mut cursor = (if horiz { px } else { py }) + pad_m;
@@ -2102,7 +2122,7 @@ impl Screen {
             .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
         cursor += size_pill_main;
 
-        // 4. Botón Deshacer integrado en la paleta de herramientas.
+        // 4. Deshacer y Rehacer integrados en la paleta de herramientas.
         draw_div(&mut cv, cursor);
         cursor += div_m;
 
@@ -2111,6 +2131,13 @@ impl Screen {
         icon_undo(&mut cv, ux + uw * 0.5, uy + uh * 0.5, s, if can_undo { TEXT_PRIMARY } else { TEXT_DISABLED });
         self.palette_buttons
             .push((Button::Undo, [ux as f64, uy as f64, (ux + uw) as f64, (uy + uh) as f64]));
+        cursor += undo_m + 4.0 * s;
+
+        let (rx, ry, rw, rh) = item_rect(cursor, undo_m, 36.0 * s);
+        fill_rrect(&mut cv, rx, ry, rw, rh, 10.0 * s, SURFACE_ALT, if can_redo { 255 } else { 130 });
+        icon_redo(&mut cv, rx + rw * 0.5, ry + rh * 0.5, s, if can_redo { TEXT_PRIMARY } else { TEXT_DISABLED });
+        self.palette_buttons
+            .push((Button::Redo, [rx as f64, ry as f64, (rx + rw) as f64, (ry + rh) as f64]));
     }
 
     // ------------------------------------------------------------------
@@ -3309,6 +3336,14 @@ impl Screen {
                 }
                 return None;
             }
+            Button::Share => {
+                self.popover = None;
+                if let Some(e) = self.save() {
+                    self.message = Some(e);
+                    return None;
+                }
+                return self.doc_path.clone().map(Action::Share);
+            }
             Button::Tool(t) => {
                 if self.ink == t {
                     // Volver a pulsar la herramienta activa abre/cierra su selector de grosor.
@@ -3449,6 +3484,24 @@ impl Screen {
                     }
                 }
             }
+            Button::Redo => {
+                if v.can_redo() {
+                    let prev_pages = v.page_count();
+                    match v.redo() {
+                        Ok(()) => {
+                            let changed_pages = v.page_count() != prev_pages;
+                            if changed_pages {
+                                self.thumb_cache.clear();
+                                self.sidebar_last_page = None;
+                                self.show_page_toast();
+                                self.persist_current_page();
+                            }
+                            self.schedule_autosave();
+                        }
+                        Err(e) => self.message = Some(format!("No se pudo rehacer: {e}")),
+                    }
+                }
+            }
             _ => {}
         }
         None
@@ -3528,6 +3581,7 @@ pub enum Action {
     Open(PathBuf),
     Remove(PathBuf),
     EditText { initial: String, allow_delete: bool },
+    Share(PathBuf),
 }
 
 /// "12,3 MB".
@@ -3641,6 +3695,11 @@ impl App {
             Action::EditText { initial, allow_delete } => {
                 if let Err(e) = self.platform.edit_text(&initial, allow_delete) {
                     self.screen.cancel_text_edit();
+                    self.screen.set_message(e);
+                }
+            }
+            Action::Share(p) => {
+                if let Err(e) = self.platform.share(&p) {
                     self.screen.set_message(e);
                 }
             }
@@ -4532,6 +4591,87 @@ mod tests {
             1
         );
 
+        s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deshacer_tras_guardar_marca_sucio_rehacer_restaura_y_compartir_guarda() {
+        let dir = std::env::temp_dir().join(format!("cota-redo-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("tema1.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+
+        // 1. Pintar un subrayado y guardar en disco (como haría el autoguardado a los 2 s).
+        s.set_ink(Ink::Highlighter);
+        let top = s.bar_height();
+        s.pen(TouchPhase::Started, 150.0, top + 300.0, false);
+        s.pen(TouchPhase::Moved, 450.0, top + 300.0, false);
+        s.pen(TouchPhase::Ended, 450.0, top + 300.0, false);
+        assert!(s.save().is_none());
+        assert!(!s.viewer.as_ref().unwrap().is_dirty());
+
+        // 2. Deshacer tras guardar: DEBE volver a marcar el documento sucio para que el undo se persista.
+        s.button(Button::Undo);
+        assert!(s.viewer.as_ref().unwrap().is_dirty(), "deshacer tras guardar debe marcar dirty=true");
+        assert!(s.viewer.as_ref().unwrap().can_redo());
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 0);
+        assert!(s.save().is_none());
+
+        // Comprobar en disco que el trazo deshecho realmente desapareció al reabrir.
+        {
+            let mut check = Screen::new(2.0);
+            check.set_library(dir.clone());
+            check.open(&pdf_path, Box::new(|| {}));
+            assert_eq!(check.viewer.as_ref().unwrap().annotations(0).len(), 0);
+            check.viewer = None;
+        }
+
+        // 3. Rehacer pulsando el botón Redo de la barra flotante restaura el subrayado.
+        s.paint(&mut buf, w, h);
+        let redo_r = s
+            .palette_buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Redo)
+            .expect("botón Redo en paleta")
+            .1;
+        s.touch(1, TouchPhase::Started, (redo_r[0] + redo_r[2]) * 0.5, (redo_r[1] + redo_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 1);
+        assert!(!s.viewer.as_ref().unwrap().can_redo());
+        assert!(s.viewer.as_ref().unwrap().is_dirty());
+
+        // 4. Pulsar Compartir en la barra superior guarda antes los cambios y emite Action::Share.
+        s.paint(&mut buf, w, h);
+        let share_r = s
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Share)
+            .expect("botón Compartir en barra superior")
+            .1;
+        let (act, _) = s.touch(2, TouchPhase::Started, (share_r[0] + share_r[2]) * 0.5, (share_r[1] + share_r[3]) * 0.5);
+        assert_eq!(act, Some(Action::Share(pdf_path.clone())));
+        assert!(!s.viewer.as_ref().unwrap().is_dirty(), "compartir debe guardar primero los cambios");
+
+        // Verificar que el PDF ya en disco contiene el subrayado rehecho.
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s2.viewer.as_ref().unwrap().annotations(0).len(), 1);
+
+        s.viewer = None;
         s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }

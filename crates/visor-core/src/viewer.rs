@@ -68,7 +68,13 @@ pub struct Viewer {
     selection: Option<Selection>,
     /// Versiones anteriores del documento (para deshacer ediciones).
     history: Vec<Undo>,
-    /// Hay cambios sin guardar.
+    /// Versiones deshechas (para rehacer).
+    redo_history: Vec<Redo>,
+    /// Identificador de la revisión actual, el siguiente libre y la última guardada en disco.
+    rev: u64,
+    next_rev: u64,
+    saved_rev: u64,
+    /// Hay cambios sin guardar (`rev != saved_rev`).
     dirty: bool,
     /// Páginas cuyas miniaturas se ven (para pedirlas en segundo plano).
     thumbs_wanted: Option<(usize, usize)>,
@@ -141,10 +147,23 @@ enum UndoData {
     Full(Arc<Vec<u8>>),
 }
 
-/// Un nivel de deshacer: cómo volver y qué tocó la edición.
+/// Un nivel de deshacer: cómo volver, qué tocó la edición y qué revisión era.
 struct Undo {
     data: UndoData,
     scope: Scope,
+    rev: u64,
+}
+
+/// Cómo avanzar a la versión deshecha (solo el sufijo incremental añadido, casi sin RAM).
+enum RedoData {
+    Suffix(Arc<Vec<u8>>),
+    Full(Arc<Vec<u8>>),
+}
+
+struct Redo {
+    data: RedoData,
+    scope: Scope,
+    rev: u64,
 }
 
 /// Color de un grupo de medidas (siempre el mismo para el mismo nombre).
@@ -248,6 +267,10 @@ impl Viewer {
             search_cancel: Arc::new(AtomicU64::new(0)),
             selection: None,
             history: Vec::new(),
+            redo_history: Vec::new(),
+            rev: 0,
+            next_rev: 0,
+            saved_rev: 0,
             dirty: false,
             thumbs_wanted: None,
             fields: Vec::new(),
@@ -752,18 +775,79 @@ impl Viewer {
         !self.history.is_empty()
     }
 
-    /// Deshace la última edición.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_history.is_empty()
+    }
+
+    /// Deshace la última edición (guardando el delta ligero para poder rehacer).
     pub fn undo(&mut self) -> motor::Result<()> {
         let Some(prev) = self.history.pop() else {
             return Ok(());
         };
-        let bytes = match prev.data {
-            UndoData::Prefix(n) => self.engine.shared.doc.data()[..n].to_vec(),
-            UndoData::Full(b) => b.as_ref().clone(),
+        let (bytes, redo_data) = {
+            let cur = self.engine.shared.doc.data();
+            match &prev.data {
+                UndoData::Prefix(n) => {
+                    let n = (*n).min(cur.len());
+                    (cur[..n].to_vec(), RedoData::Suffix(Arc::new(cur[n..].to_vec())))
+                }
+                UndoData::Full(b) => (b.as_ref().clone(), RedoData::Full(Arc::new(cur.to_vec()))),
+            }
         };
-        self.replace_document(bytes, prev.scope)?;
+        let cur_rev = self.rev;
+        let scope = prev.scope.clone();
+        if let Err(e) = self.replace_document(bytes, scope.clone()) {
+            self.history.push(prev);
+            return Err(e);
+        }
+        self.redo_history.push(Redo {
+            data: redo_data,
+            scope,
+            rev: cur_rev,
+        });
+        if self.redo_history.len() > UNDO_LEVELS {
+            self.redo_history.remove(0);
+        }
+        self.rev = prev.rev;
         self.edits += 1;
-        self.dirty = !self.history.is_empty();
+        self.dirty = self.rev != self.saved_rev;
+        Ok(())
+    }
+
+    /// Rehace la última edición deshecha.
+    pub fn redo(&mut self) -> motor::Result<()> {
+        let Some(next) = self.redo_history.pop() else {
+            return Ok(());
+        };
+        let (bytes, undo_data) = {
+            let cur = self.engine.shared.doc.data();
+            match &next.data {
+                RedoData::Suffix(delta) => {
+                    let mut out = Vec::with_capacity(cur.len() + delta.len());
+                    out.extend_from_slice(cur);
+                    out.extend_from_slice(delta);
+                    (out, UndoData::Prefix(cur.len()))
+                }
+                RedoData::Full(b) => (b.as_ref().clone(), UndoData::Full(Arc::new(cur.to_vec()))),
+            }
+        };
+        let cur_rev = self.rev;
+        let scope = next.scope.clone();
+        if let Err(e) = self.replace_document(bytes, scope.clone()) {
+            self.redo_history.push(next);
+            return Err(e);
+        }
+        self.history.push(Undo {
+            data: undo_data,
+            scope,
+            rev: cur_rev,
+        });
+        if self.history.len() > UNDO_LEVELS {
+            self.history.remove(0);
+        }
+        self.rev = next.rev;
+        self.edits += 1;
+        self.dirty = self.rev != self.saved_rev;
         Ok(())
     }
 
@@ -853,6 +937,7 @@ impl Viewer {
         let data = self.engine.shared.doc.data();
         let r = crate::guardar::guardar(path, data, self.backup_dir.as_deref())?;
         self.last_backup = r.copia;
+        self.saved_rev = self.rev;
         self.dirty = false;
         // Si se ha guardado con otro nombre, a partir de ahora es ese.
         if let Some(n) = path.file_name() {
@@ -958,12 +1043,16 @@ impl Viewer {
             UndoData::Full(Arc::new(old.to_vec()))
         };
         self.replace_document(bytes, scope.clone())?;
+        let prev_rev = self.rev;
+        self.next_rev += 1;
+        self.rev = self.next_rev;
         self.edits += 1;
-        self.history.push(Undo { data, scope });
+        self.redo_history.clear();
+        self.history.push(Undo { data, scope, rev: prev_rev });
         if self.history.len() > UNDO_LEVELS {
             self.history.remove(0);
         }
-        self.dirty = true;
+        self.dirty = self.rev != self.saved_rev;
         Ok(())
     }
 

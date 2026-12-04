@@ -38,5 +38,12 @@
                 <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
+
+        <!-- Proveedor propio para compartir / exportar los PDFs anotados. -->
+        <provider
+            android:name=".PdfProvider"
+            android:authorities="com.cotapdf.app.provider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

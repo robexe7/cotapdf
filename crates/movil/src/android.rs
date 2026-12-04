@@ -96,6 +96,16 @@ impl Platform for AndroidPlatform {
             Some(TextResult::Cancel)
         }
     }
+
+    fn share(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let ruta = path.to_string_lossy().into_owned();
+        self.call(|env, a| {
+            let js = env.new_string(&ruta)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "compartir", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        })
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -214,6 +224,12 @@ pub fn main(app: AndroidApp) {
                     check_jni = true;
                     if let Err(e) = platform.edit_text(&initial, allow_delete) {
                         screen.cancel_text_edit();
+                        screen.set_message(e);
+                    }
+                }
+                Action::Share(p) => {
+                    check_jni = true;
+                    if let Err(e) = platform.share(&p) {
                         screen.set_message(e);
                     }
                 }

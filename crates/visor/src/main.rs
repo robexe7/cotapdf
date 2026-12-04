@@ -1485,9 +1485,25 @@ impl App {
                 "s" | "S" => self.save(),
                 "z" | "Z" => {
                     if let Some(v) = &mut self.viewer {
-                        let msg = match v.undo() {
-                            Ok(()) => "Deshecho".to_string(),
-                            Err(e) => format!("No se pudo deshacer: {e}"),
+                        let msg = if self.mods.shift_key() {
+                            match v.redo() {
+                                Ok(()) => "Rehecho".to_string(),
+                                Err(e) => format!("No se pudo rehacer: {e}"),
+                            }
+                        } else {
+                            match v.undo() {
+                                Ok(()) => "Deshecho".to_string(),
+                                Err(e) => format!("No se pudo deshacer: {e}"),
+                            }
+                        };
+                        *self.status.lk() = Some(msg);
+                    }
+                }
+                "y" | "Y" => {
+                    if let Some(v) = &mut self.viewer {
+                        let msg = match v.redo() {
+                            Ok(()) => "Rehecho".to_string(),
+                            Err(e) => format!("No se pudo rehacer: {e}"),
                         };
                         *self.status.lk() = Some(msg);
                     }

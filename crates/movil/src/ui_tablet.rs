@@ -352,7 +352,7 @@ pub fn icon_eraser(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, cx - 4.2 * s, cy + 4.2 * s, cx - 0.5 * s, cy + 0.5 * s, 7.2 * s, 0xF4A5B5, 255);
 }
 
-/// Icono de deshacer (flecha curva).
+/// Icono de deshacer (flecha curva hacia la izquierda).
 pub fn icon_undo(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.8 * s).max(1.3);
     // Arco parcial hacia la izquierda.
@@ -363,6 +363,30 @@ pub fn icon_undo(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     // Punta de flecha.
     draw_line(cv, cx - 6.0 * s, cy - 1.5 * s, cx - 2.0 * s, cy - 5.5 * s, t, c, 255);
     draw_line(cv, cx - 6.0 * s, cy - 1.5 * s, cx - 2.0 * s, cy + 2.5 * s, t, c, 255);
+}
+
+/// Icono de rehacer (flecha curva hacia la derecha, espejo de deshacer).
+pub fn icon_redo(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.8 * s).max(1.3);
+    draw_line(cv, cx + 5.5 * s, cy - 1.5 * s, cx - 2.5 * s, cy - 1.5 * s, t, c, 255);
+    draw_line(cv, cx - 2.5 * s, cy - 1.5 * s, cx - 5.8 * s, cy + 1.5 * s, t, c, 255);
+    draw_line(cv, cx - 5.8 * s, cy + 1.5 * s, cx - 2.5 * s, cy + 5.2 * s, t, c, 255);
+    draw_line(cv, cx - 2.5 * s, cy + 5.2 * s, cx + 1.5 * s, cy + 5.2 * s, t, c, 255);
+    draw_line(cv, cx + 6.0 * s, cy - 1.5 * s, cx + 2.0 * s, cy - 5.5 * s, t, c, 255);
+    draw_line(cv, cx + 6.0 * s, cy - 1.5 * s, cx + 2.0 * s, cy + 2.5 * s, t, c, 255);
+}
+
+/// Icono de compartir / exportar PDF (bandeja abierta con flecha hacia arriba).
+pub fn icon_share(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.7 * s).max(1.25);
+    // Bandeja inferior abierta por arriba.
+    draw_line(cv, cx - 6.2 * s, cy + 0.5 * s, cx - 6.2 * s, cy + 6.8 * s, t, c, 255);
+    draw_line(cv, cx - 6.2 * s, cy + 6.8 * s, cx + 6.2 * s, cy + 6.8 * s, t, c, 255);
+    draw_line(cv, cx + 6.2 * s, cy + 6.8 * s, cx + 6.2 * s, cy + 0.5 * s, t, c, 255);
+    // Flecha vertical hacia arriba.
+    draw_line(cv, cx, cy + 2.8 * s, cx, cy - 7.0 * s, t, c, 255);
+    draw_line(cv, cx, cy - 7.2 * s, cx - 3.6 * s, cy - 3.6 * s, t, c, 255);
+    draw_line(cv, cx, cy - 7.2 * s, cx + 3.6 * s, cy - 3.6 * s, t, c, 255);
 }
 
 /// Icono de ajustar a página entera.

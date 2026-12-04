@@ -220,6 +220,35 @@ public class MainActivity extends NativeActivity {
         return e;
     }
 
+    /** Comparte o exporta un PDF de la biblioteca hacia otras apps (Drive, WhatsApp, Correo, Archivos...). */
+    public void compartir(final String ruta) {
+        runOnUiThread(() -> {
+            try {
+                File f = new File(ruta);
+                if (!f.isFile()) {
+                    setError("No se encontró el PDF para compartir");
+                    return;
+                }
+                Uri uri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(PdfProvider.AUTHORITY)
+                    .appendPath(f.getName())
+                    .build();
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("application/pdf");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.putExtra(Intent.EXTRA_SUBJECT, f.getName());
+                send.setClipData(ClipData.newRawUri(f.getName(), uri));
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(send, "Compartir o exportar PDF");
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(chooser);
+            } catch (Exception e) {
+                setError("No se pudo compartir: " + e.getMessage());
+            }
+        });
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
