@@ -185,14 +185,6 @@ pub fn stroke_rrect(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, thi
     }
 }
 
-/// Sombra suave bajo un panel flotante (popover).
-pub fn draw_popover_shadow(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, scale: f32) {
-    let s1 = 8.0 * scale;
-    let s2 = 3.0 * scale;
-    fill_rrect(cv, x - s1 * 0.4, y + s1 * 0.5, w + s1 * 0.8, h + s1 * 0.4, r + s2, 0x000000, 48);
-    fill_rrect(cv, x - s2 * 0.5, y + s2 * 0.7, w + s2, h + s2 * 0.3, r + s2 * 0.5, 0x000000, 72);
-}
-
 /// Círculo relleno con antialiasing analítico.
 pub fn fill_circle(cv: &mut Canvas, cx: f32, cy: f32, r: f32, c: u32, alpha: u8) {
     if r <= 0.0 || alpha == 0 {

@@ -40,14 +40,14 @@ mod prefs;
 mod ui_tablet;
 
 use ui_tablet::{
-    downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
-    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down,
-    icon_arrow_up, icon_back, icon_close, icon_color_wheel, icon_duplicate_page, icon_eraser,
-    icon_fit_page, icon_fit_width, icon_grip, icon_highlighter, icon_next, icon_pen, icon_redo,
-    icon_rotate_cw, icon_search, icon_share, icon_sidebar, icon_text, icon_trash, icon_undo,
-    parse_hex, stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT,
-    BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT,
-    TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+    downscale_thumb, draw_hue_bar, draw_line, draw_sv_square, fill_circle, fill_rrect, format_hex,
+    hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up, icon_back, icon_close,
+    icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
+    icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_search, icon_share,
+    icon_sidebar, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle, stroke_rrect,
+    u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
+    ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
+    TOOL_BAR_BG, TOP_BAR_BG,
 };
 
 /// Aviso de que hay mosaicos nuevos que pintar.
@@ -1450,7 +1450,7 @@ impl Screen {
             || self.popover.is_some()
             || self.message.is_some()
             || self.page_toast_until > self.now()
-            || !self.viewer.as_ref().is_some_and(|v| v.sharp())
+            || self.viewer.is_none()
         {
             return false;
         }
@@ -1763,9 +1763,6 @@ impl Screen {
         };
 
         let mut cv = Canvas { px: buf, w, h };
-        // Sombra suave proyectada sobre el documento a la derecha del panel.
-        fill_alpha(&mut cv, sw as i32, bar as i32, (sw + 10.0 * s) as i32, h as i32, 0x000000, 48);
-        fill_alpha(&mut cv, sw as i32, bar as i32, (sw + 4.0 * s) as i32, h as i32, 0x000000, 68);
         // Fondo del panel lateral.
         cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG);
         cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER);
@@ -2198,8 +2195,7 @@ impl Screen {
         }
 
         let mut cv = Canvas { px: buf, w, h };
-        draw_popover_shadow(&mut cv, x0, y0, pw, ph, ph * 0.5, s);
-        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, POPOVER_BG, 248);
+        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, POPOVER_BG, 255);
         stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.2 * s).max(1.0), ACCENT, 220);
         self.search_bar_rect = Some([x0 as f64, y0 as f64, (x0 + pw) as f64, (y0 + ph) as f64]);
 
@@ -2655,8 +2651,7 @@ impl Screen {
         };
 
         let radius = 16.0 * s;
-        draw_popover_shadow(&mut cv, px, py, pw, ph, radius, s);
-        fill_rrect(&mut cv, px, py, pw, ph, radius, TOOL_BAR_BG, 248);
+        fill_rrect(&mut cv, px, py, pw, ph, radius, TOOL_BAR_BG, 255);
         stroke_rrect(&mut cv, px, py, pw, ph, radius, (1.1 * s).max(1.0), BORDER, 255);
         self.palette_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
@@ -2942,7 +2937,6 @@ impl Screen {
                     + pad;
                 let (px, py) = color_origin;
 
-                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
                 fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
                 stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
@@ -3074,7 +3068,6 @@ impl Screen {
                 let ph = pad + 24.0 * s + 10.0 * s + preview_h + 12.0 * s + slider_h + 12.0 * s + presets_h + size_extra + pad;
                 let (px, py) = size_origin;
 
-                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
                 fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
                 stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
@@ -3204,7 +3197,6 @@ impl Screen {
                 let px = anchor_x.clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
                 let py = (bar as f32 + 8.0 * s).min((hf - bottom_inset - ph - 10.0 * s).max(bar as f32 + 6.0 * s));
 
-                draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
                 fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
                 stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
