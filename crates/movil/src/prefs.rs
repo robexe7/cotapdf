@@ -10,7 +10,7 @@ use std::path::Path;
 
 use crate::ui_tablet::{format_hex, parse_hex};
 use crate::{
-    Ink, DEFAULT_ERASER_WIDTHS, DEFAULT_HL_PALETTE, DEFAULT_HL_WIDTHS, DEFAULT_PEN_PALETTE,
+    Dock, Ink, DEFAULT_ERASER_WIDTHS, DEFAULT_HL_PALETTE, DEFAULT_HL_WIDTHS, DEFAULT_PEN_PALETTE,
     DEFAULT_PEN_WIDTHS, ERASER_MAX, ERASER_MIN, HL_MAX, HL_MIN, PEN_MAX, PEN_MIN,
 };
 
@@ -32,6 +32,8 @@ pub struct ToolPrefs {
     pub pen_width_idx: usize,
     pub hl_width_idx: usize,
     pub eraser_width_idx: usize,
+    pub straight_highlight: bool,
+    pub dock: Dock,
 }
 
 impl Default for ToolPrefs {
@@ -48,6 +50,8 @@ impl Default for ToolPrefs {
             pen_width_idx: 1,
             hl_width_idx: 1,
             eraser_width_idx: 1,
+            straight_highlight: true,
+            dock: Dock::Top,
         }
     }
 }
@@ -138,6 +142,17 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                     p.eraser_width_idx = i.min(2);
                 }
             }
+            "straight_highlight" => {
+                p.straight_highlight = !matches!(v, "0" | "false" | "no");
+            }
+            "dock" => {
+                p.dock = match v {
+                    "bottom" => Dock::Bottom,
+                    "left" => Dock::Left,
+                    "right" => Dock::Right,
+                    _ => Dock::Top,
+                };
+            }
             _ => {}
         }
     }
@@ -151,6 +166,13 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         Ink::Highlighter => "highlighter",
         Ink::Eraser => "eraser",
     };
+    let dock = match p.dock {
+        Dock::Top => "top",
+        Dock::Bottom => "bottom",
+        Dock::Left => "left",
+        Dock::Right => "right",
+    };
+    let straight = if p.straight_highlight { "true" } else { "false" };
     let fmt_pal = |a: &[u32; 5]| a.iter().map(|&c| format_hex(c)).collect::<Vec<_>>().join(",");
     let fmt_w = |a: &[f64; 3]| {
         a.iter()
@@ -169,7 +191,9 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          eraser_widths={}\n\
          pen_width_idx={}\n\
          hl_width_idx={}\n\
-         eraser_width_idx={}\n",
+         eraser_width_idx={}\n\
+         straight_highlight={straight}\n\
+         dock={dock}\n",
         fmt_pal(&p.pen_palette),
         fmt_pal(&p.hl_palette),
         p.pen_color,

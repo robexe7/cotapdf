@@ -54,8 +54,12 @@ fn main() {
         s.open_color_picker();
         settle(&mut s, &mut buf);
     } else if s.has_document() && mode == "grosor" {
-        s.set_ink(movil::Ink::Eraser);
+        s.set_ink(movil::Ink::Highlighter);
         s.open_size_picker();
+        settle(&mut s, &mut buf);
+    } else if s.has_document() && mode == "derecha" {
+        s.set_dock(movil::Dock::Right);
+        s.set_ink(movil::Ink::Highlighter);
         settle(&mut s, &mut buf);
     } else if s.has_document() {
         // Pellizco: dos dedos que se separan en el centro.

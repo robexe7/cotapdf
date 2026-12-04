@@ -530,6 +530,26 @@ pub fn draw_hue_bar(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Icono de asa de arrastre (6 puntos discretos) para la barra flotante de herramientas.
+/// Si `horizontal_bar` es `true`, forma 2 columnas × 3 filas; si es vertical, 3 columnas × 2 filas.
+pub fn icon_grip(cv: &mut Canvas, cx: f32, cy: f32, s: f32, col: u32, horizontal_bar: bool) {
+    let r = (1.6 * s).max(1.2);
+    let step = 4.6 * s;
+    if horizontal_bar {
+        for &dx in &[-step * 0.5, step * 0.5] {
+            for &dy in &[-step, 0.0, step] {
+                fill_circle(cv, cx + dx, cy + dy, r, col, 210);
+            }
+        }
+    } else {
+        for &dy in &[-step * 0.5, step * 0.5] {
+            for &dx in &[-step, 0.0, step] {
+                fill_circle(cv, cx + dx, cy + dy, r, col, 210);
+            }
+        }
+    }
+}
+
 /// Reduce una vista previa a miniatura suavizada (filtro de caja rápido).
 pub fn downscale_thumb(src: &visor_core::engine::Bitmap, dw: u32, dh: u32) -> Vec<u32> {
     let (sw, sh) = (src.w as usize, src.h as usize);
