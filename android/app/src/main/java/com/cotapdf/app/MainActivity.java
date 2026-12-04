@@ -4,9 +4,15 @@ import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.database.Cursor;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -31,11 +37,96 @@ public class MainActivity extends NativeActivity {
     private String opened;
     private String error;
     private int busy;
+    private volatile int topInsetPx;
+    private volatile int bottomInsetPx;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        configureSystemBars();
+        topInsetPx = defaultStatusBarHeight();
+        View content = findViewById(android.R.id.content);
+        if (content != null) {
+            content.setOnApplyWindowInsetsListener((v, insets) -> {
+                WindowInsets root = v.getRootWindowInsets();
+                updateInsets(root != null ? root : insets);
+                return v.onApplyWindowInsets(insets);
+            });
+            content.requestApplyInsets();
+        }
         handle(getIntent());
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) {
+            configureSystemBars();
+            View decor = getWindow().getDecorView();
+            if (decor != null) {
+                updateInsets(decor.getRootWindowInsets());
+            }
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void configureSystemBars() {
+        try {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            getWindow().setStatusBarColor(0xFF1C1D22);
+            View decor = getWindow().getDecorView();
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController ctrl = getWindow().getInsetsController();
+                if (ctrl != null) {
+                    ctrl.setSystemBarsAppearance(0, WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS);
+                }
+            } else if (decor != null) {
+                int flags = decor.getSystemUiVisibility();
+                decor.setSystemUiVisibility(flags & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void updateInsets(WindowInsets insets) {
+        if (insets == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets top = insets.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+            Insets nav = insets.getInsets(WindowInsets.Type.navigationBars());
+            topInsetPx = Math.max(0, top.top);
+            bottomInsetPx = Math.max(0, nav.bottom);
+        } else {
+            int top = insets.getSystemWindowInsetTop();
+            if (Build.VERSION.SDK_INT >= 28 && insets.getDisplayCutout() != null) {
+                top = Math.max(top, insets.getDisplayCutout().getSafeInsetTop());
+            }
+            topInsetPx = Math.max(0, top);
+            bottomInsetPx = Math.max(0, insets.getSystemWindowInsetBottom());
+        }
+    }
+
+    private int defaultStatusBarHeight() {
+        try {
+            int id = getResources().getIdentifier("status_bar_height", "dimen", "android");
+            if (id > 0) {
+                return Math.max(0, getResources().getDimensionPixelSize(id));
+            }
+        } catch (Exception ignored) {
+        }
+        return 0;
+    }
+
+    /** Alto de la barra de estado + recorte superior en píxeles físicos. */
+    public int topInset() {
+        return topInsetPx;
+    }
+
+    /** Alto de la barra de navegación inferior en píxeles físicos. */
+    public int bottomInset() {
+        return bottomInsetPx;
     }
 
     @Override

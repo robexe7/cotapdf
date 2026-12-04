@@ -64,6 +64,12 @@ impl Platform for AndroidPlatform {
     fn busy(&mut self) -> bool {
         self.call(|env, a| env.call_method(a, "busy", "()I", &[])?.i()).map(|n| n > 0).unwrap_or(false)
     }
+
+    fn insets(&mut self) -> (i32, i32) {
+        let top = self.call(|env, a| env.call_method(a, "topInset", "()I", &[])?.i()).unwrap_or(0);
+        let bottom = self.call(|env, a| env.call_method(a, "bottomInset", "()I", &[])?.i()).unwrap_or(0);
+        (top.max(0), bottom.max(0))
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -133,10 +139,13 @@ pub fn main(app: AndroidApp) {
                 MainEvent::ConfigChanged { .. } => {
                     screen.set_scale(density(&app));
                     redraw = true;
+                    check_jni = true;
                 }
-                MainEvent::WindowResized { .. }
-                | MainEvent::RedrawNeeded { .. }
-                | MainEvent::ContentRectChanged { .. } => redraw = true,
+                MainEvent::WindowResized { .. } | MainEvent::ContentRectChanged { .. } => {
+                    redraw = true;
+                    check_jni = true;
+                }
+                MainEvent::RedrawNeeded { .. } => redraw = true,
                 MainEvent::GainedFocus | MainEvent::Resume { .. } => {
                     redraw = true;
                     check_jni = true;
@@ -200,6 +209,16 @@ pub fn main(app: AndroidApp) {
                 was_busy = busy;
                 screen.set_importing(busy);
                 screen.refresh_library();
+                redraw = true;
+            }
+            let scale = density(&app);
+            let cr = app.content_rect();
+            let (j_top, j_bottom) = platform.insets();
+            let raw_top = j_top.max(cr.top.max(0));
+            // Respiro extra de 4 dp bajo la barra de estado (hora, notificaciones, Wi-Fi).
+            let top_inset = if raw_top > 0 { raw_top as f64 + (4.0 * scale).round() } else { 0.0 };
+            let bottom_inset = j_bottom.max(0) as f64;
+            if screen.set_insets(top_inset, bottom_inset) {
                 redraw = true;
             }
         }

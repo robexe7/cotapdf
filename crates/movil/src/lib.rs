@@ -62,6 +62,11 @@ pub trait Platform {
     fn busy(&mut self) -> bool {
         false
     }
+    /// Márgenes del sistema `(arriba, abajo)` en píxeles físicos (barra de
+    /// estado / cámara arriba y barra de gestos abajo).
+    fn insets(&mut self) -> (i32, i32) {
+        (0, 0)
+    }
 }
 
 /// Escritorio (pruebas): sin importar.
@@ -206,6 +211,9 @@ pub struct Screen {
     /// Dimensiones de la ventana.
     width: f64,
     height: f64,
+    /// Márgenes del sistema (barra de estado arriba y barra de gestos abajo) en píxeles físicos.
+    top_inset: f64,
+    bottom_inset: f64,
 
     // --- Herramientas de lápiz, colores HEX y grosores ---
     ink: Ink,
@@ -286,6 +294,8 @@ impl Screen {
             importing: false,
             width: 0.0,
             height: 0.0,
+            top_inset: 0.0,
+            bottom_inset: 0.0,
             ink: Ink::Pen,
             pen_palette: DEFAULT_PEN_PALETTE,
             hl_palette: DEFAULT_HL_PALETTE,
@@ -330,6 +340,25 @@ impl Screen {
     pub fn set_scale(&mut self, scale: f64) {
         self.scale = scale;
         self.gestures.set_scale(scale);
+    }
+
+    /// Ajusta los márgenes del sistema (barra de estado arriba y gestos abajo),
+    /// en píxeles físicos. Devuelve `true` si cambió algo y conviene repintar.
+    pub fn set_insets(&mut self, top: f64, bottom: f64) -> bool {
+        let top = top.max(0.0).round();
+        let bottom = bottom.max(0.0).round();
+        if (top - self.top_inset).abs() < 0.5 && (bottom - self.bottom_inset).abs() < 0.5 {
+            return false;
+        }
+        self.top_inset = top;
+        self.bottom_inset = bottom;
+        if self.width > 0.0 && self.height > 0.0 {
+            let bar = self.bar_height() as u32;
+            if let Some(v) = self.viewer.as_mut() {
+                v.resize(self.width as u32, (self.height as u32).saturating_sub(bar));
+            }
+        }
+        true
     }
 
     fn now(&self) -> f64 {
@@ -434,9 +463,9 @@ impl Screen {
         }
     }
 
-    /// Alto de la barra superior (1 fila en biblioteca; 2 filas limpias en documento).
+    /// Alto de la barra superior (margen de barra de estado + 1 fila en biblioteca o 2 en documento).
     pub fn bar_height(&self) -> f64 {
-        let row = self.top_row_height();
+        let row = self.top_inset + self.top_row_height();
         if self.viewer.is_some() {
             row + self.tool_row_height()
         } else {
@@ -807,7 +836,7 @@ impl Screen {
         let pw = tw + 26.0 * s;
         let ph = 32.0 * s;
         let x = w as f32 - pw - 16.0 * s;
-        let y = (h as f32 - ph - 18.0 * s).max(bar as f32 + 10.0 * s);
+        let y = (h as f32 - self.bottom_inset as f32 - ph - 18.0 * s).max(bar as f32 + 10.0 * s);
         let mut cv = Canvas { px: buf, w, h };
         fill_rrect(&mut cv, x, y, pw, ph, ph * 0.5, 0x181A20, 225);
         stroke_rrect(&mut cv, x, y, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 200);
@@ -863,7 +892,7 @@ impl Screen {
                     y_acc += th + label_h + gap;
                 }
             }
-            let total_h = y_acc + 12.0 * s;
+            let total_h = y_acc + 12.0 * s + self.bottom_inset as f32;
             self.sidebar_max_scroll = (total_h - list_h).max(0.0) as f64;
 
             // Al cambiar de página en el visor, seguimos la página actual en el panel.
@@ -997,7 +1026,7 @@ impl Screen {
     }
 
     fn list_max_scroll(&self) -> f64 {
-        let content = self.entries.len() as f64 * self.row_height() + 24.0 * self.scale;
+        let content = self.entries.len() as f64 * self.row_height() + 24.0 * self.scale + self.bottom_inset;
         (content - (self.height - self.bar_height())).max(0.0)
     }
 
@@ -1128,7 +1157,7 @@ impl Screen {
         let pw = mw + 30.0 * s;
         let ph = size + 20.0 * s;
         let x0 = (w as f32 - pw) * 0.5;
-        let y0 = h as f32 - ph - 22.0 * s;
+        let y0 = h as f32 - self.bottom_inset as f32 - ph - 22.0 * s;
         fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, 0x181A20, 235);
         stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 220);
         t.draw(&mut cv, x0 + 15.0 * s, y0 + ph * 0.5 + size * 0.35, &m, size, TEXT_PRIMARY);
@@ -1140,7 +1169,9 @@ impl Screen {
 
     fn paint_bar(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
+        let top_off = self.top_inset as f32;
         let top_h = self.top_row_height() as f32;
+        let top_end = (top_off + top_h).min(bar as f32);
         let tool_h = self.tool_row_height() as f32;
         let wf = w as f32;
         let can_undo = self.viewer.as_ref().is_some_and(|v| v.can_undo());
@@ -1164,8 +1195,8 @@ impl Screen {
         let mut cv = Canvas { px: buf, w, h };
         self.buttons.clear();
 
-        // Fondo de la fila superior.
-        cv.fill(0, 0, w as i32, top_h.min(bar as f32) as i32, TOP_BAR_BG);
+        // Fondo de la barra de estado + fila superior.
+        cv.fill(0, 0, w as i32, top_end as i32, TOP_BAR_BG);
 
         let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
         let pad = 12.0 * s;
@@ -1174,8 +1205,8 @@ impl Screen {
             Some((page, pages, title)) => {
                 // === FILA 1: navegación limpia ===
                 let bh = 34.0 * s;
-                let y0 = (top_h - bh) * 0.5;
-                let cy = top_h * 0.5;
+                let y0 = top_off + (top_h - bh) * 0.5;
+                let cy = top_off + top_h * 0.5;
                 let compact = wf < 640.0 * s;
 
                 // Izquierda: [‹] Biblioteca + [Icono páginas] + Título.
@@ -1277,11 +1308,11 @@ impl Screen {
                 }
 
                 // === FILA 2: barra de herramientas centrada tipo GoodNotes ===
-                cv.fill(0, top_h as i32, w as i32, bar as i32, TOOL_BAR_BG);
-                cv.fill(0, top_h as i32, w as i32, (top_h + (1.0 * s).max(1.0)) as i32, DIVIDER);
+                cv.fill(0, top_end as i32, w as i32, bar as i32, TOOL_BAR_BG);
+                cv.fill(0, top_end as i32, w as i32, (top_end + (1.0 * s).max(1.0)) as i32, DIVIDER);
                 cv.fill(0, (bar as f32 - (1.0 * s).max(1.0)) as i32, w as i32, bar as i32, 0x14151A);
 
-                let tcy = top_h + tool_h * 0.5;
+                let tcy = top_end + tool_h * 0.5;
                 let tbh = 36.0 * s;
                 let ty0 = tcy - tbh * 0.5;
 
@@ -1424,8 +1455,8 @@ impl Screen {
                 // === CABECERA DE LA BIBLIOTECA ===
                 cv.fill(0, (bar as f32 - (1.0 * s).max(1.0)) as i32, w as i32, bar as i32, DIVIDER);
                 let bh = 36.0 * s;
-                let y0 = (top_h - bh) * 0.5;
-                let cy = top_h * 0.5;
+                let y0 = top_off + (top_h - bh) * 0.5;
+                let cy = top_off + top_h * 0.5;
                 if has_library {
                     let label = "+ Importar";
                     let sz = 14.0 * s;
@@ -1495,7 +1526,7 @@ impl Screen {
                     + key_gap
                     + pad;
                 let px = ((wf - pw) * 0.5).clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
-                let py = (bar as f32 + 8.0 * s).min((hf - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
+                let py = (bar as f32 + 8.0 * s).min((hf - self.bottom_inset as f32 - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
 
                 draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
                 fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
@@ -1624,7 +1655,7 @@ impl Screen {
                 let presets_h = 34.0 * s;
                 let ph = pad + 24.0 * s + 10.0 * s + preview_h + 12.0 * s + slider_h + 12.0 * s + presets_h + pad;
                 let px = ((wf - pw) * 0.5).clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
-                let py = (bar as f32 + 8.0 * s).min((hf - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
+                let py = (bar as f32 + 8.0 * s).min((hf - self.bottom_inset as f32 - ph - 10.0 * s).max(bar as f32 + 4.0 * s));
 
                 draw_popover_shadow(&mut cv, px, py, pw, ph, 14.0 * s, s);
                 fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
@@ -3036,6 +3067,58 @@ mod tests {
         assert_eq!(annots.iter().filter(|a| a.subtype == "Ink").count(), 1);
 
         s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn margen_barra_de_estado_no_solapa_botones() {
+        let dir = std::env::temp_dir().join(format!("cota-insets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("apuntes.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (800, 1280);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        let base_lib_bar = s.bar_height();
+        assert!(s.set_insets(64.0, 28.0));
+        assert!(!s.set_insets(64.0, 28.0));
+        assert_eq!(s.bar_height(), base_lib_bar + 64.0);
+
+        // En biblioteca: la franja superior se pinta del fondo de barra y los botones quedan debajo.
+        s.paint(&mut buf, w, h);
+        assert_eq!(buf[10 * w + 40], TOP_BAR_BG);
+        assert!(!s.buttons.is_empty());
+        for (_, r) in &s.buttons {
+            assert!(r[1] >= 64.0, "botón de biblioteca solapado con barra de estado: {r:?}");
+        }
+
+        // En documento: los botones de navegación y herramientas también quedan bajo la barra de estado.
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+        assert_eq!(buf[10 * w + 40], TOP_BAR_BG);
+        for (_, r) in &s.buttons {
+            assert!(r[1] >= 64.0, "botón de documento solapado con barra de estado: {r:?}");
+        }
+
+        // Tocar en la franja de la barra de estado no dispara ningún botón ni trazo.
+        let (act, _) = s.touch(1, TouchPhase::Started, 40.0, 20.0);
+        assert!(act.is_none());
+        assert!(s.stroke.is_none());
+
+        // Tocar el botón de panel lateral ya desplazado sigue funcionando.
+        let sb = s.buttons.iter().find(|(b, _)| *b == Button::Sidebar).unwrap().1;
+        s.touch(2, TouchPhase::Started, (sb[0] + sb[2]) * 0.5, (sb[1] + sb[3]) * 0.5);
+        assert!(s.sidebar_open);
+
+        s.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
