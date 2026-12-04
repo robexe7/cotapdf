@@ -864,9 +864,10 @@ impl Screen {
         self.eraser_widths[self.eraser_width_idx] * 0.5 * self.scale
     }
 
-    /// Endereza un trazo de subrayador en línea recta (estilo GoodNotes).
-    /// Si el ángulo queda dentro de ~9° de la horizontal o vertical, lo nivela
-    /// exactamente horizontal o vertical; si no, traza una recta limpia de principio a fin.
+    /// Endereza un subrayado al soltar el lápiz (estilo GoodNotes) **solo** cuando
+    /// el gesto parece realmente una línea recta (por ejemplo, al subrayar una
+    /// frase): si el usuario rodeó algo, hizo una curva marcada o subrayó varias
+    /// líneas seguidas en zigzag, se conserva libre tal cual lo dibujó.
     fn straighten_stroke(&self, pts: &[(f64, f64)]) -> Vec<(f64, f64)> {
         if pts.len() < 2 {
             return pts.to_vec();
@@ -875,21 +876,47 @@ impl Screen {
         let (x1, y1) = *pts.last().unwrap();
         let dx = x1 - x0;
         let dy = y1 - y0;
-        if dx.hypot(dy) < 4.0 * self.scale {
-            return vec![(x0, y0), (x1, y1)];
+        let chord = dx.hypot(dy);
+        if chord < 20.0 * self.scale {
+            return pts.to_vec();
         }
-        // tan(9°) ≈ 0.1584
+        // Longitud total recorrida y centros ponderados por longitud de segmento.
+        let mut path_len = 0.0;
+        let mut sum_wx = 0.0;
+        let mut sum_wy = 0.0;
+        for w in pts.windows(2) {
+            let seg = (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1);
+            path_len += seg;
+            sum_wx += seg * (w[0].0 + w[1].0) * 0.5;
+            sum_wy += seg * (w[0].1 + w[1].1) * 0.5;
+        }
+        if path_len <= 1e-6 || path_len > chord * 1.22 {
+            return pts.to_vec();
+        }
+        // Desviación perpendicular máxima respecto a la recta inicio → fin.
+        let max_dev = pts
+            .iter()
+            .map(|&(px, py)| ((px - x0) * dy - (py - y0) * dx).abs() / chord)
+            .fold(0.0f64, f64::max);
+        let limit = (chord * 0.14).clamp(14.0 * self.scale, 32.0 * self.scale);
+        if max_dev > limit {
+            return pts.to_vec();
+        }
+        // tan(9°) ≈ 0.1584: nivela a horizontal o vertical perfecta centrada en el trazo.
         const SNAP_SLOPE: f64 = 0.16;
         if dy.abs() <= dx.abs() * SNAP_SLOPE {
-            vec![(x0, y0), (x1, y0)]
+            let mean_y = sum_wy / path_len;
+            vec![(x0, mean_y), (x1, mean_y)]
         } else if dx.abs() <= dy.abs() * SNAP_SLOPE {
-            vec![(x0, y0), (x0, y1)]
+            let mean_x = sum_wx / path_len;
+            vec![(mean_x, y0), (mean_x, y1)]
         } else {
             vec![(x0, y0), (x1, y1)]
         }
     }
 
-    /// El trazo que se está pintando en directo con el lápiz.
+    /// El trazo que se está pintando en directo con el lápiz (libre mientras se
+    /// dibuja; el subrayador se endereza al soltar si trazó una línea recta).
     fn paint_stroke(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let Some((tool, pts)) = &self.stroke else { return };
         if *tool == Ink::Eraser || pts.is_empty() {
@@ -900,14 +927,7 @@ impl Screen {
             Ink::Highlighter => self.hl_palette[self.hl_color],
             _ => self.pen_palette[self.pen_color],
         };
-        let straight;
-        let active_pts: &[(f64, f64)] = if *tool == Ink::Highlighter && self.straight_highlight {
-            straight = self.straighten_stroke(pts);
-            &straight
-        } else {
-            pts
-        };
-        let sp: Vec<(f32, f32)> = active_pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
+        let sp: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, (y + bar as f64) as f32)).collect();
         let mut cv = Canvas { px: buf, w, h };
         if *tool == Ink::Pen {
             draw_stroke(&mut cv, &sp, width as f32, color);
@@ -3671,32 +3691,47 @@ mod tests {
         s.paint(&mut buf, w, h);
 
         assert!(s.straight_highlight());
-        // Subrayado tembloroso casi horizontal: debe enderezarse a una recta horizontal perfecta (2 puntos).
+        // Subrayado natural algo tembloroso casi horizontal: al soltar se endereza a
+        // una recta horizontal perfecta (2 puntos) centrada en el trazo.
         let raw: Vec<(f64, f64)> = (0..=20)
-            .map(|i| (100.0 + i as f64 * 15.0, 300.0 + (i as f64 * 0.9).sin() * 14.0 + i as f64 * 0.4))
+            .map(|i| (100.0 + i as f64 * 15.0, 300.0 + (i as f64 * 0.35).sin() * 8.0 + i as f64 * 0.4))
             .collect();
         let straight = s.straighten_stroke(&raw);
         assert_eq!(straight.len(), 2);
         assert!((straight[0].1 - straight[1].1).abs() < 1e-6, "debe nivelarse horizontal: {straight:?}");
         assert!((straight[1].0 - raw.last().unwrap().0).abs() < 1e-6);
 
-        // Subrayado en diagonal marcada (45°): recta limpia de principio a fin sin forzar horizontal.
-        let diag = s.straighten_stroke(&[(100.0, 200.0), (150.0, 260.0), (220.0, 320.0)]);
+        // Subrayado en diagonal recta (45°): recta limpia de principio a fin sin forzar horizontal.
+        let diag = s.straighten_stroke(&[(100.0, 200.0), (160.0, 260.0), (220.0, 320.0)]);
         assert_eq!(diag.len(), 2);
         assert_eq!(diag[0], (100.0, 200.0));
         assert_eq!(diag[1], (220.0, 320.0));
 
-        // Subrayar en el documento con el modo recto activado y comprobar que se guarda recto y se puede borrar.
+        // Rodear una palabra (círculo) o hacer una L / curva marcada NO se endereza: se queda libre.
+        let circle: Vec<(f64, f64)> = (0..=24)
+            .map(|i| {
+                let a = i as f64 / 24.0 * std::f64::consts::TAU;
+                (250.0 + a.cos() * 45.0, 250.0 + a.sin() * 30.0)
+            })
+            .collect();
+        assert_eq!(s.straighten_stroke(&circle).len(), circle.len(), "un círculo debe quedarse libre");
+        let l_shape = vec![(100.0, 200.0), (100.0, 300.0), (220.0, 300.0)];
+        assert_eq!(s.straighten_stroke(&l_shape).len(), 3, "una L no debe convertirse en recta");
+
+        // Subrayar en el documento con el modo recto activado: mientras se dibuja es libre
+        // y al soltar se guarda recto.
         s.set_ink(Ink::Highlighter);
         let top = s.bar_height();
         s.pen(TouchPhase::Started, 150.0, top + 300.0, false);
         for i in 1..=15 {
-            let wob = if i % 2 == 0 { 12.0 } else { -12.0 };
+            let wob = (i as f64 * 0.4).sin() * 7.0;
             s.pen(TouchPhase::Moved, 150.0 + i as f64 * 20.0, top + 300.0 + wob, false);
         }
-        s.pen(TouchPhase::Ended, 450.0, top + 306.0, false);
+        // Durante el trazo conserva todos los puntos libres.
+        assert!(s.stroke.as_ref().unwrap().1.len() > 5);
+        s.pen(TouchPhase::Ended, 450.0, top + 305.0, false);
         assert_eq!(s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count(), 1);
-        // La altura de la caja de la anotación en PDF es solo el grosor (sin zig-zag de ±12 px).
+        // La altura de la caja de la anotación en PDF es solo el grosor (sin zig-zag).
         let rect = s.viewer.as_ref().unwrap().annotations(0)[0].rect;
         let span_y = (rect[3] - rect[1]).abs();
         assert!(span_y < 25.0, "el subrayado recto no debería tener altura de zig-zag: {span_y}");

@@ -123,6 +123,12 @@ impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
         Some(e.val.clone())
     }
 
+    fn touch(&mut self, k: &K, now: u64) {
+        if let Some(e) = self.map.get_mut(k) {
+            e.used = now;
+        }
+    }
+
     fn contains(&self, k: &K) -> bool {
         self.map.contains_key(k)
     }
@@ -285,7 +291,107 @@ impl Shared {
 
     pub fn tile(&self, j: &Job) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
-        self.tiles.lk().get(j, now)
+        let mut tiles = self.tiles.lk();
+        let res = tiles.get(j, now);
+        if res.is_some() {
+            // Mantener caliente el mosaico base evita que la LRU lo expulse
+            // mientras se consulta la versión compuesta con anotaciones.
+            match *j {
+                Job::Composite(k, _) => tiles.touch(&Job::Tile(k), now),
+                Job::Preview(p, g, _) => tiles.touch(&Job::PreviewBase(p, g), now),
+                _ => {}
+            }
+        }
+        res
+    }
+
+    /// Mejor mosaico de respaldo disponible cuando aún se está componiendo `av`.
+    pub fn best_tile_fallback(&self, key: TileKey, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
+        let now = self.frame.load(Ordering::Relaxed);
+        let mut tiles = self.tiles.lk();
+        for delta in 1..=8u32 {
+            if let Some(b) = tiles.get(&Job::Composite(key, av.wrapping_sub(delta)), now) {
+                tiles.touch(&Job::Tile(key), now);
+                return Some(b);
+            }
+        }
+        if let Some(b) = tiles.get(&Job::Tile(key), now) {
+            return Some(b);
+        }
+        if let Some(g) = old_gen {
+            let old_k = TileKey::new(key.page as usize, g, f64::from_bits(key.zoom), key.tx, key.ty);
+            if let Some(b) = tiles.get(&Job::Composite(old_k, av), now) {
+                return Some(b);
+            }
+            if let Some(b) = tiles.get(&Job::Tile(old_k), now) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Mejor vista previa de respaldo disponible cuando aún se está componiendo `av`.
+    pub fn best_preview_fallback(&self, page: usize, gen: u32, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
+        let now = self.frame.load(Ordering::Relaxed);
+        let mut tiles = self.tiles.lk();
+        for delta in 1..=8u32 {
+            if let Some(b) = tiles.get(&Job::Preview(page, gen, av.wrapping_sub(delta)), now) {
+                tiles.touch(&Job::PreviewBase(page, gen), now);
+                return Some(b);
+            }
+        }
+        if let Some(b) = tiles.get(&Job::PreviewBase(page, gen), now) {
+            return Some(b);
+        }
+        if let Some(g) = old_gen {
+            if let Some(b) = tiles.get(&Job::Preview(page, g, av), now) {
+                return Some(b);
+            }
+            if let Some(b) = tiles.get(&Job::PreviewBase(page, g), now) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// Reutiliza en `j` un mosaico inalterado sin copiar píxeles ni consumir cuota extra.
+    pub fn alias_tile(&self, j: Job, bmp: Arc<Bitmap>) {
+        let now = self.frame.load(Ordering::Relaxed);
+        self.tiles.lk().insert(j, bmp, 0, now);
+    }
+
+    /// Compone un único mosaico con las anotaciones actuales de forma síncrona
+    /// solo si su base `Job::Tile(k)` ya está en caché (evita parpadeos tras subrayar).
+    pub fn composite_tile_now(&self, page_idx: usize, k: TileKey, av: u32) -> bool {
+        let now = self.frame.load(Ordering::Relaxed);
+        let Some(base) = self.tiles.lk().get(&Job::Tile(k), now) else {
+            return false;
+        };
+        let Ok(page) = self.doc.page(page_idx) else {
+            return false;
+        };
+        let Some((z, x, y, _w, _h)) = Self::tile_rect(&page, &k) else {
+            return false;
+        };
+        let Some(annots) = self.annot_list(page_idx, k.gen) else {
+            return false;
+        };
+        let job = Job::Composite(k, av);
+        if annots.items.is_empty() {
+            self.tiles.lk().insert(job, base, 0, now);
+            return true;
+        }
+        let Some(pix) = motor::sync::guard(|| {
+            let mut pix = to_pixmap(&base);
+            render::render_tile_over(&annots, &page, z, x, y, &mut pix);
+            pix
+        }) else {
+            return false;
+        };
+        let bmp = Arc::new(to_bitmap(&pix, z));
+        let bytes = bmp.px.len() * 4;
+        self.tiles.lk().insert(job, bmp, bytes, now);
+        true
     }
 
     pub fn has_tile(&self, j: &Job) -> bool {
@@ -540,8 +646,17 @@ impl Engine {
         }
         let (old, new) = (&self.shared, &e.shared);
         new.gen.store(old.gen(), Ordering::Release);
+        // Preservar el reloj de fotogramas para que la LRU no trate los mosaicos
+        // nuevos (used pequeño) como más viejos que los heredados (used alto).
+        new.frame.store(old.frame.load(Ordering::Acquire), Ordering::Release);
         let content: HashSet<usize> = match scope {
             Scope::Content(p) => p.iter().copied().collect(),
+            _ => HashSet::new(),
+        };
+        let old_base = old.aver_base.load(Ordering::Acquire);
+        let old_aver = old.aver.lk().clone();
+        let annot_touched: HashSet<usize> = match scope {
+            Scope::Annotations(p) | Scope::Content(p) => p.iter().copied().collect(),
             _ => HashSet::new(),
         };
         // Lo interpretado y pintado del dibujo, salvo las páginas cuyo dibujo cambió.
@@ -551,12 +666,26 @@ impl Engine {
                 Job::List(p) | Job::Preview(p, _, _) | Job::PreviewBase(p, _) => *p,
                 Job::Tile(k) | Job::Composite(k, _) => k.page as usize,
             };
-            !content.contains(&p)
+            if content.contains(&p) {
+                return false;
+            }
+            // Para páginas cuyas anotaciones cambian, conservamos siempre la base
+            // (`Tile`/`PreviewBase`) y como mucho las 2 últimas versiones compuestas
+            // para evitar llenar la caché LRU con decenas de copias viejas al subrayar.
+            if annot_touched.contains(&p) {
+                let cur_av = old_base.wrapping_add(old_aver.get(&p).copied().unwrap_or(0));
+                if let Job::Composite(_, v) | Job::Preview(_, _, v) = *j {
+                    if cur_av.wrapping_sub(v) >= 2 {
+                        return false;
+                    }
+                }
+            }
+            true
         });
         // Anotaciones: las páginas tocadas suben de versión (sus mosaicos
         // compuestos viejos quedan de respaldo hasta que lleguen los nuevos).
-        let mut aver = old.aver.lk().clone();
-        let mut base = old.aver_base.load(Ordering::Acquire);
+        let mut aver = old_aver;
+        let mut base = old_base;
         let mut annots = old.annots.lk().clone();
         match scope {
             Scope::Annotations(p) | Scope::Content(p) => {

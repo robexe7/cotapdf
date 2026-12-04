@@ -103,3 +103,39 @@ fn anotar_rapido_pinta_igual_que_abrir_de_cero_y_deshacer_vuelve_atras() {
     drop((v, v2));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn subrayar_sin_parpadeo_blanco_al_instante() {
+    let dir = std::env::temp_dir().join(format!("motorpdf-sin-parpadeo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("hoja.pdf");
+    std::fs::write(&orig, pdf()).unwrap();
+
+    let mut v = open(&orig);
+    let antes = frame(&mut v);
+    let blancos_antes = antes.iter().filter(|&&c| c == 0xFFFFFF).count();
+
+    // 6 subrayados consecutivos sin esperar a los hilos: el fotograma inmediato
+    // tras cada subrayado ya debe tener todos los mosaicos listos (sin huecos blancos)
+    // y mostrar exactamente la misma imagen que esperar a que terminen los hilos.
+    let mut fb = vec![0u32; (W * H) as usize];
+    for k in 0..6 {
+        let y = 80.0 + k as f32 * 35.0;
+        v.add_pen_stroke(0, &[Pt::new(40.0, y), Pt::new(240.0, y)], 12.0, [1.0, 0.9, 0.16], true)
+            .unwrap();
+        v.render(&mut fb, W, H);
+        let blancos_ahora = fb.iter().filter(|&&c| c == 0xFFFFFF).count();
+        assert!(
+            blancos_ahora <= blancos_antes,
+            "subrayado {k}: aparecieron píxeles blancos extra ({blancos_ahora} > {blancos_antes})"
+        );
+        assert_ne!(fb, antes, "subrayado {k} debe verse en el fotograma inmediato");
+    }
+
+    let final_nitido = frame(&mut v);
+    let distintos = fb.iter().zip(&final_nitido).filter(|(a, b)| a != b).count();
+    assert_eq!(distintos, 0, "{distintos} píxeles distintos entre fotograma inmediato y nítido");
+
+    drop(v);
+    let _ = std::fs::remove_dir_all(&dir);
+}

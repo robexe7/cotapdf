@@ -872,11 +872,20 @@ impl Viewer {
                 doc.set_layer_visible(l.id, l.visible);
             }
         }
-        // Si cambian las páginas (organizar, deshacer), se rehace la maquetación.
-        let sizes: Vec<(f64, f64)> = (0..doc.page_count())
-            .map(|i| doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0)))
-            .collect();
-        let relayout = sizes != self.layout.sizes;
+        // Las anotaciones nunca cambian el número ni el tamaño de las páginas:
+        // evitar releer todas las páginas ahorra trabajo e impide disparar un
+        // relayout/Scope::All accidental si los tamaños en segundo plano aún no llegaron.
+        let (relayout, sizes) = if matches!(scope, Scope::Annotations(_) | Scope::AllAnnotations)
+            && doc.page_count() == self.layout.sizes.len()
+        {
+            (false, Vec::new())
+        } else {
+            let sizes: Vec<(f64, f64)> = (0..doc.page_count())
+                .map(|i| doc.page(i).map(|p| p.size()).unwrap_or((612.0, 792.0)))
+                .collect();
+            let relayout = sizes != self.layout.sizes;
+            (relayout, sizes)
+        };
         let scope = if relayout { Scope::All } else { scope };
         let n2 = self.notify.clone();
         // Se conserva lo ya interpretado y pintado que la edición no toca: al
@@ -1126,6 +1135,8 @@ impl Viewer {
     /// Trazo de lápiz: bolígrafo, o subrayador (ancho y mezclado con la
     /// página). `width` en puntos de la página.
     pub fn add_pen_stroke(&mut self, page: usize, stroke: &[Pt], width: f64, rgb: [f32; 3], highlighter: bool) -> motor::Result<()> {
+        let old_av = self.engine.shared.annot_version(page);
+        let was_plain = self.engine.shared.annots_empty(page) == Some(true);
         let doc = &self.engine.shared.doc;
         let strokes = [stroke.to_vec()];
         let b = if highlighter {
@@ -1133,7 +1144,81 @@ impl Viewer {
         } else {
             motor::annot::add_ink(doc, page, &strokes, width, rgb)?
         };
-        self.apply_bytes(b, Scope::Annotations(vec![page]))
+        self.apply_bytes(b, Scope::Annotations(vec![page]))?;
+        self.refresh_stroke_tiles(page, stroke, width, old_av, was_plain);
+        Ok(())
+    }
+
+    /// Actualiza al instante los mosaicos visibles de `page` tras añadir un trazo:
+    /// - Los mosaicos que no toca el trazo reutilizan sin copia el mosaico anterior.
+    /// - Los pocos mosaicos que sí toca (normalmente 1–5) se recomponen en el acto
+    ///   si ya tienen su mosaico base en caché.
+    /// Así el siguiente fotograma ya tiene todos los mosaicos listos sin parpadeos.
+    fn refresh_stroke_tiles(&self, page: usize, stroke: &[Pt], width: f64, old_av: u32, was_plain: bool) {
+        if stroke.is_empty() || page >= self.layout.len() || self.w == 0 || self.h == 0 {
+            return;
+        }
+        let shared = &self.engine.shared;
+        let new_av = shared.annot_version(page);
+        let gen = shared.gen();
+        let lz = self.settled;
+        let z = self.zoom;
+        let s = z / lz;
+        let (px, py, pw, ph) = self.layout.rect(page);
+        let sx = (px - self.x) * z;
+        let sy = (py - self.y) * z;
+        let (tw, th) = (((pw * lz).ceil() as u32).max(1), ((ph * lz).ceil() as u32).max(1));
+        let step = TILE as f64 * s;
+        let tx0 = ((-sx / step).floor().max(0.0)) as u32;
+        let ty0 = ((-sy / step).floor().max(0.0)) as u32;
+        let tx1 = (((self.w as f64 - sx) / step).ceil().max(0.0) as u32).min(tw.div_ceil(TILE));
+        let ty1 = (((self.h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
+        if tx0 >= tx1 || ty0 >= ty1 {
+            return;
+        }
+        let Ok(pg) = shared.doc.page(page) else { return };
+        let (m, _, _) = motor::render::page_matrix(&pg, lz);
+        let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for p in stroke {
+            let (lx, ly) = m.apply(p.x as f64, p.y as f64);
+            min_x = min_x.min(lx);
+            min_y = min_y.min(ly);
+            max_x = max_x.max(lx);
+            max_y = max_y.max(ly);
+        }
+        let pad = (width * lz * 0.75 + 6.0).max(6.0);
+        min_x -= pad;
+        min_y -= pad;
+        max_x += pad;
+        max_y += pad;
+
+        let mut touched = Vec::new();
+        for ty in ty0..ty1 {
+            let tile_y0 = (ty * TILE) as f64;
+            let tile_y1 = tile_y0 + TILE as f64;
+            let hit_y = tile_y1 >= min_y && tile_y0 <= max_y;
+            for tx in tx0..tx1 {
+                let tile_x0 = (tx * TILE) as f64;
+                let tile_x1 = tile_x0 + TILE as f64;
+                let key = TileKey::new(page, gen, lz, tx, ty);
+                if hit_y && tile_x1 >= min_x && tile_x0 <= max_x {
+                    touched.push(key);
+                } else {
+                    let prev = shared
+                        .tile(&Job::Composite(key, old_av))
+                        .or_else(|| was_plain.then(|| shared.tile(&Job::Tile(key))).flatten());
+                    if let Some(bmp) = prev {
+                        shared.alias_tile(Job::Composite(key, new_av), bmp);
+                    }
+                }
+            }
+        }
+        if touched.len() <= 16 {
+            for key in touched {
+                shared.composite_tile_now(page, key, new_av);
+            }
+        }
     }
 
     pub fn delete_annot(&mut self, page: usize, id: motor::ObjRef) -> motor::Result<()> {
@@ -1698,9 +1783,9 @@ impl Viewer {
     pub fn thumbnail(&self, i: usize) -> Option<Arc<Bitmap>> {
         let sh = &self.engine.shared;
         let v = sh.annot_version(i);
-        sh.tile(&Job::Preview(i, sh.gen(), v))
-            .or_else(|| sh.tile(&Job::Preview(i, sh.gen(), v.wrapping_sub(1))))
-            .or_else(|| self.old_gen.and_then(|g| sh.tile(&Job::Preview(i, g, v))))
+        let gen = sh.gen();
+        sh.tile(&Job::Preview(i, gen, v))
+            .or_else(|| sh.best_preview_fallback(i, gen, v, self.old_gen))
     }
 
     /// Las miniaturas de [a, b] se están viendo: se piden con poca prioridad.
@@ -2058,10 +2143,7 @@ impl Viewer {
                 match shared.tile(&pj) {
                     Some(b) => blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom),
                     None => {
-                        let fallback = shared
-                            .tile(&Job::Preview(i, gen, av.wrapping_sub(1)))
-                            .or_else(|| old.and_then(|g| shared.tile(&Job::Preview(i, g, av))));
-                        if let Some(b) = fallback {
+                        if let Some(b) = shared.best_preview_fallback(i, gen, av, old) {
                             blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom);
                         }
                         want_preview.push(pj);
@@ -2095,13 +2177,11 @@ impl Viewer {
                     match bmp {
                         Some(b) => blit(fb, stride, fw, fh, &b, ox, oy, s),
                         None => {
-                            let stale = (!plain)
-                                .then(|| shared.tile(&Job::Composite(key, av.wrapping_sub(1))))
-                                .flatten()
-                                .or_else(|| (!plain).then(|| shared.tile(&Job::Tile(key))).flatten())
-                                .or_else(|| {
-                                    old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty))))
-                                });
+                            let stale = if !plain {
+                                shared.best_tile_fallback(key, av, old)
+                            } else {
+                                old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty))))
+                            };
                             if let Some(b) = stale {
                                 blit(fb, stride, fw, fh, &b, ox, oy, s);
                             }
