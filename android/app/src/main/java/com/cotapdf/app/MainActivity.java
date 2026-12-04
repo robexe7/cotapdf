@@ -1,5 +1,6 @@
 package com.cotapdf.app;
 
+import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.Intent;
@@ -9,10 +10,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.text.InputType;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.EditText;
+import android.widget.LinearLayout;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -37,6 +42,7 @@ public class MainActivity extends NativeActivity {
     private String opened;
     private String error;
     private int busy;
+    private String textEvent;
     private volatile int topInsetPx;
     private volatile int bottomInsetPx;
 
@@ -127,6 +133,91 @@ public class MainActivity extends NativeActivity {
     /** Alto de la barra de navegación inferior en píxeles físicos. */
     public int bottomInset() {
         return bottomInsetPx;
+    }
+
+    /** Abre un cuadro nativo con el teclado de la tablet para crear o editar una caja de texto. */
+    public void editarTexto(final String inicial, final boolean permitirBorrar) {
+        synchronized (this) {
+            textEvent = null;
+        }
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder b = new AlertDialog.Builder(
+                    this,
+                    android.R.style.Theme_Material_Dialog_Alert
+                );
+                float d = getResources().getDisplayMetrics().density;
+                int padH = (int) (20 * d);
+                int padV = (int) (12 * d);
+
+                LinearLayout box = new LinearLayout(b.getContext());
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(padH, padV, padH, padV / 2);
+
+                EditText edit = new EditText(b.getContext());
+                edit.setInputType(
+                    InputType.TYPE_CLASS_TEXT
+                        | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                );
+                edit.setHint("Escribe aquí…");
+                edit.setMinLines(3);
+                edit.setMaxLines(8);
+                edit.setGravity(Gravity.TOP | Gravity.START);
+                if (inicial != null && !inicial.isEmpty()) {
+                    edit.setText(inicial);
+                    edit.setSelection(inicial.length());
+                }
+                box.addView(edit);
+
+                b.setTitle(permitirBorrar ? "Editar caja de texto" : "Nueva caja de texto");
+                b.setView(box);
+                b.setPositiveButton("Aceptar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        textEvent = "S" + edit.getText().toString();
+                    }
+                });
+                b.setNegativeButton("Cancelar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        textEvent = "C";
+                    }
+                });
+                if (permitirBorrar) {
+                    b.setNeutralButton("Borrar", (dlg, which) -> {
+                        synchronized (MainActivity.this) {
+                            textEvent = "D";
+                        }
+                    });
+                }
+                AlertDialog dlg = b.create();
+                dlg.setOnCancelListener(d2 -> {
+                    synchronized (MainActivity.this) {
+                        if (textEvent == null) {
+                            textEvent = "C";
+                        }
+                    }
+                });
+                if (dlg.getWindow() != null) {
+                    dlg.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    );
+                }
+                dlg.show();
+                edit.requestFocus();
+            } catch (Exception e) {
+                synchronized (MainActivity.this) {
+                    textEvent = "C";
+                }
+                setError("No se pudo abrir el cuadro de texto: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Resultado del cuadro de texto: null (pendiente), "C" (cancelado), "D" (borrar), "S..." (texto). */
+    public synchronized String takeTextEvent() {
+        String e = textEvent;
+        textEvent = null;
+        return e;
     }
 
     @Override

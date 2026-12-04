@@ -329,6 +329,19 @@ pub fn icon_highlighter(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, tip: 
     draw_line(cv, cx - 6.8 * s, cy + 5.8 * s, cx - 3.2 * s, cy + 2.2 * s, 4.4 * s, tip, 255);
 }
 
+/// Icono de cuadro de texto (`T` limpia con barra inferior del color activo).
+pub fn icon_text(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, accent: u32) {
+    let t = (2.0 * s).max(1.4);
+    // Travesaño superior de la T.
+    draw_line(cv, cx - 5.5 * s, cy - 6.2 * s, cx + 5.5 * s, cy - 6.2 * s, t, c, 255);
+    // Fuste vertical de la T.
+    draw_line(cv, cx, cy - 6.0 * s, cx, cy + 4.8 * s, t, c, 255);
+    // Pequeños remates en la base.
+    draw_line(cv, cx - 2.6 * s, cy + 4.8 * s, cx + 2.6 * s, cy + 4.8 * s, (1.5 * s).max(1.1), c, 230);
+    // Barra de color activo debajo.
+    draw_line(cv, cx - 6.0 * s, cy + 8.0 * s, cx + 6.0 * s, cy + 8.0 * s, (2.4 * s).max(1.8), accent, 255);
+}
+
 /// Icono de borrador inclinado.
 pub fn icon_eraser(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     // Línea de borrado.

@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime};
 use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
 use visor_core::motor::render::geom::Pt;
+use visor_core::motor::ObjRef;
 use visor_core::ui::{draw_stroke, draw_stroke_multiply, Canvas, Text};
 use visor_core::Viewer;
 use winit::application::ApplicationHandler;
@@ -39,16 +40,24 @@ use ui_tablet::{
     downscale_thumb, draw_hue_bar, draw_line, draw_popover_shadow, draw_sv_square, fill_alpha,
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_back, icon_close,
     icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
-    icon_highlighter, icon_next, icon_pen, icon_sidebar, icon_undo, parse_hex, stroke_circle,
-    stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG,
-    DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY,
-    TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
+    icon_highlighter, icon_next, icon_pen, icon_sidebar, icon_text, icon_undo, parse_hex,
+    stroke_circle, stroke_rrect, u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER,
+    CANVAS_BG, CARD_BG, DANGER, DIVIDER, ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT,
+    TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY, TOOL_BAR_BG, TOP_BAR_BG,
 };
 
 /// Aviso de que hay mosaicos nuevos que pintar.
 pub struct Wake;
 
-/// Lo que depende del sistema: importar y recibir documentos.
+/// Resultado del cuadro nativo de texto (aceptar, borrar o cancelar).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextResult {
+    Submit(String),
+    Delete,
+    Cancel,
+}
+
+/// Lo que depende del sistema: importar, texto nativo y márgenes de pantalla.
 pub trait Platform {
     /// Abrir el selector de archivos para importar PDF a la biblioteca.
     fn import(&mut self) -> Result<(), String> {
@@ -67,6 +76,14 @@ pub trait Platform {
     /// estado / cámara arriba y barra de gestos abajo).
     fn insets(&mut self) -> (i32, i32) {
         (0, 0)
+    }
+    /// Abre un cuadro nativo con teclado para escribir o editar una caja de texto.
+    fn edit_text(&mut self, _initial: &str, _allow_delete: bool) -> Result<(), String> {
+        Err("El editor de cajas de texto con teclado nativo está disponible en Android".into())
+    }
+    /// Recoge el resultado del cuadro de texto cuando el usuario pulsa Aceptar/Borrar/Cancelar.
+    fn take_text(&mut self) -> Option<TextResult> {
+        None
     }
 }
 
@@ -93,11 +110,12 @@ enum Button {
     Undo,
 }
 
-/// Qué hace el lápiz.
+/// Qué hace el lápiz (o el toque en modo texto).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Pen,
     Highlighter,
+    Text,
     Eraser,
 }
 
@@ -180,6 +198,10 @@ pub(crate) const DEFAULT_ERASER_WIDTHS: [f64; 3] = [9.0, 18.0, 34.0];
 pub(crate) const ERASER_MIN: f64 = 5.0;
 pub(crate) const ERASER_MAX: f64 = 56.0;
 
+pub(crate) const DEFAULT_TEXT_SIZES: [f64; 3] = [12.0, 16.0, 24.0];
+pub(crate) const TEXT_MIN: f64 = 8.0;
+pub(crate) const TEXT_MAX: f64 = 64.0;
+
 /// Identificador del lápiz cuando interactúa con la interfaz o la biblioteca.
 const PEN_ID: u64 = u64::MAX - 1;
 
@@ -213,6 +235,28 @@ struct PaletteDrag {
     cur_y: f64,
     dragging: bool,
     preview: Dock,
+}
+
+/// Caja de texto abierta en el cuadro nativo de Android pendiente de confirmar.
+struct PendingText {
+    page: usize,
+    at: Pt,
+    existing: Option<ObjRef>,
+    /// Posición relativa a la zona del documento para mostrar una marca sutil.
+    view_pos: (f64, f64),
+}
+
+/// Arrastre de una caja de texto existente para recolocarla (o tocar para editar).
+struct TextDrag {
+    page: usize,
+    id: ObjRef,
+    rect: [f64; 4],
+    contents: String,
+    start_x: f64,
+    start_y: f64,
+    cur_x: f64,
+    cur_y: f64,
+    moved: bool,
 }
 
 /// Lo que se ve y cómo responde a los dedos y al lápiz, sin ventana (sirve
@@ -258,10 +302,18 @@ pub struct Screen {
     pen_widths: [f64; 3],
     hl_widths: [f64; 3],
     eraser_widths: [f64; 3],
+    text_sizes: [f64; 3],
     pen_width_idx: usize,
     hl_width_idx: usize,
     eraser_width_idx: usize,
+    text_size_idx: usize,
     stroke: Option<(Ink, Vec<(f64, f64)>)>,
+    /// Caja de texto pendiente de confirmar desde el teclado nativo.
+    pending_text: Option<PendingText>,
+    /// Arrastre activo de una caja de texto existente.
+    text_drag: Option<TextDrag>,
+    /// Toque iniciado con lápiz en modo texto sobre zona vacía.
+    text_tap: Option<(f64, f64)>,
     /// Posición actual del borrador (en coordenadas de pantalla) para mostrar su aro.
     eraser_pos: Option<(f64, f64)>,
     /// Hasta cuándo se ignoran los dedos (el lápiz está o acaba de estar cerca).
@@ -356,10 +408,15 @@ impl Screen {
             pen_widths: DEFAULT_PEN_WIDTHS,
             hl_widths: DEFAULT_HL_WIDTHS,
             eraser_widths: DEFAULT_ERASER_WIDTHS,
+            text_sizes: DEFAULT_TEXT_SIZES,
             pen_width_idx: 1,
             hl_width_idx: 1,
             eraser_width_idx: 1,
+            text_size_idx: 1,
             stroke: None,
+            pending_text: None,
+            text_drag: None,
+            text_tap: None,
             eraser_pos: None,
             pen_until: f64::MIN,
             doc_path: None,
@@ -546,11 +603,12 @@ impl Screen {
         }
     }
 
-    /// Grosor lógico actual (en dp) y rango `(min, max)` de la herramienta activa.
+    /// Grosor/tamaño lógico actual y rango `(min, max)` de la herramienta activa.
     fn active_width_info(&self) -> (f64, f64, f64) {
         match self.ink {
             Ink::Pen => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
             Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
+            Ink::Text => (self.text_sizes[self.text_size_idx], TEXT_MIN, TEXT_MAX),
             Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
         }
     }
@@ -559,6 +617,7 @@ impl Screen {
         match self.ink {
             Ink::Pen => self.pen_widths[self.pen_width_idx] = w.clamp(PEN_MIN, PEN_MAX),
             Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
+            Ink::Text => self.text_sizes[self.text_size_idx] = w.clamp(TEXT_MIN, TEXT_MAX),
             Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
         }
     }
@@ -567,6 +626,7 @@ impl Screen {
         match self.ink {
             Ink::Pen => (&self.pen_widths, self.pen_width_idx),
             Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
+            Ink::Text => (&self.text_sizes, self.text_size_idx),
             Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
         }
     }
@@ -614,9 +674,11 @@ impl Screen {
         self.pen_widths = p.pen_widths;
         self.hl_widths = p.hl_widths;
         self.eraser_widths = p.eraser_widths;
+        self.text_sizes = p.text_sizes;
         self.pen_width_idx = p.pen_width_idx;
         self.hl_width_idx = p.hl_width_idx;
         self.eraser_width_idx = p.eraser_width_idx;
+        self.text_size_idx = p.text_size_idx;
         self.straight_highlight = p.straight_highlight;
         self.dock = p.dock;
         self.saved_pages = prefs::load_pages(&dir);
@@ -635,9 +697,11 @@ impl Screen {
             pen_widths: self.pen_widths,
             hl_widths: self.hl_widths,
             eraser_widths: self.eraser_widths,
+            text_sizes: self.text_sizes,
             pen_width_idx: self.pen_width_idx,
             hl_width_idx: self.hl_width_idx,
             eraser_width_idx: self.eraser_width_idx,
+            text_size_idx: self.text_size_idx,
             straight_highlight: self.straight_highlight,
             dock: self.dock,
         };
@@ -734,6 +798,9 @@ impl Screen {
                 self.viewer = Some(v);
                 self.doc_path = Some(path.to_path_buf());
                 self.stroke = None;
+                self.pending_text = None;
+                self.text_drag = None;
+                self.text_tap = None;
                 self.eraser_pos = None;
                 self.message = None;
                 self.fitted = false;
@@ -787,6 +854,9 @@ impl Screen {
             self.message = Some(e);
         }
         self.stroke = None;
+        self.pending_text = None;
+        self.text_drag = None;
+        self.text_tap = None;
         self.eraser_pos = None;
         self.popover = None;
         self.drag_control = None;
@@ -818,6 +888,86 @@ impl Screen {
 
     pub fn has_document(&self) -> bool {
         self.viewer.is_some()
+    }
+
+    /// Hay un cuadro de texto nativo abierto pendiente de confirmación.
+    pub fn is_editing_text(&self) -> bool {
+        self.pending_text.is_some()
+    }
+
+    /// Cancela la edición de caja de texto pendiente.
+    pub fn cancel_text_edit(&mut self) {
+        self.pending_text = None;
+    }
+
+    /// Inicia una nueva caja de texto o abre para editar una existente bajo `(sx, sy_view)`.
+    fn begin_text_at(&mut self, sx: f64, sy_view: f64) -> Option<Action> {
+        let v = self.viewer.as_ref()?;
+        if let Some((page, info)) = v.free_text_at(sx, sy_view) {
+            let at = Pt::new(info.rect[0] as f32, info.rect[3] as f32);
+            self.pending_text = Some(PendingText {
+                page,
+                at,
+                existing: Some(info.id),
+                view_pos: (sx, sy_view),
+            });
+            return Some(Action::EditText {
+                initial: info.contents,
+                allow_delete: true,
+            });
+        }
+        let (page, pt) = v.page_point(sx, sy_view)?;
+        self.pending_text = Some(PendingText {
+            page,
+            at: pt,
+            existing: None,
+            view_pos: (sx, sy_view),
+        });
+        Some(Action::EditText {
+            initial: String::new(),
+            allow_delete: false,
+        })
+    }
+
+    /// Aplica el resultado del cuadro de texto nativo (crear, editar, borrar o cancelar).
+    pub fn finish_text_edit(&mut self, res: TextResult) -> bool {
+        let Some(p) = self.pending_text.take() else { return false };
+        let Some(v) = self.viewer.as_mut() else { return false };
+        match res {
+            TextResult::Cancel => true,
+            TextResult::Delete => {
+                if let Some(id) = p.existing {
+                    match v.delete_annot(p.page, id) {
+                        Ok(()) => self.schedule_autosave(),
+                        Err(e) => self.message = Some(format!("No se pudo borrar el texto: {e}")),
+                    }
+                }
+                true
+            }
+            TextResult::Submit(txt) => {
+                if txt.trim().is_empty() {
+                    if let Some(id) = p.existing {
+                        if let Err(e) = v.delete_annot(p.page, id) {
+                            self.message = Some(format!("No se pudo borrar el texto: {e}"));
+                        } else {
+                            self.schedule_autosave();
+                        }
+                    }
+                    return true;
+                }
+                let size = self.text_sizes[self.text_size_idx];
+                let rgb = u32_to_rgb_f32(self.pen_palette[self.pen_color]);
+                let r = match p.existing {
+                    Some(id) => v.replace_free_text(p.page, id, p.at, &txt, size, rgb),
+                    None => v.add_text_colored(p.page, p.at, &txt, size, rgb),
+                };
+                match r {
+                    Ok(()) => self.schedule_autosave(),
+                    Err(e) => self.message = Some(format!("No se pudo añadir el texto: {e}")),
+                }
+                true
+            }
+        }
     }
 
     /// Todo pintado y nítido (para capturas y pruebas).
@@ -853,6 +1003,7 @@ impl Screen {
             }
             self.paint_stroke(buf, w, h, bar);
             self.paint_eraser_cursor(buf, w, h);
+            self.paint_text_overlay(buf, w, h, bar);
             if self.sidebar_open {
                 self.paint_sidebar(buf, w, h, bar);
             } else {
@@ -1006,6 +1157,35 @@ impl Screen {
         fill_circle(&mut cv, ex as f32, ey as f32, r, 0xFFFFFF, 40);
         stroke_circle(&mut cv, ex as f32, ey as f32, r, (1.8 * s).max(1.2), 0x1F2937, 210);
         stroke_circle(&mut cv, ex as f32, ey as f32, (r - 1.2 * s).max(1.0), (1.0 * s).max(1.0), 0xFFFFFF, 210);
+    }
+
+    /// Guía visual al insertar/editar o arrastrar una caja de texto.
+    fn paint_text_overlay(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        if let Some(td) = self.text_drag.as_ref().filter(|d| d.moved) {
+            if let Some(v) = self.viewer.as_ref() {
+                if let Some((bx0, by0, bx1, by1)) = v.page_rect_box(td.page, td.rect) {
+                    let dx = (td.cur_x - td.start_x) as f32;
+                    let dy = (td.cur_y - td.start_y) as f32;
+                    let x = bx0 as f32 + dx - 4.0 * s;
+                    let y = by0 as f32 + bar as f32 + dy - 4.0 * s;
+                    let bw = ((bx1 - bx0) as f32 + 8.0 * s).max(24.0 * s);
+                    let bh = ((by1 - by0) as f32 + 8.0 * s).max(20.0 * s);
+                    fill_rrect(&mut cv, x, y, bw, bh, 6.0 * s, ACCENT, 36);
+                    stroke_rrect(&mut cv, x, y, bw, bh, 6.0 * s, (1.8 * s).max(1.3), ACCENT, 220);
+                }
+            }
+        }
+        if let Some(p) = self.pending_text.as_ref() {
+            let x = p.view_pos.0 as f32;
+            let y = p.view_pos.1 as f32 + bar as f32;
+            let bh = 26.0 * s;
+            let bw = 84.0 * s;
+            fill_rrect(&mut cv, x - 3.0 * s, y - 3.0 * s, bw, bh, 6.0 * s, ACCENT, 32);
+            stroke_rrect(&mut cv, x - 3.0 * s, y - 3.0 * s, bw, bh, 6.0 * s, (1.6 * s).max(1.2), ACCENT, 210);
+            draw_line(&mut cv, x + 2.0 * s, y + 1.0 * s, x + 2.0 * s, y + bh - 7.0 * s, (2.0 * s).max(1.4), ACCENT, 255);
+        }
     }
 
     /// Indicador flotante discreto («Pág. 4 de 12») cuando te desplazas en un PDF de varias páginas.
@@ -1587,7 +1767,7 @@ impl Screen {
         let w_gap = 3.0 * s;
         let undo_m = 36.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (3.0 * tool_m + 2.0 * tool_gap) + div_m + undo_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (4.0 * tool_m + 3.0 * tool_gap) + div_m + undo_m;
         let widths_full = div_m + 3.0 * w_m + 2.0 * w_gap + 4.0 * s + size_pill_main;
         let widths_compact = div_m + size_pill_main;
 
@@ -1811,8 +1991,8 @@ impl Screen {
         };
         cursor += handle_m + handle_gap;
 
-        // 1. Herramientas: Bolígrafo, Subrayador, Borrador.
-        for tool in [Ink::Pen, Ink::Highlighter, Ink::Eraser] {
+        // 1. Herramientas: Bolígrafo, Subrayador, Caja de texto, Borrador.
+        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Eraser] {
             let active = ink == tool;
             let (bx, by, bw, bh) = item_rect(cursor, tool_m, 36.0 * s);
             fill_rrect(
@@ -1832,6 +2012,7 @@ impl Screen {
             match tool {
                 Ink::Pen => icon_pen(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
                 Ink::Highlighter => icon_highlighter(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, hl_col),
+                Ink::Text => icon_text(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
                 Ink::Eraser => icon_eraser(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
             }
             self.palette_buttons
@@ -2031,7 +2212,11 @@ impl Screen {
 
                 // Título + botón cerrar.
                 let mut y = py + pad;
-                let title = if ink == Ink::Highlighter { "Color de subrayador" } else { "Color de bolígrafo" };
+                let title = match ink {
+                    Ink::Highlighter => "Color de subrayador",
+                    Ink::Text => "Color del texto",
+                    _ => "Color de bolígrafo",
+                };
                 bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
@@ -2161,10 +2346,12 @@ impl Screen {
                 let title = match ink {
                     Ink::Pen => "Grosor del bolígrafo",
                     Ink::Highlighter => "Grosor del subrayador",
+                    Ink::Text => "Tamaño del texto",
                     Ink::Eraser => "Grosor del borrador",
                 };
                 bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
-                let val_txt = format!("{:.1} px", cur_w);
+                let unit = if ink == Ink::Text { "pt" } else { "px" };
+                let val_txt = format!("{:.1} {unit}", cur_w);
                 let vsz = 13.5 * s;
                 let vw = t.width(&val_txt, vsz);
                 t.draw(&mut cv, px + pw - pad - 34.0 * s - vw, y + 16.0 * s, &val_txt, vsz, ACCENT);
@@ -2186,6 +2373,11 @@ impl Screen {
                     draw_line(&mut cv, sx + 20.0 * s, pcy + 6.0 * s, sx + inner_w - 20.0 * s, pcy + 6.0 * s, 2.0 * s, 0xCBD5E1, 255);
                     fill_circle(&mut cv, sx + inner_w * 0.5, pcy, er, 0xFFFFFF, 220);
                     stroke_circle(&mut cv, sx + inner_w * 0.5, pcy, er, (2.0 * s).max(1.5), ACCENT, 255);
+                } else if ink == Ink::Text {
+                    let sample = "Aa Bb 123";
+                    let fsz = (cur_w as f32 * s).clamp(11.0 * s, preview_h * 0.72);
+                    let sw_t = t.width(sample, fsz);
+                    t.draw(&mut cv, sx + (inner_w - sw_t) * 0.5, pcy + fsz * 0.35, sample, fsz, active_col);
                 } else {
                     let thick = (cur_w as f32 * s).min(preview_h * 0.75);
                     let a = if ink == Ink::Highlighter { 165 } else { 255 };
@@ -2205,10 +2397,14 @@ impl Screen {
                 self.slider_rect = Some([sx as f64, y as f64, (sx + inner_w) as f64, (y + slider_h) as f64]);
                 y += slider_h + 12.0 * s;
 
-                // 3 accesos rápidos (Fino / Medio / Grueso).
+                // 3 accesos rápidos.
                 let gap = 8.0 * s;
                 let bw = (inner_w - 2.0 * gap) / 3.0;
-                let names = ["Fino", "Medio", "Grueso"];
+                let names = if ink == Ink::Text {
+                    ["Chico", "Medio", "Grande"]
+                } else {
+                    ["Fino", "Medio", "Grueso"]
+                };
                 for k in 0..3 {
                     let bx = sx + k as f32 * (bw + gap);
                     let active = k == sel_w;
@@ -2477,6 +2673,7 @@ impl Screen {
                 match self.ink {
                     Ink::Pen => self.pen_width_idx = k.min(2),
                     Ink::Highlighter => self.hl_width_idx = k.min(2),
+                    Ink::Text => self.text_size_idx = k.min(2),
                     Ink::Eraser => self.eraser_width_idx = k.min(2),
                 }
                 self.persist_prefs();
@@ -2837,6 +3034,28 @@ impl Screen {
                     };
                 }
                 let tool = if eraser { Ink::Eraser } else { self.ink };
+                if tool == Ink::Text {
+                    self.eraser_pos = None;
+                    self.stroke = None;
+                    if let Some((page, info)) = self.viewer.as_ref().and_then(|v| v.free_text_at(x, y - top)) {
+                        self.text_drag = Some(TextDrag {
+                            page,
+                            id: info.id,
+                            rect: info.rect,
+                            contents: info.contents,
+                            start_x: x,
+                            start_y: y,
+                            cur_x: x,
+                            cur_y: y,
+                            moved: false,
+                        });
+                        self.text_tap = None;
+                    } else {
+                        self.text_drag = None;
+                        self.text_tap = Some((x, y - top));
+                    }
+                    return (None, true);
+                }
                 self.stroke = Some((tool, vec![(x, y - top)]));
                 if tool == Ink::Eraser {
                     self.eraser_pos = Some((x, y));
@@ -2847,6 +3066,14 @@ impl Screen {
                 (None, true)
             }
             TouchPhase::Moved => {
+                if let Some(td) = self.text_drag.as_mut() {
+                    td.cur_x = x;
+                    td.cur_y = y;
+                    if !td.moved && (x - td.start_x).hypot(y - td.start_y) > 8.0 * self.scale {
+                        td.moved = true;
+                    }
+                    return (None, td.moved);
+                }
                 let (vx, vy) = (x, y - top);
                 let Some((tool, pts)) = self.stroke.as_mut() else { return (None, false) };
                 let tool = *tool;
@@ -2862,6 +3089,41 @@ impl Screen {
             }
             TouchPhase::Ended => {
                 self.eraser_pos = None;
+                if let Some(td) = self.text_drag.take() {
+                    if td.moved {
+                        if let Some(v) = self.viewer.as_mut() {
+                            if let (Some(p0), Some(p1)) = (
+                                v.page_point_on(td.page, td.start_x, td.start_y - top),
+                                v.page_point_on(td.page, x, y - top),
+                            ) {
+                                let dx = p1.x as f64 - p0.x as f64;
+                                let dy = p1.y as f64 - p0.y as f64;
+                                match v.move_annot(td.page, td.id, dx, dy) {
+                                    Ok(()) => self.schedule_autosave(),
+                                    Err(e) => self.message = Some(format!("No se pudo mover el texto: {e}")),
+                                }
+                            }
+                        }
+                        return (None, true);
+                    }
+                    let at = Pt::new(td.rect[0] as f32, td.rect[3] as f32);
+                    self.pending_text = Some(PendingText {
+                        page: td.page,
+                        at,
+                        existing: Some(td.id),
+                        view_pos: (x, y - top),
+                    });
+                    return (
+                        Some(Action::EditText {
+                            initial: td.contents,
+                            allow_delete: true,
+                        }),
+                        true,
+                    );
+                }
+                if let Some((tx, ty)) = self.text_tap.take() {
+                    return (self.begin_text_at(tx, ty), true);
+                }
                 if let Some((_, pts)) = self.stroke.as_mut() {
                     pts.push((x, y - top));
                 }
@@ -2871,16 +3133,21 @@ impl Screen {
             TouchPhase::Cancelled => {
                 self.eraser_pos = None;
                 self.stroke = None;
+                self.text_drag = None;
+                self.text_tap = None;
                 (None, true)
             }
         }
     }
 
-    /// Borra el trazo de tinta que toca el borrador en (x, y) de la vista.
+    /// Borra el trazo de tinta o la caja de texto que toca el borrador en (x, y) de la vista.
     fn erase(&mut self, x: f64, y: f64) {
         let r = self.eraser_radius_px();
         let Some(v) = self.viewer.as_mut() else { return };
-        if let Some((page, id)) = v.ink_at(x, y, r) {
+        let hit = v
+            .ink_at(x, y, r)
+            .or_else(|| v.free_text_at(x, y).map(|(p, a)| (p, a.id)));
+        if let Some((page, id)) = hit {
             match v.delete_annot(page, id) {
                 Ok(()) => self.schedule_autosave(),
                 Err(e) => self.message = Some(format!("No se pudo borrar: {e}")),
@@ -2944,7 +3211,7 @@ impl Screen {
 
     fn gesture(&mut self, g: Gesture, t: f64) -> Option<Action> {
         let bar = self.bar_height();
-        let Some(v) = self.viewer.as_mut() else {
+        if self.viewer.is_none() {
             // Biblioteca.
             match g {
                 Gesture::Pan { dy, .. } => self.list_scroll = (self.list_scroll + dy).clamp(0.0, self.list_max_scroll()),
@@ -2974,6 +3241,16 @@ impl Screen {
                 }
                 _ => {}
             }
+            return None;
+        }
+        if let Gesture::Tap { x, y } = g {
+            self.message = None;
+            if self.ink == Ink::Text {
+                return self.begin_text_at(x, y);
+            }
+            return None;
+        }
+        let Some(v) = self.viewer.as_mut() else {
             return None;
         };
         let mut show_toast = false;
@@ -3095,6 +3372,11 @@ impl Screen {
                     Ink::Highlighter => {
                         let s = self.hl_width_idx == k;
                         self.hl_width_idx = k;
+                        s
+                    }
+                    Ink::Text => {
+                        let s = self.text_size_idx == k;
+                        self.text_size_idx = k;
                         s
                     }
                     Ink::Eraser => {
@@ -3245,6 +3527,7 @@ pub enum Action {
     Import,
     Open(PathBuf),
     Remove(PathBuf),
+    EditText { initial: String, allow_delete: bool },
 }
 
 /// "12,3 MB".
@@ -3332,6 +3615,10 @@ impl App {
             self.screen.refresh_library();
             changed = true;
         }
+        if let Some(tr) = self.platform.take_text() {
+            self.screen.finish_text_edit(tr);
+            changed = true;
+        }
         changed
     }
 
@@ -3350,6 +3637,12 @@ impl App {
                     self.screen.forget_page(&p);
                 }
                 self.screen.refresh_library();
+            }
+            Action::EditText { initial, allow_delete } => {
+                if let Err(e) = self.platform.edit_text(&initial, allow_delete) {
+                    self.screen.cancel_text_edit();
+                    self.screen.set_message(e);
+                }
             }
         }
     }
@@ -4119,6 +4412,125 @@ mod tests {
         assert_eq!(s2.viewer.as_ref().unwrap().page_count(), 5);
         s2.button(Button::Undo);
         assert_eq!(s2.viewer.as_ref().unwrap().page_count(), 4);
+
+        s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caja_de_texto_crear_editar_mover_borrar_y_persistir() {
+        let dir = std::env::temp_dir().join(format!("cota-texto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("notas.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+
+        // Seleccionar herramienta T, color rojo HEX y tamaño 22 pt.
+        let text_btn = s
+            .palette_buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Tool(Ink::Text))
+            .expect("botón T en la paleta")
+            .1;
+        s.touch(1, TouchPhase::Started, (text_btn[0] + text_btn[2]) * 0.5, (text_btn[1] + text_btn[3]) * 0.5);
+        assert_eq!(s.ink, Ink::Text);
+        assert!(s.set_active_hex("#D92D20"));
+        s.set_active_width(22.0);
+        s.persist_prefs();
+
+        // Tocar en zona libre con lápiz → abre cuadro de texto nuevo.
+        let top = s.bar_height();
+        s.pen(TouchPhase::Started, 220.0, top + 300.0, false);
+        let (act, _) = s.pen(TouchPhase::Ended, 220.0, top + 300.0, false);
+        assert_eq!(
+            act,
+            Some(Action::EditText {
+                initial: String::new(),
+                allow_delete: false
+            })
+        );
+        assert!(s.is_editing_text());
+
+        // Confirmar texto multilínea con tildes y eñe.
+        assert!(s.finish_text_edit(TextResult::Submit("Tema 3:\nResumen con ñ y áéíóú".into())));
+        assert!(!s.is_editing_text());
+        let ft = |s: &Screen| {
+            s.viewer
+                .as_ref()
+                .unwrap()
+                .annotations(0)
+                .iter()
+                .filter(|a| a.subtype == "FreeText" && !a.hidden)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let list = ft(&s);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].contents.contains("Resumen"));
+        let r_before = list[0].rect;
+
+        // Tocar sobre la caja creada → abre edición precargada con opción de borrar.
+        let (bx0, by0, bx1, by1) = s.viewer.as_ref().unwrap().page_rect_box(0, r_before).unwrap();
+        let cx = (bx0 + bx1) * 0.5;
+        let cy = (by0 + by1) * 0.5 + top;
+        s.pen(TouchPhase::Started, cx, cy, false);
+        let (act2, _) = s.pen(TouchPhase::Ended, cx, cy, false);
+        assert!(matches!(act2, Some(Action::EditText { allow_delete: true, .. })));
+        assert!(s.finish_text_edit(TextResult::Submit("Tema 3 actualizado".into())));
+        let list2 = ft(&s);
+        assert_eq!(list2.len(), 1);
+        assert_eq!(list2[0].contents, "Tema 3 actualizado");
+
+        // Arrastrar la caja de texto con el lápiz → se mueve de sitio.
+        let r2 = list2[0].rect;
+        let (mx0, my0, mx1, my1) = s.viewer.as_ref().unwrap().page_rect_box(0, r2).unwrap();
+        let mcx = (mx0 + mx1) * 0.5;
+        let mcy = (my0 + my1) * 0.5 + top;
+        s.pen(TouchPhase::Started, mcx, mcy, false);
+        s.pen(TouchPhase::Moved, mcx + 80.0, mcy + 60.0, false);
+        s.pen(TouchPhase::Ended, mcx + 80.0, mcy + 60.0, false);
+        let r_moved = ft(&s)[0].rect;
+        assert!((r_moved[0] - r2[0]).abs() > 10.0, "debió desplazarse en X");
+
+        // El borrador también borra cajas de texto y Deshacer la recupera.
+        let (ex0, ey0, ex1, ey1) = s.viewer.as_ref().unwrap().page_rect_box(0, r_moved).unwrap();
+        s.set_ink(Ink::Eraser);
+        s.pen(TouchPhase::Started, (ex0 + ex1) * 0.5, (ey0 + ey1) * 0.5 + top, false);
+        s.pen(TouchPhase::Ended, (ex0 + ex1) * 0.5, (ey0 + ey1) * 0.5 + top, false);
+        assert_eq!(ft(&s).len(), 0);
+        s.button(Button::Undo);
+        assert_eq!(ft(&s).len(), 1);
+
+        // Guardar y comprobar persistencia de la caja y de las preferencias de texto.
+        s.set_ink(Ink::Text);
+        s.close();
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        assert_eq!(s2.ink, Ink::Text);
+        assert!((s2.text_sizes[s2.text_size_idx] - 22.0).abs() < 0.05);
+        s2.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(
+            s2.viewer
+                .as_ref()
+                .unwrap()
+                .annotations(0)
+                .iter()
+                .filter(|a| a.subtype == "FreeText" && !a.hidden)
+                .count(),
+            1
+        );
 
         s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);

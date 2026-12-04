@@ -11,7 +11,8 @@ use std::path::Path;
 use crate::ui_tablet::{format_hex, parse_hex};
 use crate::{
     Dock, Ink, DEFAULT_ERASER_WIDTHS, DEFAULT_HL_PALETTE, DEFAULT_HL_WIDTHS, DEFAULT_PEN_PALETTE,
-    DEFAULT_PEN_WIDTHS, ERASER_MAX, ERASER_MIN, HL_MAX, HL_MIN, PEN_MAX, PEN_MIN,
+    DEFAULT_PEN_WIDTHS, DEFAULT_TEXT_SIZES, ERASER_MAX, ERASER_MIN, HL_MAX, HL_MIN, PEN_MAX,
+    PEN_MIN, TEXT_MAX, TEXT_MIN,
 };
 
 const PREFS_FILE: &str = ".cota_prefs.txt";
@@ -29,9 +30,11 @@ pub struct ToolPrefs {
     pub pen_widths: [f64; 3],
     pub hl_widths: [f64; 3],
     pub eraser_widths: [f64; 3],
+    pub text_sizes: [f64; 3],
     pub pen_width_idx: usize,
     pub hl_width_idx: usize,
     pub eraser_width_idx: usize,
+    pub text_size_idx: usize,
     pub straight_highlight: bool,
     pub dock: Dock,
 }
@@ -47,9 +50,11 @@ impl Default for ToolPrefs {
             pen_widths: DEFAULT_PEN_WIDTHS,
             hl_widths: DEFAULT_HL_WIDTHS,
             eraser_widths: DEFAULT_ERASER_WIDTHS,
+            text_sizes: DEFAULT_TEXT_SIZES,
             pen_width_idx: 1,
             hl_width_idx: 1,
             eraser_width_idx: 1,
+            text_size_idx: 1,
             straight_highlight: true,
             dock: Dock::Top,
         }
@@ -107,6 +112,7 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                 p.ink = match v {
                     "highlighter" => Ink::Highlighter,
                     "eraser" => Ink::Eraser,
+                    "text" => Ink::Text,
                     _ => Ink::Pen,
                 };
             }
@@ -142,6 +148,12 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                     p.eraser_width_idx = i.min(2);
                 }
             }
+            "text_sizes" => p.text_sizes = parse_widths(v, DEFAULT_TEXT_SIZES, TEXT_MIN, TEXT_MAX),
+            "text_size_idx" => {
+                if let Ok(i) = v.parse::<usize>() {
+                    p.text_size_idx = i.min(2);
+                }
+            }
             "straight_highlight" => {
                 p.straight_highlight = !matches!(v, "0" | "false" | "no");
             }
@@ -165,6 +177,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         Ink::Pen => "pen",
         Ink::Highlighter => "highlighter",
         Ink::Eraser => "eraser",
+        Ink::Text => "text",
     };
     let dock = match p.dock {
         Dock::Top => "top",
@@ -189,9 +202,11 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          pen_widths={}\n\
          hl_widths={}\n\
          eraser_widths={}\n\
+         text_sizes={}\n\
          pen_width_idx={}\n\
          hl_width_idx={}\n\
          eraser_width_idx={}\n\
+         text_size_idx={}\n\
          straight_highlight={straight}\n\
          dock={dock}\n",
         fmt_pal(&p.pen_palette),
@@ -201,9 +216,11 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         fmt_w(&p.pen_widths),
         fmt_w(&p.hl_widths),
         fmt_w(&p.eraser_widths),
+        fmt_w(&p.text_sizes),
         p.pen_width_idx,
         p.hl_width_idx,
         p.eraser_width_idx,
+        p.text_size_idx,
     );
     write_atomic(&dir.join(PREFS_FILE), &out);
 }

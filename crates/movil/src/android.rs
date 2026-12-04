@@ -4,11 +4,11 @@
 
 use std::path::PathBuf;
 
-use jni::objects::{JObject, JString};
+use jni::objects::{JObject, JString, JValue};
 use jni::JNIEnv;
 use winit::platform::android::activity::AndroidApp;
 
-use crate::Platform;
+use crate::{Platform, TextResult};
 
 pub struct AndroidPlatform {
     vm: jni::JavaVM,
@@ -69,6 +69,32 @@ impl Platform for AndroidPlatform {
         let top = self.call(|env, a| env.call_method(a, "topInset", "()I", &[])?.i()).unwrap_or(0);
         let bottom = self.call(|env, a| env.call_method(a, "bottomInset", "()I", &[])?.i()).unwrap_or(0);
         (top.max(0), bottom.max(0))
+    }
+
+    fn edit_text(&mut self, initial: &str, allow_delete: bool) -> Result<(), String> {
+        let initial = initial.to_string();
+        self.call(|env, a| {
+            let js = env.new_string(&initial)?;
+            let j_obj = JObject::from(js);
+            env.call_method(
+                a,
+                "editarTexto",
+                "(Ljava/lang/String;Z)V",
+                &[JValue::Object(&j_obj), JValue::Bool(if allow_delete { 1 } else { 0 })],
+            )
+            .map(|_| ())
+        })
+    }
+
+    fn take_text(&mut self) -> Option<TextResult> {
+        let raw = self.string("takeTextEvent")?;
+        if let Some(rest) = raw.strip_prefix('S') {
+            Some(TextResult::Submit(rest.to_string()))
+        } else if raw == "D" {
+            Some(TextResult::Delete)
+        } else {
+            Some(TextResult::Cancel)
+        }
     }
 }
 
@@ -184,13 +210,25 @@ pub fn main(app: AndroidApp) {
                     }
                     screen.refresh_library();
                 }
+                Action::EditText { initial, allow_delete } => {
+                    check_jni = true;
+                    if let Err(e) = platform.edit_text(&initial, allow_delete) {
+                        screen.cancel_text_edit();
+                        screen.set_message(e);
+                    }
+                }
             }
             redraw = true;
         }
-        // Lo que llega del sistema: importados, «Abrir con», «Compartir».
+        // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto.
         // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
-        // al volver a primer plano, al importar, o como mucho cada 250 ms.
-        let poll_jni = check_jni || was_busy || last_jni.elapsed() >= Duration::from_millis(250);
+        // al volver a primer plano, al importar, o como mucho cada 250 ms (100 ms si hay texto abierto).
+        let jni_interval = if screen.is_editing_text() {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(250)
+        };
+        let poll_jni = check_jni || was_busy || last_jni.elapsed() >= jni_interval;
         if poll_jni {
             check_jni = false;
             last_jni = Instant::now();
@@ -202,6 +240,10 @@ pub fn main(app: AndroidApp) {
                     }
                     Err(e) => screen.set_message(e),
                 }
+                redraw = true;
+            }
+            if let Some(tr) = platform.take_text() {
+                screen.finish_text_edit(tr);
                 redraw = true;
             }
             let busy = platform.busy();
@@ -244,8 +286,8 @@ pub fn main(app: AndroidApp) {
                     present(win, &buf, w, h);
                 }
             }
-            if busy {
-                let soon = Instant::now() + Duration::from_millis(300);
+            if busy || screen.is_editing_text() {
+                let soon = Instant::now() + Duration::from_millis(if screen.is_editing_text() { 120 } else { 300 });
                 next = Some(next.map_or(soon, |t| t.min(soon)));
             }
         }

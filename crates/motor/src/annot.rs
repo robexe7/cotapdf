@@ -237,14 +237,37 @@ pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64,
         return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
     }
     let pg = doc.page(page)?;
-    let lines: Vec<&str> = text.split('\n').collect();
-    let lead = size * 1.2;
+    let clean = text.replace('\r', "");
+    let max_w = (pg.crop_box.x1 - at.x as f64 - 12.0).max(120.0);
+    let mut lines: Vec<String> = Vec::new();
+    for para in clean.split('\n') {
+        if para.is_empty() || crate::forms::text_width(para, size) <= max_w {
+            lines.push(para.to_string());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in para.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else {
+                let candidate = format!("{cur} {word}");
+                if crate::forms::text_width(&candidate, size) <= max_w {
+                    cur = candidate;
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                    cur.push_str(word);
+                }
+            }
+        }
+        lines.push(cur);
+    }
+    let lead = size * 1.25;
     let w = lines
         .iter()
         .map(|l| crate::forms::text_width(l, size))
         .fold(0.0f64, f64::max)
         + 4.0;
-    let h = lead * lines.len() as f64 + 2.0;
+    let h = lead * lines.len().max(1) as f64 + 2.0;
     let (x0, y1) = (at.x as f64, at.y as f64);
     let rect = [x0, y1 - h, x0 + w, y1];
     let color = format!("{:.3} {:.3} {:.3}", rgb[0], rgb[1], rgb[2]);

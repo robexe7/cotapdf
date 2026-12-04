@@ -969,8 +969,85 @@ impl Viewer {
 
     /// Escribe texto en la página `page` con la esquina superior izquierda en `at`.
     pub fn add_text(&mut self, page: usize, at: Pt, text: &str, size: f64) -> motor::Result<()> {
-        let b = motor::annot::add_free_text(&self.engine.shared.doc, page, at, text, size, [0.0, 0.0, 0.0])?;
-        self.apply_bytes(b, Scope::Annotations(vec![page]))
+        self.add_text_colored(page, at, text, size, [0.0, 0.0, 0.0])
+    }
+
+    /// Escribe una caja de texto con color y tamaño personalizados en `page`,
+    /// actualizando los mosaicos tocados al instante (sin parpadeos).
+    pub fn add_text_colored(
+        &mut self,
+        page: usize,
+        at: Pt,
+        text: &str,
+        size: f64,
+        rgb: [f32; 3],
+    ) -> motor::Result<()> {
+        let old_av = self.engine.shared.annot_version(page);
+        let was_plain = self.engine.shared.annots_empty(page) == Some(true);
+        let b = motor::annot::add_free_text(&self.engine.shared.doc, page, at, text, size, rgb)?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))?;
+        if let Some(a) = self.annotations(page).last() {
+            let r = a.rect;
+            let corners = [Pt::new(r[0] as f32, r[1] as f32), Pt::new(r[2] as f32, r[3] as f32)];
+            self.refresh_stroke_tiles(page, &corners, size.max(8.0), old_av, was_plain);
+        }
+        Ok(())
+    }
+
+    /// Sustituye una caja de texto existente en un solo paso de deshacer.
+    pub fn replace_free_text(
+        &mut self,
+        page: usize,
+        old_id: motor::ObjRef,
+        at: Pt,
+        text: &str,
+        size: f64,
+        rgb: [f32; 3],
+    ) -> motor::Result<()> {
+        let old_av = self.engine.shared.annot_version(page);
+        let was_plain = self.engine.shared.annots_empty(page) == Some(true);
+        let old_rect = self
+            .annotations(page)
+            .iter()
+            .find(|a| a.id == old_id)
+            .map(|a| a.rect);
+        let del_bytes = motor::annot::delete(&self.engine.shared.doc, page, old_id)?;
+        let mid_doc = Document::from_bytes(del_bytes)?;
+        let final_bytes = motor::annot::add_free_text(&mid_doc, page, at, text, size, rgb)?;
+        self.apply_bytes(final_bytes, Scope::Annotations(vec![page]))?;
+        let mut pts = Vec::new();
+        if let Some(r) = old_rect {
+            pts.push(Pt::new(r[0] as f32, r[1] as f32));
+            pts.push(Pt::new(r[2] as f32, r[3] as f32));
+        }
+        if let Some(a) = self.annotations(page).last() {
+            let r = a.rect;
+            pts.push(Pt::new(r[0] as f32, r[1] as f32));
+            pts.push(Pt::new(r[2] as f32, r[3] as f32));
+        }
+        if !pts.is_empty() {
+            self.refresh_stroke_tiles(page, &pts, size.max(8.0), old_av, was_plain);
+        }
+        Ok(())
+    }
+
+    /// Caja de texto (`FreeText`) bajo un punto de la pantalla, con margen táctil cómodo.
+    pub fn free_text_at(&self, sx: f64, sy: f64) -> Option<(usize, AnnotInfo)> {
+        let (page, p) = self.page_point(sx, sy)?;
+        let tol = 10.0 / self.zoom;
+        let (x, y) = (p.x as f64, p.y as f64);
+        let list = self.annotations(page);
+        list.iter()
+            .filter(|a| a.subtype == "FreeText" && !a.hidden)
+            .filter(|a| {
+                let r = a.rect;
+                x >= r[0] - tol && x <= r[2] + tol && y >= r[1] - tol && y <= r[3] + tol
+            })
+            .min_by(|a, b| {
+                let area = |r: [f64; 4]| (r[2] - r[0]) * (r[3] - r[1]);
+                area(a.rect).total_cmp(&area(b.rect))
+            })
+            .map(|a| (page, a.clone()))
     }
 
     /// Añade trazos (una firma) en coordenadas de la página.
