@@ -32,6 +32,7 @@ use winit::window::{Window, WindowId};
 
 #[cfg(target_os = "android")]
 mod android;
+mod prefs;
 mod ui_tablet;
 
 use ui_tablet::{
@@ -127,9 +128,9 @@ enum DragControl {
 }
 
 /// Colores predeterminados típicos del bolígrafo (5 ranuras editables con HEX).
-const DEFAULT_PEN_PALETTE: [u32; 5] = [0x18191D, 0x1D5CE5, 0xD92D20, 0x168A47, 0x7C3AED];
+pub(crate) const DEFAULT_PEN_PALETTE: [u32; 5] = [0x18191D, 0x1D5CE5, 0xD92D20, 0x168A47, 0x7C3AED];
 /// Colores predeterminados típicos del subrayador (5 ranuras editables con HEX).
-const DEFAULT_HL_PALETTE: [u32; 5] = [0xFFE629, 0x7CF05B, 0xFF80B5, 0x5CE1FF, 0xFFB347];
+pub(crate) const DEFAULT_HL_PALETTE: [u32; 5] = [0xFFE629, 0x7CF05B, 0xFF80B5, 0x5CE1FF, 0xFFB347];
 /// Paleta rápida adicional dentro del selector de color.
 const EXTRA_PEN_SWATCHES: [u32; 10] = [
     0x111827, 0x4B5563, 0x0F766E, 0x2563EB, 0x4F46E5,
@@ -141,17 +142,17 @@ const EXTRA_HL_SWATCHES: [u32; 10] = [
 ];
 
 /// Grosores predeterminados (px lógicos por unidad de escala) y límites.
-const DEFAULT_PEN_WIDTHS: [f64; 3] = [1.4, 2.6, 4.8];
-const PEN_MIN: f64 = 0.8;
-const PEN_MAX: f64 = 16.0;
+pub(crate) const DEFAULT_PEN_WIDTHS: [f64; 3] = [1.4, 2.6, 4.8];
+pub(crate) const PEN_MIN: f64 = 0.8;
+pub(crate) const PEN_MAX: f64 = 16.0;
 
-const DEFAULT_HL_WIDTHS: [f64; 3] = [12.0, 20.0, 32.0];
-const HL_MIN: f64 = 6.0;
-const HL_MAX: f64 = 48.0;
+pub(crate) const DEFAULT_HL_WIDTHS: [f64; 3] = [12.0, 20.0, 32.0];
+pub(crate) const HL_MIN: f64 = 6.0;
+pub(crate) const HL_MAX: f64 = 48.0;
 
-const DEFAULT_ERASER_WIDTHS: [f64; 3] = [9.0, 18.0, 34.0];
-const ERASER_MIN: f64 = 5.0;
-const ERASER_MAX: f64 = 56.0;
+pub(crate) const DEFAULT_ERASER_WIDTHS: [f64; 3] = [9.0, 18.0, 34.0];
+pub(crate) const ERASER_MIN: f64 = 5.0;
+pub(crate) const ERASER_MAX: f64 = 56.0;
 
 /// Identificador del lápiz cuando interactúa con la interfaz o la biblioteca.
 const PEN_ID: u64 = u64::MAX - 1;
@@ -249,6 +250,18 @@ pub struct Screen {
 
     /// Indicador flotante de página («Pág. 4 de 12») al desplazarse.
     page_toast_until: f64,
+
+    // --- Persistencia automática (trazos, última página y preferencias) ---
+    /// Última página abierta de cada fichero de la biblioteca.
+    saved_pages: HashMap<String, usize>,
+    /// Página pendiente de restaurar al terminar el primer ajuste de tamaño.
+    pending_page: Option<usize>,
+    /// Última página ya persistida del documento actual.
+    last_saved_page: Option<usize>,
+    /// Autoguardado del PDF unos 2 s después de pintar, borrar o deshacer.
+    autosave_at: Option<Instant>,
+    /// Guardado diferido de la página actual tras desplazarse.
+    state_save_at: Option<Instant>,
 }
 
 impl Screen {
@@ -306,6 +319,11 @@ impl Screen {
             sidebar_last_page: None,
             thumb_cache: HashMap::new(),
             page_toast_until: f64::MIN,
+            saved_pages: HashMap::new(),
+            pending_page: None,
+            last_saved_page: None,
+            autosave_at: None,
+            state_save_at: None,
         }
     }
 
@@ -371,6 +389,7 @@ impl Screen {
             *hex_buf = format_hex(col);
             *hex_fresh = false;
         }
+        self.persist_prefs();
         true
     }
 
@@ -433,11 +452,83 @@ impl Screen {
         (50.0 * self.scale).round()
     }
 
-    /// Usa `dir` como biblioteca (se crea si no existe).
+    /// Usa `dir` como biblioteca (se crea si no existe) y carga preferencias y páginas guardadas.
     pub fn set_library(&mut self, dir: PathBuf) {
         let _ = std::fs::create_dir_all(&dir);
+        let p = prefs::load_prefs(&dir);
+        self.ink = p.ink;
+        self.pen_palette = p.pen_palette;
+        self.hl_palette = p.hl_palette;
+        self.pen_color = p.pen_color;
+        self.hl_color = p.hl_color;
+        self.pen_widths = p.pen_widths;
+        self.hl_widths = p.hl_widths;
+        self.eraser_widths = p.eraser_widths;
+        self.pen_width_idx = p.pen_width_idx;
+        self.hl_width_idx = p.hl_width_idx;
+        self.eraser_width_idx = p.eraser_width_idx;
+        self.saved_pages = prefs::load_pages(&dir);
         self.library = Some(dir);
         self.refresh_library();
+    }
+
+    fn persist_prefs(&self) {
+        let Some(dir) = &self.library else { return };
+        let p = prefs::ToolPrefs {
+            ink: self.ink,
+            pen_palette: self.pen_palette,
+            hl_palette: self.hl_palette,
+            pen_color: self.pen_color,
+            hl_color: self.hl_color,
+            pen_widths: self.pen_widths,
+            hl_widths: self.hl_widths,
+            eraser_widths: self.eraser_widths,
+            pen_width_idx: self.pen_width_idx,
+            hl_width_idx: self.hl_width_idx,
+            eraser_width_idx: self.eraser_width_idx,
+        };
+        prefs::save_prefs(dir, &p);
+    }
+
+    fn doc_key(&self) -> Option<String> {
+        let p = self.doc_path.as_ref()?;
+        if !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
+            return None;
+        }
+        Some(p.file_name()?.to_string_lossy().into_owned())
+    }
+
+    fn persist_current_page(&mut self) {
+        self.state_save_at = None;
+        let (Some(dir), Some(key), Some(v)) = (&self.library, self.doc_key(), &self.viewer) else {
+            return;
+        };
+        let cur = v.current_page();
+        if self.last_saved_page == Some(cur) && self.saved_pages.get(&key) == Some(&cur) {
+            return;
+        }
+        self.saved_pages.insert(key, cur);
+        self.last_saved_page = Some(cur);
+        prefs::save_pages(dir, &self.saved_pages);
+    }
+
+    /// Olvida la última página recordada al quitar un PDF de la biblioteca.
+    pub fn forget_page(&mut self, path: &Path) {
+        let Some(dir) = &self.library else { return };
+        let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+            return;
+        };
+        if self.saved_pages.remove(&name).is_some() {
+            prefs::save_pages(dir, &self.saved_pages);
+        }
+    }
+
+    fn schedule_autosave(&mut self) {
+        self.autosave_at = Some(Instant::now() + Duration::from_secs(2));
+    }
+
+    fn schedule_state_save(&mut self) {
+        self.state_save_at = Some(Instant::now() + Duration::from_millis(1500));
     }
 
     /// Vuelve a leer la biblioteca (los más recientes primero).
@@ -485,6 +576,7 @@ impl Screen {
                 if let Some(e) = self.save() {
                     self.message = Some(e);
                 }
+                let page_count = v.page_count();
                 self.viewer = Some(v);
                 self.doc_path = Some(path.to_path_buf());
                 self.stroke = None;
@@ -502,6 +594,15 @@ impl Screen {
                 self.sidebar_last_page = None;
                 self.thumb_cache.clear();
                 self.page_toast_until = f64::MIN;
+                self.autosave_at = None;
+                self.state_save_at = None;
+                // Restaurar la última página en la que se quedó este documento.
+                let saved = self
+                    .doc_key()
+                    .and_then(|k| self.saved_pages.get(&k).copied())
+                    .filter(|&p| p > 0 && p < page_count);
+                self.pending_page = saved;
+                self.last_saved_page = saved.or(Some(0));
                 // Abrir un plano lo sube al principio de la biblioteca.
                 if self.library.as_ref().is_some_and(|d| path.starts_with(d)) {
                     if let Ok(f) = std::fs::File::options().append(true).open(path) {
@@ -513,8 +614,11 @@ impl Screen {
         }
     }
 
-    /// Guarda lo pintado en el documento (solo los de la biblioteca).
+    /// Guarda preferencias, página actual y lo pintado en el documento (solo biblioteca).
     pub fn save(&mut self) -> Option<String> {
+        self.autosave_at = None;
+        self.persist_prefs();
+        self.persist_current_page();
         let (Some(v), Some(p)) = (self.viewer.as_mut(), self.doc_path.as_ref()) else { return None };
         if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
             return None;
@@ -522,7 +626,7 @@ impl Screen {
         v.save_to(p).err().map(|e| format!("No se pudo guardar: {e}"))
     }
 
-    /// Cierra el documento (guardando lo pintado) y vuelve a la biblioteca.
+    /// Cierra el documento (guardando lo pintado y la página actual) y vuelve a la biblioteca.
     pub fn close(&mut self) -> bool {
         if let Some(e) = self.save() {
             self.message = Some(e);
@@ -535,6 +639,10 @@ impl Screen {
         self.sidebar_fling = None;
         self.sidebar_drag = None;
         self.thumb_cache.clear();
+        self.pending_page = None;
+        self.last_saved_page = None;
+        self.autosave_at = None;
+        self.state_save_at = None;
         self.doc_path = None;
         if self.viewer.take().is_none() {
             return false;
@@ -576,6 +684,9 @@ impl Screen {
                 if !self.fitted {
                     v.resize(vw as u32, vh as u32);
                     v.fit_width();
+                    if let Some(p) = self.pending_page.take() {
+                        v.goto_page(p);
+                    }
                     self.fitted = true;
                 }
                 // Pinta directamente en la zona del documento dentro de `buf`.
@@ -604,7 +715,7 @@ impl Screen {
         self.paint_popover(buf, w, h, bar);
         self.paint_message(buf, w, h);
 
-        // Deslizamiento en curso, indicador de página o pulsación larga.
+        // Deslizamiento en curso, indicador de página, autoguardado o pulsación larga.
         if self.fling.is_some() || self.sidebar_fling.is_some() {
             let step = if cfg!(target_os = "android") { 8 } else { 14 };
             let soon = Instant::now() + Duration::from_millis(step);
@@ -613,6 +724,12 @@ impl Screen {
         let now = self.now();
         if self.page_toast_until > now {
             let at = self.t0 + Duration::from_secs_f64(self.page_toast_until);
+            wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
+        }
+        if let Some(at) = self.autosave_at {
+            wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
+        }
+        if let Some(at) = self.state_save_at {
             wake = Some(wake.map_or(at, |w: Instant| w.min(at)));
         }
         if let Some(t) = self.gestures.next_poll() {
@@ -1645,6 +1762,7 @@ impl Screen {
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         self.drag_control = None;
+                        self.persist_prefs();
                         return Some(true);
                     }
                     TouchPhase::Started => {}
@@ -1719,6 +1837,7 @@ impl Screen {
                     *hex_buf = format_hex(col);
                     *hex_fresh = true;
                 }
+                self.persist_prefs();
             }
             PopHit::HexDigit(ch) => self.push_hex_char(ch),
             PopHit::HexBackspace => self.backspace_hex(),
@@ -1728,11 +1847,14 @@ impl Screen {
                     *hex_fresh = false;
                 }
             }
-            PopHit::SizePreset(k) => match self.ink {
-                Ink::Pen => self.pen_width_idx = k.min(2),
-                Ink::Highlighter => self.hl_width_idx = k.min(2),
-                Ink::Eraser => self.eraser_width_idx = k.min(2),
-            },
+            PopHit::SizePreset(k) => {
+                match self.ink {
+                    Ink::Pen => self.pen_width_idx = k.min(2),
+                    Ink::Highlighter => self.hl_width_idx = k.min(2),
+                    Ink::Eraser => self.eraser_width_idx = k.min(2),
+                }
+                self.persist_prefs();
+            }
         }
     }
 
@@ -1762,6 +1884,7 @@ impl Screen {
                 *sat = s;
                 *val = v;
             }
+            self.persist_prefs();
         }
     }
 
@@ -1782,6 +1905,7 @@ impl Screen {
                 *sat = s;
                 *val = v;
             }
+            self.persist_prefs();
         }
     }
 
@@ -1828,6 +1952,7 @@ impl Screen {
                             }
                             self.sidebar_last_page = Some(page);
                             self.show_page_toast();
+                            self.persist_current_page();
                         }
                         return Some(true);
                     }
@@ -1985,8 +2110,9 @@ impl Screen {
         let r = self.eraser_radius_px();
         let Some(v) = self.viewer.as_mut() else { return };
         if let Some((page, id)) = v.ink_at(x, y, r) {
-            if let Err(e) = v.delete_annot(page, id) {
-                self.message = Some(format!("No se pudo borrar: {e}"));
+            match v.delete_annot(page, id) {
+                Ok(()) => self.schedule_autosave(),
+                Err(e) => self.message = Some(format!("No se pudo borrar: {e}")),
             }
         }
     }
@@ -2005,8 +2131,9 @@ impl Screen {
             return;
         }
         let width = px / v.zoom();
-        if let Err(e) = v.add_pen_stroke(page, &pp, width, rgb, tool == Ink::Highlighter) {
-            self.message = Some(format!("No se pudo pintar: {e}"));
+        match v.add_pen_stroke(page, &pp, width, rgb, tool == Ink::Highlighter) {
+            Ok(()) => self.schedule_autosave(),
+            Err(e) => self.message = Some(format!("No se pudo pintar: {e}")),
         }
     }
 
@@ -2102,6 +2229,7 @@ impl Screen {
         }
         if show_toast {
             self.show_page_toast();
+            self.schedule_state_save();
         }
         None
     }
@@ -2130,6 +2258,7 @@ impl Screen {
                     }
                 } else {
                     self.ink = t;
+                    self.persist_prefs();
                     if t == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
                         self.popover = None;
                     } else if let Some(Popover::Color { .. }) = self.popover {
@@ -2148,6 +2277,9 @@ impl Screen {
                     self.pen_color = k;
                     same
                 };
+                if !already {
+                    self.persist_prefs();
+                }
                 if already {
                     if matches!(self.popover, Some(Popover::Color { .. })) {
                         self.popover = None;
@@ -2187,6 +2319,9 @@ impl Screen {
                         s
                     }
                 };
+                if !already {
+                    self.persist_prefs();
+                }
                 if already {
                     if matches!(self.popover, Some(Popover::Size)) {
                         self.popover = None;
@@ -2214,11 +2349,13 @@ impl Screen {
             Button::Prev => {
                 v.goto_page(v.current_page().saturating_sub(1));
                 self.show_page_toast();
+                self.persist_current_page();
             }
             Button::Next => {
                 let n = v.page_count();
                 v.goto_page((v.current_page() + 1).min(n.saturating_sub(1)));
                 self.show_page_toast();
+                self.persist_current_page();
             }
             Button::FitPage => {
                 v.fit_page();
@@ -2230,8 +2367,9 @@ impl Screen {
             }
             Button::Undo => {
                 if v.can_undo() {
-                    if let Err(e) = v.undo() {
-                        self.message = Some(format!("No se pudo deshacer: {e}"));
+                    match v.undo() {
+                        Ok(()) => self.schedule_autosave(),
+                        Err(e) => self.message = Some(format!("No se pudo deshacer: {e}")),
                     }
                 }
             }
@@ -2240,7 +2378,7 @@ impl Screen {
         None
     }
 
-    /// Avanza el deslizamiento (documento y panel lateral) y la pulsación larga.
+    /// Avanza el deslizamiento (documento y panel lateral), autoguardado y pulsación larga.
     pub fn tick(&mut self) -> bool {
         let t = self.now();
         let mut again = false;
@@ -2251,6 +2389,7 @@ impl Screen {
                         Some(v) => {
                             v.scroll_by(dx, dy);
                             self.show_page_toast();
+                            self.schedule_state_save();
                         }
                         None => {
                             let max = self.list_max_scroll();
@@ -2274,6 +2413,23 @@ impl Screen {
         if let Some(g) = self.gestures.poll(t) {
             self.gesture(g, t);
             again = true;
+        }
+        // Autoguardado silencioso tras dejar de pintar/borrar (~2 s).
+        if let Some(at) = self.autosave_at {
+            if Instant::now() >= at {
+                if self.stroke.is_some() {
+                    self.schedule_autosave();
+                } else if let Some(e) = self.save() {
+                    self.message = Some(e);
+                    again = true;
+                }
+            }
+        }
+        // Guardar página actual tras terminar de desplazarse (~1,5 s).
+        if let Some(at) = self.state_save_at {
+            if Instant::now() >= at {
+                self.persist_current_page();
+            }
         }
         again
     }
@@ -2396,6 +2552,8 @@ impl App {
             Action::Remove(p) => {
                 if let Err(e) = std::fs::remove_file(&p) {
                     self.screen.set_message(format!("No se pudo quitar: {e}"));
+                } else {
+                    self.screen.forget_page(&p);
                 }
                 self.screen.refresh_library();
             }
@@ -2788,6 +2946,96 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(350));
         let (a, _) = s.touch(1, TouchPhase::Ended, qx2, y);
         assert_eq!(a, Some(Action::Remove(dir.join("Planta baja.pdf"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autoguardado_preferencias_y_ultima_pagina() {
+        let dir = std::env::temp_dir().join(format!("cota-persist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // PDF de 4 páginas dentro de la biblioteca.
+        let pdf_path = dir.join("apuntes.pdf");
+        let mut objs = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_string(),
+        ];
+        for _ in 0..4 {
+            objs.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string());
+        }
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offs = Vec::new();
+        for (i, o) in objs.iter().enumerate() {
+            offs.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{o}\nendobj\n", i + 1).as_bytes());
+        }
+        let x = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+        for o in offs {
+            out.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes());
+        std::fs::write(&pdf_path, &out).unwrap();
+        let orig_len = out.len() as u64;
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        {
+            let mut s = Screen::new(1.0);
+            s.set_library(dir.clone());
+            s.open(&pdf_path, Box::new(|| {}));
+            s.paint(&mut buf, w, h);
+
+            // Personalizar color HEX y grosor del bolígrafo y del borrador.
+            assert!(s.set_active_hex("#FF6B00"));
+            s.set_active_width(6.4);
+            s.set_ink(Ink::Eraser);
+            s.set_active_width(28.0);
+            s.set_ink(Ink::Highlighter);
+            assert!(s.set_active_hex("#00E5FF"));
+            s.set_active_width(24.0);
+            s.persist_prefs();
+
+            // Saltar a la página 3 (índice 2) y subrayar ahí.
+            s.button(Button::Next);
+            s.button(Button::Next);
+            s.paint(&mut buf, w, h);
+            assert_eq!(s.viewer.as_ref().unwrap().current_page(), 2);
+
+            let top = s.bar_height();
+            s.pen(TouchPhase::Started, 150.0, top + 200.0, false);
+            s.pen(TouchPhase::Moved, 450.0, top + 200.0, false);
+            s.pen(TouchPhase::Ended, 450.0, top + 200.0, false);
+            assert!(s.autosave_at.is_some(), "debe programar autoguardado");
+
+            // Simular que pasaron 2 segundos sin cerrar ni pausar la app.
+            s.autosave_at = Some(Instant::now() - Duration::from_millis(10));
+            s.tick();
+            assert!(s.autosave_at.is_none());
+            assert!(std::fs::metadata(&pdf_path).unwrap().len() > orig_len, "el autoguardado debió escribir el PDF");
+            // Soltamos `s` sin llamar a `close()` (simula cierre brusco).
+        }
+
+        // Nueva sesión limpia sobre la misma biblioteca.
+        let mut s2 = Screen::new(1.0);
+        s2.set_library(dir.clone());
+        // Los ficheros ocultos de estado/preferencias no aparecen en la biblioteca.
+        assert_eq!(s2.entries().len(), 1);
+        assert_eq!(s2.ink, Ink::Highlighter);
+        assert_eq!(s2.pen_palette[s2.pen_color], 0xFF6B00);
+        assert_eq!(s2.hl_palette[s2.hl_color], 0x00E5FF);
+        assert!((s2.pen_widths[s2.pen_width_idx] - 6.4).abs() < 0.05);
+        assert!((s2.hl_widths[s2.hl_width_idx] - 24.0).abs() < 0.05);
+        assert!((s2.eraser_widths[s2.eraser_width_idx] - 28.0).abs() < 0.05);
+
+        // Al abrir el PDF, vuelve directamente a la página 3 con el subrayado guardado.
+        s2.open(&pdf_path, Box::new(|| {}));
+        s2.paint(&mut buf, w, h);
+        assert_eq!(s2.viewer.as_ref().unwrap().current_page(), 2);
+        let annots = s2.viewer.as_ref().unwrap().annotations(2);
+        assert_eq!(annots.iter().filter(|a| a.subtype == "Ink").count(), 1);
+
+        s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

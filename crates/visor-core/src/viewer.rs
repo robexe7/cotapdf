@@ -1783,7 +1783,7 @@ impl Viewer {
         self.w = w.max(1);
         self.h = h.max(1);
         if !self.fitted {
-            self.fit_page();
+            self.fit_page_index(0);
             self.fitted = true;
         }
         self.clamp();
@@ -1791,10 +1791,15 @@ impl Viewer {
 
     /// Ajusta para ver la página actual entera.
     pub fn fit_page(&mut self) {
+        let p = self.current_page();
+        self.fit_page_index(p);
+    }
+
+    fn fit_page_index(&mut self, p: usize) {
         if self.layout.is_empty() {
             return;
         }
-        let p = self.current_page();
+        let p = p.min(self.layout.len() - 1);
         let (_, top, pw, ph) = self.layout.rect(p);
         let z = (self.w as f64 / (pw + 2.0 * crate::layout::GAP))
             .min(self.h as f64 / (ph + 2.0 * crate::layout::GAP));

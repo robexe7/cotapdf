@@ -170,6 +170,8 @@ pub fn main(app: AndroidApp) {
                 Action::Remove(p) => {
                     if let Err(e) = std::fs::remove_file(&p) {
                         screen.set_message(format!("No se pudo quitar: {e}"));
+                    } else {
+                        screen.forget_page(&p);
                     }
                     screen.refresh_library();
                 }
