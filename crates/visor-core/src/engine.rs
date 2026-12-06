@@ -336,25 +336,22 @@ impl Shared {
         res
     }
 
-    /// Mejor mosaico de respaldo disponible cuando aún se está componiendo `av`.
-    pub fn best_tile_fallback(&self, key: TileKey, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
+    /// Mejor mosaico compuesto (con anotaciones) de respaldo disponible cuando
+    /// aún se está componiendo `av`. Nunca devuelve el `Job::Tile` desnudo sin
+    /// anotaciones para evitar que los subrayados desaparezcan y parpadeen al
+    /// hacer zoom sobre capas de respaldo que sí los tienen.
+    pub fn best_composite_fallback(&self, key: TileKey, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
         let mut tiles = self.tiles.lk();
-        for delta in 1..=8u32 {
+        for delta in 1..=16u32 {
             if let Some(b) = tiles.get(&Job::Composite(key, av.wrapping_sub(delta)), now) {
                 tiles.touch(&Job::Tile(key), now);
                 return Some(b);
             }
         }
-        if let Some(b) = tiles.get(&Job::Tile(key), now) {
-            return Some(b);
-        }
         if let Some(g) = old_gen {
             let old_k = TileKey::new(key.page as usize, g, f64::from_bits(key.zoom), key.tx, key.ty);
             if let Some(b) = tiles.get(&Job::Composite(old_k, av), now) {
-                return Some(b);
-            }
-            if let Some(b) = tiles.get(&Job::Tile(old_k), now) {
                 return Some(b);
             }
         }
@@ -365,7 +362,7 @@ impl Shared {
     pub fn best_preview_fallback(&self, page: usize, gen: u32, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
         let mut tiles = self.tiles.lk();
-        for delta in 1..=8u32 {
+        for delta in 1..=16u32 {
             if let Some(b) = tiles.get(&Job::Preview(page, gen, av.wrapping_sub(delta)), now) {
                 tiles.touch(&Job::PreviewBase(page, gen), now);
                 return Some(b);
@@ -391,6 +388,25 @@ impl Shared {
         self.tiles.lk().insert_with_priority(j, bmp, bytes, now, |k| {
             matches!(k, Job::Preview(..) | Job::PreviewBase(..))
         });
+    }
+
+    /// Inserta atómicamente el mosaico base y su versión compuesta con anotaciones
+    /// bajo el mismo bloqueo, de modo que la UI nunca observe un mosaico base sin
+    /// subrayados antes de que esté lista su versión compuesta.
+    fn insert_tile_pair(
+        &self,
+        base_job: Option<(Job, Arc<Bitmap>, usize)>,
+        comp_job: Job,
+        comp_bmp: Arc<Bitmap>,
+        comp_bytes: usize,
+        now: u64,
+    ) {
+        let mut tiles = self.tiles.lk();
+        let keep = |k: &Job| matches!(k, Job::Preview(..) | Job::PreviewBase(..));
+        if let Some((bj, bb, bbytes)) = base_job {
+            tiles.insert_with_priority(bj, bb, bbytes, now, keep);
+        }
+        tiles.insert_with_priority(comp_job, comp_bmp, comp_bytes, now, keep);
     }
 
     /// Reutiliza en `j` un mosaico inalterado sin copiar píxeles ni consumir cuota extra.
@@ -578,24 +594,26 @@ impl Shared {
                 let (_, w, h) = render::page_matrix(&page, z);
                 // El dibujo de la hoja a baja resolución: de antes o se pinta ahora.
                 let base_job = Job::PreviewBase(page_idx, gen);
-                let (base, fresh_pix) = match self.tile(&base_job) {
-                    Some(b) => (b, None),
+                let (base, fresh_pix, pending_base) = match self.tile(&base_job) {
+                    Some(b) => (b, None, None),
                     None => {
                         let Some(pix) = motor::sync::guard(|| render::render_tile(&list, &page, z, 0, 0, w, h)) else {
                             return fail();
                         };
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
-                        self.insert_tile(base_job, bmp.clone(), bytes, now);
-                        (bmp, Some(pix))
+                        (bmp.clone(), Some(pix), Some((base_job, bmp, bytes)))
                     }
                 };
                 if matches!(job, Job::PreviewBase(..)) {
+                    if let Some((bj, bb, bbytes)) = pending_base {
+                        self.insert_tile(bj, bb, bbytes, now);
+                    }
                     return;
                 }
                 let annots = self.annot_list(page_idx, gen).filter(|a| !a.items.is_empty());
                 let Some(annots) = annots else {
-                    self.insert_tile(job, base, 0, now);
+                    self.insert_tile_pair(pending_base, job, base, 0, now);
                     return;
                 };
                 let Some(pix) = motor::sync::guard(|| {
@@ -607,7 +625,7 @@ impl Shared {
                 };
                 let bmp = Arc::new(to_bitmap(&pix, z));
                 let bytes = bmp.px.len() * 4;
-                self.insert_tile(job, bmp, bytes, now);
+                self.insert_tile_pair(pending_base, job, bmp, bytes, now);
             }
             Job::Tile(k) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
@@ -621,23 +639,23 @@ impl Shared {
             Job::Composite(k, _) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
                 // El dibujo de la hoja: guardado de antes (lo normal al anotar)
-                // o se pinta ahora (reaprovechando el Pixmap si hace falta).
-                let (base, fresh_pix) = match self.tile(&Job::Tile(k)) {
-                    Some(b) => (b, None),
+                // o se pinta ahora (guardándose atómicamente junto al compuesto
+                // para no exponer jamás el mosaico sin subrayados).
+                let (base, fresh_pix, pending_base) = match self.tile(&Job::Tile(k)) {
+                    Some(b) => (b, None, None),
                     None => {
                         let Some(pix) = motor::sync::guard(|| render::render_tile(&list, &page, z, x, y, w, h)) else {
                             return fail();
                         };
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
-                        self.insert_tile(Job::Tile(k), bmp.clone(), bytes, now);
-                        (bmp, Some(pix))
+                        (bmp.clone(), Some(pix), Some((Job::Tile(k), bmp, bytes)))
                     }
                 };
                 let Some(annots) = self.annot_list(page_idx, gen) else { return };
                 if annots.items.is_empty() {
                     // Sin anotaciones: el mismo mosaico (no ocupa más memoria).
-                    self.insert_tile(job, base, 0, now);
+                    self.insert_tile_pair(pending_base, job, base, 0, now);
                     return;
                 }
                 let Some(pix) = motor::sync::guard(|| {
@@ -649,7 +667,7 @@ impl Shared {
                 };
                 let bmp = Arc::new(to_bitmap(&pix, z));
                 let bytes = bmp.px.len() * 4;
-                self.insert_tile(job, bmp, bytes, now);
+                self.insert_tile_pair(pending_base, job, bmp, bytes, now);
             }
         }
     }

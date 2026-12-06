@@ -240,3 +240,130 @@ fn zoom_continuo_y_reajuste_sin_parpadeo_blanco() {
     drop(v);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zoom_sobre_zona_subrayada_nunca_oculta_el_subrayado() {
+    // Hoja blanca con un subrayado amarillo grueso en el centro: al hacer zoom
+    // acercando, subrayar de nuevo y volver al zoom anterior, el subrayado no
+    // puede desaparecer en ningún fotograma intermedio mientras trabajan los hilos.
+    let content = b"";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Contents 4 0 R >>".to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+            &content[..],
+            b"\nendstream",
+        ]
+        .concat(),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        bytes.extend_from_slice(o);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let x = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+    for o in offs {
+        bytes.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes(),
+    );
+
+    let dir = std::env::temp_dir().join(format!("motorpdf-zoom-hl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("subrayado.pdf");
+    std::fs::write(&orig, bytes).unwrap();
+
+    let mut v = open(&orig);
+    v.fit_width();
+    let _ = frame(&mut v);
+
+    // Subrayado grueso horizontal cruzando todo el centro de la hoja.
+    v.add_pen_stroke(0, &[Pt::new(20.0, 180.0), Pt::new(280.0, 180.0)], 40.0, [1.0, 0.9, 0.16], true)
+        .unwrap();
+    let _ = frame(&mut v);
+
+    let mut fb = vec![0u32; (W * H) as usize];
+    let comprobar_subrayado_visible = |v: &Viewer, fb: &[u32], paso: &str| {
+        let Some((sx, sy)) = v.page_to_screen(0, Pt::new(150.0, 180.0)) else {
+            return;
+        };
+        let (ix, iy) = (sx.round() as isize, sy.round() as isize);
+        if ix < 0 || iy < 0 || ix >= W as isize || iy >= H as isize {
+            return;
+        }
+        let px = fb[iy as usize * W as usize + ix as usize];
+        let r = (px >> 16) & 0xFF;
+        let g = (px >> 8) & 0xFF;
+        let b = px & 0xFF;
+        assert!(
+            r > 200 && g > 180 && b < 150,
+            "{paso}: el subrayado desapareció (px=0x{px:06X} en ({ix},{iy}))"
+        );
+    };
+
+    // 1. Acercar con pellizco sobre el centro del subrayado y muestrear cada fotograma
+    //    mientras los hilos componen los mosaicos del nuevo zoom.
+    let (cx, cy) = v.page_to_screen(0, Pt::new(150.0, 180.0)).unwrap();
+    v.set_pinching(true);
+    for k in 0..6 {
+        v.zoom_at(1.15, cx, cy);
+        v.render(&mut fb, W, H);
+        comprobar_subrayado_visible(&v, &fb, &format!("acercar {k}"));
+    }
+    v.set_pinching(false);
+    std::thread::sleep(Duration::from_millis(75));
+    let t0 = Instant::now();
+    loop {
+        let again = v.render(&mut fb, W, H);
+        comprobar_subrayado_visible(&v, &fb, "asentar acercar");
+        if again.is_none() && v.sharp() && v.idle() {
+            break;
+        }
+        assert!(t0.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 2. Añadir un segundo subrayado a este zoom y volver al zoom anterior (donde
+    //    aún existen mosaicos viejos sin este segundo subrayado).
+    v.add_pen_stroke(0, &[Pt::new(20.0, 180.0), Pt::new(280.0, 180.0)], 40.0, [0.2, 0.9, 0.3], true)
+        .unwrap();
+    v.render(&mut fb, W, H);
+
+    let (cx2, cy2) = v.page_to_screen(0, Pt::new(150.0, 180.0)).unwrap();
+    v.set_pinching(true);
+    for k in 0..6 {
+        v.zoom_at(1.0 / 1.15, cx2, cy2);
+        v.render(&mut fb, W, H);
+        let Some((sx, sy)) = v.page_to_screen(0, Pt::new(150.0, 180.0)) else { continue };
+        let px = fb[sy.round() as usize * W as usize + sx.round() as usize];
+        // Con amarillo + verde multiplicados, el canal azul sigue bajo y rojo bajó mucho (verde).
+        assert_ne!(px, 0xFFFFFF, "alejar {k}: parpadeó a blanco");
+        assert!((px & 0xFF) < 120, "alejar {k}: desaparecieron los subrayados (0x{px:06X})");
+        assert!(((px >> 16) & 0xFF) < 150, "alejar {k}: volvió al subrayado viejo sin el verde (0x{px:06X})");
+    }
+    v.set_pinching(false);
+    std::thread::sleep(Duration::from_millis(75));
+    let t1 = Instant::now();
+    loop {
+        let again = v.render(&mut fb, W, H);
+        let Some((sx, sy)) = v.page_to_screen(0, Pt::new(150.0, 180.0)) else { break };
+        let px = fb[sy.round() as usize * W as usize + sx.round() as usize];
+        assert_ne!(px, 0xFFFFFF, "asentar alejar: parpadeó a blanco");
+        assert!(((px >> 16) & 0xFF) < 150, "asentar alejar: parpadeó al subrayado viejo (0x{px:06X})");
+        if again.is_none() && v.sharp() && v.idle() {
+            break;
+        }
+        assert!(t1.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    drop(v);
+    let _ = std::fs::remove_dir_all(&dir);
+}

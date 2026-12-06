@@ -1427,7 +1427,7 @@ impl Viewer {
                 }
             }
         }
-        if touched.len() <= 16 {
+        if touched.len() <= 48 {
             for key in touched {
                 shared.composite_tile_now(page, key, new_av);
             }
@@ -2454,7 +2454,47 @@ impl Viewer {
                     }
                 }
 
-                // 3. Mosaicos de todos los zooms recientes disponibles (del más lejano al más cercano).
+                // 3. Capas de respaldo en orden estricto de frescura:
+                //    3a) Mosaicos con versión de anotaciones anterior (red de seguridad).
+                //    3b) Mosaicos de zooms recientes que YA tienen la versión actual `av`
+                //        (encima de los desfasados para que ningún subrayado desaparezca
+                //        al volver a un zoom antiguo que aún conservaba la versión previa).
+                let mut any_current_fallback = false;
+                if !plain {
+                    // 3a: respaldo con anotaciones previas (zooms recientes + zoom actual desfasado).
+                    for &p in &fallback_zooms {
+                        let ps = z / p;
+                        let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
+                        let ptiles_x = ptw.div_ceil(TILE);
+                        let ptiles_y = pth.div_ceil(TILE);
+                        let pstep = TILE as f64 * ps;
+                        let ptx0 = ((-sx / pstep).floor().max(0.0)) as u32;
+                        let pty0 = ((-sy / pstep).floor().max(0.0)) as u32;
+                        let ptx1 = (((w as f64 - sx) / pstep).ceil().max(0.0) as u32).min(ptiles_x);
+                        let pty1 = (((h as f64 - sy) / pstep).ceil().max(0.0) as u32).min(ptiles_y);
+                        for ty in pty0..pty1 {
+                            let oy = sy + ty as f64 * pstep;
+                            let oy_end = if ty + 1 < ptiles_y { sy + (ty + 1) as f64 * pstep } else { sy + sh };
+                            for tx in ptx0..ptx1 {
+                                let key = TileKey::new(i, gen, p, tx, ty);
+                                if let Some(b) = shared.best_composite_fallback(key, av, old) {
+                                    let ox = sx + tx as f64 * pstep;
+                                    let ox_end = if tx + 1 < ptiles_x { sx + (tx + 1) as f64 * pstep } else { sx + sw };
+                                    blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, ps);
+                                }
+                            }
+                        }
+                    }
+                    for &(ox, oy, ox_end, oy_end, ref bmp, _, key) in &cur_tiles {
+                        if bmp.is_none() {
+                            if let Some(b) = shared.best_composite_fallback(key, av, old) {
+                                blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
+                            }
+                        }
+                    }
+                }
+
+                // 3b: mosaicos de zooms recientes con la versión EXACTA `av` (o `Tile` si `plain`).
                 for &p in &fallback_zooms {
                     let ps = z / p;
                     let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
@@ -2472,13 +2512,14 @@ impl Viewer {
                             let key = TileKey::new(i, gen, p, tx, ty);
                             let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
                             let bmp = shared.tile(&job).or_else(|| {
-                                if !plain {
-                                    shared.best_tile_fallback(key, av, old)
-                                } else {
+                                if plain {
                                     old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, p, tx, ty))))
+                                } else {
+                                    None
                                 }
                             });
                             if let Some(b) = bmp {
+                                any_current_fallback = true;
                                 let ox = sx + tx as f64 * pstep;
                                 let ox_end = if tx + 1 < ptiles_x { sx + (tx + 1) as f64 * pstep } else { sx + sw };
                                 blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, ps);
@@ -2486,19 +2527,17 @@ impl Viewer {
                         }
                     }
                 }
+                let _ = any_current_fallback;
 
-                // 4. Mosaicos del zoom actual (o respaldo si aún no han llegado).
+                // 4. Mosaicos nítidos del zoom actual (solo exactos; si faltan, se piden al terminar el zoom).
                 for (ox, oy, ox_end, oy_end, bmp, job, key) in cur_tiles.drain(..) {
                     match bmp {
                         Some(b) => blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s),
                         None => {
-                            let stale = if !plain {
-                                shared.best_tile_fallback(key, av, old)
-                            } else {
-                                old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty))))
-                            };
-                            if let Some(b) = stale {
-                                blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
+                            if plain {
+                                if let Some(b) = old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty)))) {
+                                    blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
+                                }
                             }
                             if !zooming {
                                 let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
