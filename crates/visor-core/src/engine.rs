@@ -133,7 +133,14 @@ impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
         self.map.contains_key(k)
     }
 
-    fn insert(&mut self, k: K, val: Arc<T>, bytes: usize, now: u64) {
+    fn insert_with_priority(
+        &mut self,
+        k: K,
+        val: Arc<T>,
+        bytes: usize,
+        now: u64,
+        keep_last: impl Fn(&K) -> bool,
+    ) {
         if let Some(old) = self.map.insert(
             k,
             Entry {
@@ -146,10 +153,15 @@ impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
         }
         self.bytes += bytes;
         if self.bytes > self.budget {
-            // Expulsa lo menos usado, sin tocar lo del fotograma actual.
-            let mut v: Vec<(u64, K)> = self.map.iter().map(|(k, e)| (e.used, *k)).collect();
-            v.sort_unstable_by_key(|x| x.0);
-            for (used, k) in v {
+            // Expulsa primero lo menos usado que no esté protegido (p. ej. mosaicos viejos
+            // antes que vistas previas), sin tocar nunca lo usado en el fotograma actual.
+            let mut v: Vec<(bool, u64, K)> = self
+                .map
+                .iter()
+                .map(|(k, e)| (keep_last(k), e.used, *k))
+                .collect();
+            v.sort_unstable_by_key(|x| (x.0, x.1));
+            for (_, used, k) in v {
                 if self.bytes <= self.budget * 3 / 4 || used >= now {
                     break;
                 }
@@ -158,6 +170,10 @@ impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
                 }
             }
         }
+    }
+
+    fn insert(&mut self, k: K, val: Arc<T>, bytes: usize, now: u64) {
+        self.insert_with_priority(k, val, bytes, now, |_| false);
     }
 }
 
@@ -369,10 +385,18 @@ impl Shared {
         None
     }
 
+    /// Inserta un mosaico en la caché protegiendo las vistas previas (`Preview` /
+    /// `PreviewBase`) frente a la expulsión por mosaicos de alto zoom.
+    fn insert_tile(&self, j: Job, bmp: Arc<Bitmap>, bytes: usize, now: u64) {
+        self.tiles.lk().insert_with_priority(j, bmp, bytes, now, |k| {
+            matches!(k, Job::Preview(..) | Job::PreviewBase(..))
+        });
+    }
+
     /// Reutiliza en `j` un mosaico inalterado sin copiar píxeles ni consumir cuota extra.
     pub fn alias_tile(&self, j: Job, bmp: Arc<Bitmap>) {
         let now = self.frame.load(Ordering::Relaxed);
-        self.tiles.lk().insert(j, bmp, 0, now);
+        self.insert_tile(j, bmp, 0, now);
     }
 
     /// Compone un único mosaico con las anotaciones actuales de forma síncrona
@@ -393,7 +417,7 @@ impl Shared {
         };
         let job = Job::Composite(k, av);
         if annots.items.is_empty() {
-            self.tiles.lk().insert(job, base, 0, now);
+            self.insert_tile(job, base, 0, now);
             return true;
         }
         let Some(pix) = motor::sync::guard(|| {
@@ -405,12 +429,29 @@ impl Shared {
         };
         let bmp = Arc::new(to_bitmap(&pix, z));
         let bytes = bmp.px.len() * 4;
-        self.tiles.lk().insert(job, bmp, bytes, now);
+        self.insert_tile(job, bmp, bytes, now);
         true
     }
 
     pub fn has_tile(&self, j: &Job) -> bool {
         self.tiles.lk().contains(j)
+    }
+
+    /// Comprueba si `j` está en caché y lo marca como usado en este fotograma
+    /// (junto a su base si es una vista previa o mosaico compuesto).
+    pub fn touch_tile(&self, j: &Job) -> bool {
+        let now = self.frame.load(Ordering::Relaxed);
+        let mut tiles = self.tiles.lk();
+        if !tiles.contains(j) {
+            return false;
+        }
+        tiles.touch(j, now);
+        match *j {
+            Job::Composite(k, _) => tiles.touch(&Job::Tile(k), now),
+            Job::Preview(p, g, _) => tiles.touch(&Job::PreviewBase(p, g), now),
+            _ => {}
+        }
+        true
     }
 
     pub fn has_list(&self, page: usize) -> bool {
@@ -545,7 +586,7 @@ impl Shared {
                         };
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
-                        self.tiles.lk().insert(base_job, bmp.clone(), bytes, now);
+                        self.insert_tile(base_job, bmp.clone(), bytes, now);
                         (bmp, Some(pix))
                     }
                 };
@@ -554,7 +595,7 @@ impl Shared {
                 }
                 let annots = self.annot_list(page_idx, gen).filter(|a| !a.items.is_empty());
                 let Some(annots) = annots else {
-                    self.tiles.lk().insert(job, base, 0, now);
+                    self.insert_tile(job, base, 0, now);
                     return;
                 };
                 let Some(pix) = motor::sync::guard(|| {
@@ -566,7 +607,7 @@ impl Shared {
                 };
                 let bmp = Arc::new(to_bitmap(&pix, z));
                 let bytes = bmp.px.len() * 4;
-                self.tiles.lk().insert(job, bmp, bytes, now);
+                self.insert_tile(job, bmp, bytes, now);
             }
             Job::Tile(k) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
@@ -575,7 +616,7 @@ impl Shared {
                 };
                 let bmp = Arc::new(to_bitmap(&pix, z));
                 let bytes = bmp.px.len() * 4;
-                self.tiles.lk().insert(job, bmp, bytes, now);
+                self.insert_tile(job, bmp, bytes, now);
             }
             Job::Composite(k, _) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
@@ -589,14 +630,14 @@ impl Shared {
                         };
                         let bmp = Arc::new(to_bitmap(&pix, z));
                         let bytes = bmp.px.len() * 4;
-                        self.tiles.lk().insert(Job::Tile(k), bmp.clone(), bytes, now);
+                        self.insert_tile(Job::Tile(k), bmp.clone(), bytes, now);
                         (bmp, Some(pix))
                     }
                 };
                 let Some(annots) = self.annot_list(page_idx, gen) else { return };
                 if annots.items.is_empty() {
                     // Sin anotaciones: el mismo mosaico (no ocupa más memoria).
-                    self.tiles.lk().insert(job, base, 0, now);
+                    self.insert_tile(job, base, 0, now);
                     return;
                 }
                 let Some(pix) = motor::sync::guard(|| {
@@ -608,7 +649,7 @@ impl Shared {
                 };
                 let bmp = Arc::new(to_bitmap(&pix, z));
                 let bytes = bmp.px.len() * 4;
-                self.tiles.lk().insert(job, bmp, bytes, now);
+                self.insert_tile(job, bmp, bytes, now);
             }
         }
     }

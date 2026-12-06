@@ -139,3 +139,104 @@ fn subrayar_sin_parpadeo_blanco_al_instante() {
     drop(v);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zoom_continuo_y_reajuste_sin_parpadeo_blanco() {
+    // Hoja entera pintada de azul (0 píxeles blancos reales): cualquier hueco o
+    // costura al hacer zoom aparecería inmediatamente como 0xFFFFFF.
+    let content = b"0.2 0.35 0.65 rg 0 0 300 360 re f";
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 360] /Contents 4 0 R >>".to_vec(),
+        [
+            format!("<< /Length {} >>\nstream\n", content.len()).as_bytes(),
+            &content[..],
+            b"\nendstream",
+        ]
+        .concat(),
+    ];
+    let mut bytes = b"%PDF-1.7\n".to_vec();
+    let mut offs = Vec::new();
+    for (i, o) in objs.iter().enumerate() {
+        offs.push(bytes.len());
+        bytes.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        bytes.extend_from_slice(o);
+        bytes.extend_from_slice(b"\nendobj\n");
+    }
+    let x = bytes.len();
+    bytes.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f\r\n", objs.len() + 1).as_bytes());
+    for o in offs {
+        bytes.extend_from_slice(format!("{o:010} 00000 n\r\n").as_bytes());
+    }
+    bytes.extend_from_slice(
+        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{x}\n%%EOF\n", objs.len() + 1).as_bytes(),
+    );
+
+    let dir = std::env::temp_dir().join(format!("motorpdf-zoom-smooth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let orig = dir.join("azul.pdf");
+    std::fs::write(&orig, bytes).unwrap();
+
+    let mut v = open(&orig);
+    v.fit_width();
+    let _ = frame(&mut v);
+
+    let mut fb = vec![0u32; (W * H) as usize];
+    let comprobar_sin_blancos = |fb: &[u32], paso: &str| {
+        // Comprobamos la zona central de la hoja (lejos del borde de 1 px).
+        let mut blancos = 0usize;
+        for y in 60..(H as usize - 60) {
+            for x in 60..(W as usize - 60) {
+                if fb[y * W as usize + x] == 0xFFFFFF {
+                    blancos += 1;
+                }
+            }
+        }
+        assert_eq!(blancos, 0, "{paso}: aparecieron {blancos} píxeles blancos al hacer zoom");
+    };
+
+    // Pellizco 1 (acercar).
+    v.set_pinching(true);
+    for k in 0..8 {
+        v.zoom_at(1.12, W as f64 * 0.5, H as f64 * 0.5);
+        v.render(&mut fb, W, H);
+        comprobar_sin_blancos(&fb, &format!("pellizco 1 paso {k}"));
+    }
+    v.set_pinching(false);
+    // Esperar a que asiente y disparar un segundo pellizco inmediato antes de terminar mosaicos.
+    std::thread::sleep(Duration::from_millis(75));
+    v.render(&mut fb, W, H);
+    comprobar_sin_blancos(&fb, "asentamiento 1");
+
+    // Pellizco 2 encadenado (acercar más sin perder el zoom base en recent_zooms).
+    v.set_pinching(true);
+    for k in 0..6 {
+        v.zoom_at(1.14, W as f64 * 0.5, H as f64 * 0.5);
+        v.render(&mut fb, W, H);
+        comprobar_sin_blancos(&fb, &format!("pellizco 2 paso {k}"));
+    }
+    v.set_pinching(false);
+    std::thread::sleep(Duration::from_millis(75));
+    v.render(&mut fb, W, H);
+    comprobar_sin_blancos(&fb, "asentamiento 2");
+
+    // Pellizco 3 (alejar rápido de golpe).
+    v.set_pinching(true);
+    for k in 0..8 {
+        v.zoom_at(0.84, W as f64 * 0.5, H as f64 * 0.5);
+        v.render(&mut fb, W, H);
+        comprobar_sin_blancos(&fb, &format!("alejar paso {k}"));
+    }
+    v.set_pinching(false);
+    std::thread::sleep(Duration::from_millis(75));
+    v.render(&mut fb, W, H);
+    comprobar_sin_blancos(&fb, "asentamiento 3");
+
+    // Al esperar a que termine, queda nítido sin ningún píxel blanco.
+    let fin = frame(&mut v);
+    comprobar_sin_blancos(&fin, "final nítido");
+
+    drop(v);
+    let _ = std::fs::remove_dir_all(&dir);
+}

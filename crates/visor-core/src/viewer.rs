@@ -26,8 +26,12 @@ use crate::text::{Search, Selection, TextCache};
 use motor::render::geom::Pt;
 use std::sync::atomic::AtomicU64;
 
-/// Tiempo sin cambios de zoom tras el que se piden mosaicos nítidos.
+/// Tiempo sin cambios de zoom tras el que se piden mosaicos nítidos (rueda/teclado).
 const SETTLE: Duration = Duration::from_millis(140);
+/// Tiempo tras soltar un pellizco táctil antes de pedir los mosaicos nítidos.
+const SETTLE_PINCH: Duration = Duration::from_millis(55);
+/// Máximo de niveles de zoom recientes conservados como respaldo durante el zoom.
+const MAX_RECENT_ZOOMS: usize = 6;
 pub const MIN_ZOOM: f64 = 0.02;
 pub const MAX_ZOOM: f64 = 64.0;
 
@@ -42,9 +46,14 @@ pub struct Viewer {
     zoom: f64,
     /// Zoom al que se piden los mosaicos (el último "quieto").
     settled: f64,
-    /// Zoom asentado anterior: sus mosaicos sirven de respaldo.
-    prev_settled: Option<f64>,
+    /// Niveles de zoom asentados recientes: sus mosaicos sirven de respaldo
+    /// en capas para que nunca haya parpadeos en blanco al hacer zoom seguido.
+    recent_zooms: Vec<f64>,
     zoom_changed: Option<Instant>,
+    /// Hay un pellizco activo con dos dedos: no asentar hasta soltar.
+    pinching: bool,
+    /// El último cambio de zoom vino de un pellizco que acaba de soltarse.
+    after_pinch: bool,
     /// Esquina superior izquierda de la vista, en puntos del documento.
     x: f64,
     y: f64,
@@ -249,8 +258,10 @@ impl Viewer {
             sizes_rx: Some(rx),
             zoom: 1.0,
             settled: 1.0,
-            prev_settled: None,
+            recent_zooms: Vec::with_capacity(MAX_RECENT_ZOOMS),
             zoom_changed: None,
+            pinching: false,
+            after_pinch: false,
             x: 0.0,
             y: 0.0,
             w: 1,
@@ -295,7 +306,7 @@ impl Viewer {
 
     /// true si en el último fotograma todo lo visible estaba nítido.
     pub fn sharp(&self) -> bool {
-        self.sharp && self.zoom_changed.is_none()
+        self.sharp && !self.pinching && self.zoom_changed.is_none()
     }
 
     /// Capas del documento con su visibilidad actual.
@@ -2144,12 +2155,45 @@ impl Viewer {
         self.clamp();
     }
 
+    fn record_recent_zoom(&mut self, z: f64) {
+        if !z.is_finite() || z <= 0.0 {
+            return;
+        }
+        self.recent_zooms.retain(|&p| (p / z - 1.0).abs() >= 0.015);
+        self.recent_zooms.insert(0, z);
+        if self.recent_zooms.len() > MAX_RECENT_ZOOMS {
+            self.recent_zooms.truncate(MAX_RECENT_ZOOMS);
+        }
+    }
+
     fn set_zoom_now(&mut self, z: f64) {
         let z = z.clamp(MIN_ZOOM, MAX_ZOOM);
+        let old = self.settled;
+        if (old - z).abs() > 1e-9 {
+            self.record_recent_zoom(old);
+        }
         self.zoom = z;
-        self.prev_settled = Some(self.settled);
         self.settled = z;
         self.zoom_changed = None;
+        self.after_pinch = false;
+    }
+
+    /// Indica si hay un gesto táctil de pellizco en curso (2+ dedos apoyados):
+    /// mientras dure, se escalan los mosaicos en caché sin re-teselar a mitad.
+    pub fn set_pinching(&mut self, active: bool) {
+        if self.pinching == active {
+            return;
+        }
+        self.pinching = active;
+        if active {
+            self.after_pinch = false;
+            if (self.settled - self.zoom).abs() > 1e-9 {
+                self.zoom_changed = Some(Instant::now());
+            }
+        } else if (self.settled - self.zoom).abs() > 1e-9 {
+            self.after_pinch = true;
+            self.zoom_changed = Some(Instant::now());
+        }
     }
 
     /// Desplaza la vista en píxeles de pantalla.
@@ -2171,6 +2215,7 @@ impl Viewer {
         self.zoom = nz;
         self.x = dx - px / nz;
         self.y = dy - py / nz;
+        self.after_pinch = false;
         self.zoom_changed = Some(Instant::now());
         self.clamp();
     }
@@ -2248,17 +2293,23 @@ impl Viewer {
 
         // ¿Se ha quedado quieto el zoom?
         let mut wake = None;
-        if let Some(t) = self.zoom_changed {
-            if t.elapsed() >= SETTLE {
+        if self.pinching {
+            // Mientras los dedos pellizcan no asentamos: escalamos lo que ya hay sin parones.
+        } else if let Some(t) = self.zoom_changed {
+            let delay = if self.after_pinch { SETTLE_PINCH } else { SETTLE };
+            if t.elapsed() >= delay {
                 if (self.settled - self.zoom).abs() > 1e-9 {
-                    self.prev_settled = Some(self.settled);
+                    let old_z = self.settled;
+                    self.record_recent_zoom(old_z);
                     self.settled = self.zoom;
                 }
                 self.zoom_changed = None;
+                self.after_pinch = false;
             } else {
-                wake = Some(t + SETTLE);
+                wake = Some(t + delay);
             }
         }
+        let zooming = self.pinching || self.zoom_changed.is_some();
 
         let gen = shared.gen();
         let old = self.old_gen;
@@ -2302,7 +2353,21 @@ impl Viewer {
                 fill_bg(fb, &mut bg_filled);
             }
 
-            let mut cur_tiles: Vec<(f64, f64, Option<Arc<Bitmap>>, Job, TileKey)> = Vec::with_capacity(64);
+            // Niveles de zoom recientes ordenados del más lejano al más cercano a `z`
+            // (los más parecidos al zoom actual se pintan encima de los más lejanos).
+            let mut fallback_zooms: Vec<f64> = self
+                .recent_zooms
+                .iter()
+                .copied()
+                .filter(|&p| (p - self.settled).abs() > 1e-9 && (0.1..=12.0).contains(&(z / p)))
+                .collect();
+            fallback_zooms.sort_by(|&a, &b| {
+                let da = (z / a).ln().abs();
+                let db = (z / b).ln().abs();
+                db.partial_cmp(&da).unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let mut cur_tiles: Vec<(f64, f64, f64, f64, Option<Arc<Bitmap>>, Job, TileKey)> = Vec::with_capacity(64);
             for i in first..=last {
                 let (px, py, pw, ph) = self.layout.rect(i);
                 let sx = (px - self.x) * z;
@@ -2326,42 +2391,47 @@ impl Viewer {
                 let lz = self.settled;
                 let s = z / lz;
                 let (tw, th) = (((pw * lz).ceil() as u32).max(1), ((ph * lz).ceil() as u32).max(1));
+                let tiles_x = tw.div_ceil(TILE);
+                let tiles_y = th.div_ceil(TILE);
                 let step = TILE as f64 * s;
                 let tx0 = ((-sx / step).floor().max(0.0)) as u32;
                 let ty0 = ((-sy / step).floor().max(0.0)) as u32;
-                let tx1 = (((w as f64 - sx) / step).ceil().max(0.0) as u32).min(tw.div_ceil(TILE));
-                let ty1 = (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(th.div_ceil(TILE));
+                let tx1 = (((w as f64 - sx) / step).ceil().max(0.0) as u32).min(tiles_x);
+                let ty1 = (((h as f64 - sy) / step).ceil().max(0.0) as u32).min(tiles_y);
 
                 cur_tiles.clear();
                 let mut all_sharp = tx0 < tx1 && ty0 < ty1;
                 for ty in ty0..ty1 {
+                    let oy = sy + ty as f64 * step;
+                    let oy_end = if ty + 1 < tiles_y { sy + (ty + 1) as f64 * step } else { sy + sh };
                     for tx in tx0..tx1 {
                         let key = TileKey::new(i, gen, lz, tx, ty);
                         let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
                         let ox = sx + tx as f64 * step;
-                        let oy = sy + ty as f64 * step;
+                        let ox_end = if tx + 1 < tiles_x { sx + (tx + 1) as f64 * step } else { sx + sw };
                         let bmp = shared.tile(&job);
                         if bmp.is_none() {
                             all_sharp = false;
                         }
-                        cur_tiles.push((ox, oy, bmp, job, key));
+                        cur_tiles.push((ox, oy, ox_end, oy_end, bmp, job, key));
                     }
                 }
 
                 // Si todos los mosaicos visibles están listos, evitamos sobrepintar
-                // la hoja blanca, la vista previa escalada y el zoom anterior.
+                // la hoja blanca, la vista previa escalada y los zooms anteriores.
                 if all_sharp {
                     if !single_full_cover {
                         // Borde de 1 px alrededor de la hoja + margen de 1 px blanco
                         // por si sx/sy cae en posición fraccionaria.
                         draw_page_frame(fb, stride, fw, fh, sx, sy, sw, sh);
                     }
-                    for (ox, oy, bmp, _, _) in cur_tiles.drain(..) {
+                    for (ox, oy, ox_end, oy_end, bmp, _, _) in cur_tiles.drain(..) {
                         if let Some(b) = bmp {
-                            blit(fb, stride, fw, fh, &b, ox, oy, s);
+                            blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
                         }
                     }
-                    if !shared.has_tile(&pj) {
+                    // Mantener caliente la vista previa en la LRU para que nunca se expulse al hacer zoom.
+                    if !shared.touch_tile(&pj) {
                         want_preview.push(pj);
                     }
                     continue;
@@ -2373,43 +2443,54 @@ impl Viewer {
                 }
                 fill_rect(fb, stride, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
 
-                // 2. Vista previa.
+                // 2. Vista previa (red de seguridad completa de la hoja entera).
                 match shared.tile(&pj) {
-                    Some(b) => blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom),
+                    Some(b) => blit_span(fb, stride, fw, fh, &b, sx, sy, sx + sw, sy + sh, z / b.zoom),
                     None => {
                         if let Some(b) = shared.best_preview_fallback(i, gen, av, old) {
-                            blit(fb, stride, fw, fh, &b, sx, sy, z / b.zoom);
+                            blit_span(fb, stride, fw, fh, &b, sx, sy, sx + sw, sy + sh, z / b.zoom);
                         }
                         want_preview.push(pj);
                     }
                 }
 
-                // 3. Mosaicos del zoom anterior como respaldo.
-                if let Some(p) = self.prev_settled {
+                // 3. Mosaicos de todos los zooms recientes disponibles (del más lejano al más cercano).
+                for &p in &fallback_zooms {
                     let ps = z / p;
-                    if (p - self.settled).abs() > 1e-9 && (0.25..=4.0).contains(&ps) {
-                        let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
-                        let pstep = TILE as f64 * ps;
-                        let ptx0 = ((-sx / pstep).floor().max(0.0)) as u32;
-                        let pty0 = ((-sy / pstep).floor().max(0.0)) as u32;
-                        let ptx1 = (((w as f64 - sx) / pstep).ceil().max(0.0) as u32).min(ptw.div_ceil(TILE));
-                        let pty1 = (((h as f64 - sy) / pstep).ceil().max(0.0) as u32).min(pth.div_ceil(TILE));
-                        for ty in pty0..pty1 {
-                            for tx in ptx0..ptx1 {
-                                let key = TileKey::new(i, gen, p, tx, ty);
-                                let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
-                                if let Some(b) = shared.tile(&job) {
-                                    blit(fb, stride, fw, fh, &b, sx + tx as f64 * pstep, sy + ty as f64 * pstep, ps);
+                    let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
+                    let ptiles_x = ptw.div_ceil(TILE);
+                    let ptiles_y = pth.div_ceil(TILE);
+                    let pstep = TILE as f64 * ps;
+                    let ptx0 = ((-sx / pstep).floor().max(0.0)) as u32;
+                    let pty0 = ((-sy / pstep).floor().max(0.0)) as u32;
+                    let ptx1 = (((w as f64 - sx) / pstep).ceil().max(0.0) as u32).min(ptiles_x);
+                    let pty1 = (((h as f64 - sy) / pstep).ceil().max(0.0) as u32).min(ptiles_y);
+                    for ty in pty0..pty1 {
+                        let oy = sy + ty as f64 * pstep;
+                        let oy_end = if ty + 1 < ptiles_y { sy + (ty + 1) as f64 * pstep } else { sy + sh };
+                        for tx in ptx0..ptx1 {
+                            let key = TileKey::new(i, gen, p, tx, ty);
+                            let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
+                            let bmp = shared.tile(&job).or_else(|| {
+                                if !plain {
+                                    shared.best_tile_fallback(key, av, old)
+                                } else {
+                                    old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, p, tx, ty))))
                                 }
+                            });
+                            if let Some(b) = bmp {
+                                let ox = sx + tx as f64 * pstep;
+                                let ox_end = if tx + 1 < ptiles_x { sx + (tx + 1) as f64 * pstep } else { sx + sw };
+                                blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, ps);
                             }
                         }
                     }
                 }
 
                 // 4. Mosaicos del zoom actual (o respaldo si aún no han llegado).
-                for (ox, oy, bmp, job, key) in cur_tiles.drain(..) {
+                for (ox, oy, ox_end, oy_end, bmp, job, key) in cur_tiles.drain(..) {
                     match bmp {
-                        Some(b) => blit(fb, stride, fw, fh, &b, ox, oy, s),
+                        Some(b) => blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s),
                         None => {
                             let stale = if !plain {
                                 shared.best_tile_fallback(key, av, old)
@@ -2417,18 +2498,22 @@ impl Viewer {
                                 old.and_then(|g| shared.tile(&Job::Tile(TileKey::new(i, g, lz, key.tx, key.ty))))
                             };
                             if let Some(b) = stale {
-                                blit(fb, stride, fw, fh, &b, ox, oy, s);
+                                blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
                             }
-                            let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
-                            want_tiles.push((d, job));
+                            if !zooming {
+                                let d = (ox + step / 2.0 - cx).hypot(oy + step / 2.0 - cy);
+                                want_tiles.push((d, job));
+                            }
                         }
                     }
                 }
             }
 
             // Texto de las páginas visibles (para seleccionar), en segundo plano.
-            for i in first..=last.min(first + 3) {
-                self.texts.prefetch(&shared, i, self.notify.clone());
+            if !zooming {
+                for i in first..=last.min(first + 3) {
+                    self.texts.prefetch(&shared, i, self.notify.clone());
+                }
             }
             self.draw_fields(fb, stride, fw, fh, first, last);
             self.draw_text_overlays(fb, stride, fw, fh, first, last);
@@ -2436,7 +2521,7 @@ impl Viewer {
             // Cola: vistas previas visibles, mosaicos por cercanía al centro y,
             // con menos prioridad, interpretar las páginas vecinas.
             want_tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-            let visible_done = want_preview.is_empty() && want_tiles.is_empty();
+            let visible_done = !zooming && want_preview.is_empty() && want_tiles.is_empty();
             self.sharp = visible_done;
             if visible_done {
                 self.old_gen = None;
@@ -2573,15 +2658,46 @@ fn fill_rect(fb: &mut [u32], stride: usize, fw: usize, fh: usize, x: f64, y: f64
 }
 
 /// Vuelca `b` en (ox, oy) escalado por `s` (vecino más cercano; copia directa a escala 1).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn blit(fb: &mut [u32], stride: usize, fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64, s: f64) {
+    blit_span(
+        fb,
+        stride,
+        fw,
+        fh,
+        b,
+        ox,
+        oy,
+        ox + b.w as f64 * s,
+        oy + b.h as f64 * s,
+        s,
+    );
+}
+
+/// Igual que `blit`, pero recibe los bordes finales exactos `(ox_end, oy_end)`
+/// compartidos con el mosaico vecino para eliminar cualquier costura de 1 px por
+/// redondeo flotante durante el zoom.
+#[allow(clippy::too_many_arguments)]
+fn blit_span(
+    fb: &mut [u32],
+    stride: usize,
+    fw: usize,
+    fh: usize,
+    b: &Arc<Bitmap>,
+    ox: f64,
+    oy: f64,
+    ox_end: f64,
+    oy_end: f64,
+    s: f64,
+) {
     let (bw, bh) = (b.w as usize, b.h as usize);
-    // Solo los píxeles cuyo centro cae dentro del mosaico: así dos mosaicos
-    // vecinos en posición fraccionaria no se pisan ni repiten una columna.
+    // Solo los píxeles cuyo centro cae dentro del mosaico: al usar los mismos
+    // `ox_end`/`oy_end` que el inicio del vecino, `x1 == x0_next` siempre.
     let x0 = (ox - 0.5).ceil().max(0.0) as usize;
     let y0 = (oy - 0.5).ceil().max(0.0) as usize;
-    let x1 = (((ox + bw as f64 * s) - 0.5).ceil().max(0.0) as usize).min(fw);
-    let y1 = (((oy + bh as f64 * s) - 0.5).ceil().max(0.0) as usize).min(fh);
+    let x1 = ((ox_end - 0.5).ceil().max(0.0) as usize).min(fw);
+    let y1 = ((oy_end - 0.5).ceil().max(0.0) as usize).min(fh);
     if x0 >= x1 || y0 >= y1 {
         return;
     }

@@ -3848,6 +3848,10 @@ impl Screen {
             }
         };
         let any = !events.is_empty();
+        let pinching = self.gestures.pinching();
+        if let Some(v) = self.viewer.as_mut() {
+            v.set_pinching(pinching);
+        }
         if any {
             self.invalidate_frame();
         }
@@ -3865,6 +3869,9 @@ impl Screen {
         self.pen_until = self.now() + 0.6;
         if self.gestures.active() {
             self.gestures.cancel();
+            if let Some(v) = self.viewer.as_mut() {
+                v.set_pinching(false);
+            }
         }
     }
 
@@ -3906,6 +3913,9 @@ impl Screen {
                 self.live.drawn_pts = 0;
                 self.live.prev_hl_rect = None;
                 self.gestures.cancel();
+                if let Some(v) = self.viewer.as_mut() {
+                    v.set_pinching(false);
+                }
                 self.fling = None;
                 if y < top {
                     let hit = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|b| b.0);

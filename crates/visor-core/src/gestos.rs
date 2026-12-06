@@ -79,6 +79,11 @@ impl Gestures {
         !self.fingers.is_empty()
     }
 
+    /// Hay un gesto de pellizco activo (2 o más dedos sobre la pantalla).
+    pub fn pinching(&self) -> bool {
+        self.fingers.len() >= 2
+    }
+
     fn two(&self) -> Option<(f64, f64, f64)> {
         let (a, b) = (self.fingers.first()?, self.fingers.get(1)?);
         Some(((a.x - b.x).hypot(a.y - b.y), (a.x + b.x) / 2.0, (a.y + b.y) / 2.0))
