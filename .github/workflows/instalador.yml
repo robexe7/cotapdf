@@ -1,9 +1,8 @@
-# Instalador de Cota PDF para Windows (x64 y ARM64 en uno).
+# Publicación de Cota PDF: instalador de Windows (x64 + ARM64) y APK de Android.
 #
-# No se hace en cada cambio (gasta minutos): a mano desde la pestaña
-# Actions («Run workflow») o al etiquetar una versión (git tag v0.2.0 y
-# push de la etiqueta). Con etiqueta, además, deja preparada una versión
-# (borrador) en Releases con el instalador.
+# Se lanza a mano desde la pestaña Actions («Run workflow») o al etiquetar una
+# versión (`git tag v0.2.0` y `git push --tags`). Con etiqueta crea un borrador
+# en GitHub Releases con el instalador de Windows y el APK firmado adjuntos.
 
 name: Instalador
 
@@ -17,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   instalador:
@@ -54,10 +53,86 @@ jobs:
           path: instalador/salida/*.exe
           retention-days: 30
 
-      - name: Versión en borrador (solo con etiqueta)
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+  android:
+    name: APK Android (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Rust estable (Android arm64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Compilar la parte en Rust
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build --release -p movil --lib
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Empaquetar el APK
+        env:
+          ANDROID_VERSION_CODE: ${{ github.run_number }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_B64" ]; then
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/cotapdf-release.p12"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+            trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
+          fi
+          gradle -p android assembleRelease
+          cp android/app/build/outputs/apk/release/app-release.apk CotaPDF.apk
+
+      - name: Guardar el APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: cota-android-release
+          path: CotaPDF.apk
+          retention-days: 30
+
+  publicar:
+    name: Borrador de Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [instalador, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: cota-instalador
+          path: dist/win
+      - uses: actions/download-artifact@v4
+        with:
+          name: cota-android-release
+          path: dist/android
+      - name: Crear borrador en Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" (Get-ChildItem instalador/salida/*.exe).FullName --draft --title "Cota PDF ${{ github.ref_name }}" --notes "Instalador para Windows 10 y 11 (x64 y ARM64)."
+          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/android/CotaPDF.apk \
+            --draft \
+            --title "Cota PDF ${{ github.ref_name }}" \
+            --notes "Instalador para Windows 10 y 11 (x64 y ARM64) y APK para Android (arm64)."

@@ -1,9 +1,6 @@
 # Comprobación automática: en cada cambio subido a GitHub se compila todo y
-# se pasan los tests en un Windows x64 limpio (el PC de la mayoría de los
-# clientes). El ejecutable resultante queda para descargar 14 días.
-#
-# ARM64 (el portátil de desarrollo) se comprueba en local; los equipos de
-# GitHub con Windows ARM no están garantizados en repositorios privados.
+# se pasan los tests en un Windows x64 limpio. El ejecutable resultante queda
+# para descargar 14 días.
 
 name: Comprobar
 
@@ -12,6 +9,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: comprobar-${{ github.ref }}

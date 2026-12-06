@@ -4,6 +4,8 @@ description = "Cota PDF para tablet y móvil (Android; iPad después), sobre el 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [lib]
 # cdylib: la biblioteca que carga Android (el proyecto Gradle de android/ la

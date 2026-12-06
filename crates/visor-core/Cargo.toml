@@ -4,6 +4,8 @@ description = "Núcleo del visor, independiente de la plataforma: maquetación, 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 motor = { path = "../motor" }

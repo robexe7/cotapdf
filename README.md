@@ -1,8 +1,18 @@
 # Cota PDF
 
-Visor y editor de PDF para planos, con motor propio escrito desde cero en
+[![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
+[![Releases](https://img.shields.io/github/v/release/orbiauto/cotapdf?label=Descargas)](https://github.com/orbiauto/cotapdf/releases)
+
+Visor y editor de PDF para planos y apuntes, con motor propio escrito desde cero en
 Rust. Objetivo: abrir PDFs gigantes y planos al instante, hacer zoom sin
-tirones, editar el texto y medir mejor que nadie.
+tirones ni parpadeos, editar el texto, anotar con lápiz y medir mejor que nadie.
+
+Creado por **Robexe** ([@Robexe_](https://x.com/Robexe_)).
+
+## Descargas
+
+Los instaladores de **Windows (x64 y ARM64)** y el **APK firmado para Android**
+se publican en [GitHub Releases](https://github.com/orbiauto/cotapdf/releases).
 
 ## Estructura
 
@@ -104,41 +114,43 @@ usando y de dónde sale; el cursor se engancha al dibujo (□ extremo, ✕ cruce
 ## Tablet y móvil (Android)
 
 La misma base que el escritorio con manejo táctil (`visor-core/src/gestos.rs`):
-un dedo desplaza (y si se suelta rápido sigue deslizando), dos dedos
-pellizcan para el zoom, doble toque acerca ahí y otro vuelve al ancho de
-página. Barra grande arriba: página anterior/siguiente, «Página» y «Ancho».
-Al abrir, la **biblioteca**: «Importar» abre el selector del sistema
-(Archivos, Drive, Descargas; varios a la vez) y copia los PDF a la app; tocar
-uno lo abre, «Quitar» (dos toques) lo borra; «‹ Biblioteca» o Atrás vuelve.
-También llegan con «Abrir con» o «Compartir» desde otras apps.
+un dedo desplaza con inercia, dos dedos pellizcan para hacer zoom sin
+parpadeos (incluso sobre zonas subrayadas) y doble toque alterna entre acercar
+y ajustar al ancho de página. Al abrir aparece la **biblioteca**: «Importar»
+abre el selector del sistema (Archivos, Drive, Descargas; varios PDFs a la vez)
+y copia los documentos a la app; también llegan con «Abrir con» o «Compartir»
+desde otras apps.
 
-**Lápiz (S Pen y lápices activos):** el lápiz pinta y la mano no: con los
-dedos se desplaza y se hace zoom, y mientras el lápiz está cerca de la
-pantalla la palma apoyada no mueve nada. Fila de herramientas: Bolígrafo
-(negro, azul, rojo), **Subrayador** (amarillo, verde, rosa: trazo ancho que se
-mezcla con la página como un fluorescente, el texto se sigue leyendo),
-Borrador (borra el trazo que toca; también con el botón del S Pen) y
-Deshacer. Se guarda en el PDF como tinta estándar (se ve en Acrobat) al
-volver a la biblioteca o salir de la app. En Android se leen los toques
-directamente (Android dice si son de dedo o de lápiz).
-
+- **Lápiz (S Pen y lápices activos):** rechazo de palma real mientras el lápiz
+  está cerca o apoyado; el lápiz escribe y los dedos navegan.
+- **Barra de herramientas flotante y acoplable** (arriba, abajo, izquierda o
+  derecha):
+  - **Bolígrafo** y **Subrayador inteligente** (trazo fluorescente con modo de
+    fusión que se endereza automáticamente al subrayar recto).
+  - **Paleta personalizable:** 5 ranuras de color con selector HSV/HEX y 3
+    grosores rápidos + deslizador continuo.
+  - **Borrador** de trazos (también desde el botón lateral del S Pen),
+    **Cajas de texto (`T`)** con teclado nativo, **Deshacer** y **Rehacer**.
+- **Páginas y búsqueda:** panel lateral de miniaturas con salto rápido,
+  gestión de páginas (añadir página en blanco, duplicar, rotar 90°, reordenar y
+  borrar con doble toque) y **búsqueda de texto completo (`🔍`)** en todo el PDF.
+- **Guardado y exportación:** autoguardado incremental en segundo plano sin
+  congelar la pantalla y botón de **Compartir / Exportar** para devolver el PDF
+  con anotaciones estándar legibles en cualquier visor (Acrobat, MuPDF, etc.).
 - **Cómo está hecho:** casi todo en Rust (`crates/movil`); en `android/`, el
-  proyecto Gradle con una pieza en Java (`MainActivity`) para lo que Android
-  solo permite en Java: el selector de archivos y recibir documentos de
-  otras apps.
-- **APK:** GitHub lo fabrica solo en cada cambio (Actions → «Android»,
-  artefacto `cota-android`: la parte en Rust con cargo-ndk y el APK con
-  Gradle). Va firmado con una clave de pruebas: se instala a mano permitiendo
-  «instalar apps desconocidas» (para actualizar, desinstalar la anterior);
-  para Google Play hará falta la clave de publicación.
+  proyecto Gradle con una capa ligera en Java (`MainActivity`) para el selector
+  de archivos, teclado, compartir y recibir documentos de otras apps.
+- **APK:** GitHub compila y firma automáticamente el APK en cada cambio
+  (Actions → «Android» y en cada Release). Al usar una firma estable de CI, se
+  instala permitiendo «instalar apps desconocidas» y las nuevas versiones se
+  actualizan encima conservando todos tus documentos y anotaciones.
 - **Probar en el escritorio:** `cargo run --release -p movil --example escritorio -- carpeta` (o `plano.pdf`)
   (el ratón hace de dedo, la rueda de pellizco), o
   `cargo run --release -p movil --example captura -- plano.pdf salida.png 1600 1000 2`
   para una imagen sin ventana.
-- **Pendiente:** medir con el dedo o el lápiz (con lupa), lista de medidas,
-  devolver los cambios al documento original (exportar/compartir), iPad.
+- **Pendiente:** medir con el dedo o el lápiz (con lupa), lista de medidas, iPad.
 
-## Instalador (Windows)
+## Instalador (Windows) y Releases
 
 Un solo instalador, `CotaPDF-<versión>-instalador.exe`, para Windows 10 y 11
 de PC normal (x64) y de portátiles ARM (ARM64): copia el ejecutable nativo de
@@ -150,15 +162,18 @@ Desinstalar lo quita todo menos los datos del usuario (`%APPDATA%\MotorPDF`:
 firma y recuperación).
 
 - **En GitHub:** pestaña Actions → «Instalador» → *Run workflow*; o etiquetar
-  una versión (`git tag v0.2.0` y subir la etiqueta), que además deja un
-  borrador en Releases con el instalador. La versión sale de `Cargo.toml`.
+  una versión (`git tag v0.1.0` y subir la etiqueta), que compila en paralelo
+  el **instalador de Windows (x64 + ARM64)** y el **APK firmado de Android**
+  (`CotaPDF.apk`) y los adjunta a un borrador en GitHub Releases. La versión
+  sale de `Cargo.toml`.
 - **En local:** `powershell -ExecutionPolicy Bypass -File instalador\construir.ps1`
   (necesita Inno Setup 6.3+ y los objetivos de Rust x64 y ARM64).
 - **Icono y logo:** el diseño está en `crates/visor/icono.svg` (paredes en C y
   la cota naranja; azul `#1764AC`, naranja `#FF9A32`). `python tools/gen_icono.py`
   genera con esa geometría el `.ico` del programa y las imágenes del instalador.
-- **Pendiente:** firmar el instalador y el programa con un certificado de
-  firma de código; sin él, Windows avisa de «editor desconocido» al instalar.
+- **Pendiente:** firmar el instalador y el programa de Windows con un
+  certificado de firma de código; sin él, Windows avisa de «editor desconocido»
+  al instalar.
 
 ## Robustez
 
@@ -302,3 +317,8 @@ fichero de cero (test `edicion_rapida`).
       fuentes del sistema, guardar PDFs cifrados, panel de comentarios,
       elegir colores y grosores.
 - [ ] **Fase 4:** apps Windows/Mac, después móvil.
+
+## Licencia
+
+Distribuido bajo la licencia **MIT**. Consulta [LICENSE](LICENSE) para más
+detalles. © 2026 Robexe ([@Robexe_](https://x.com/Robexe_)).

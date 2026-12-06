@@ -9,3 +9,13 @@
 /android/app/build/
 /android/app/src/main/jniLibs/
 /android/local.properties
+# Secretos, firmas y artefactos locales
+*.p12
+*.jks
+*.keystore
+*.key
+*.pem
+*.env
+.env.*
+*.apk
+CotaPDF-iconos.zip
