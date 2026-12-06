@@ -3,7 +3,7 @@
 [English](README.md) · **Español**
 
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
-[![Releases](https://img.shields.io/github/v/release/orbiauto/cotapdf?label=Descargas)](https://github.com/orbiauto/cotapdf/releases)
+[![Releases](https://img.shields.io/github/v/release/robexe7/cotapdf?label=Descargas)](https://github.com/robexe7/cotapdf/releases)
 [![Plataformas](https://img.shields.io/badge/Plataformas-Windows%20%7C%20macOS%20%7C%20Android-2ea44f)](#descargas)
 
 **Visor, editor de PDF, cuaderno de apuntes para tablet y herramienta de medición de planos**, todo en uno, impulsado por un motor PDF propio escrito desde cero en **Rust** — sin Electron, sin sobrecarga y sin tirones.
@@ -22,7 +22,7 @@ Creado por **Robexe** ([@Robexe_](https://x.com/Robexe_)).
 
 ## Descargas
 
-Los instaladores oficiales se publican en **[GitHub Releases](https://github.com/orbiauto/cotapdf/releases)**:
+Los instaladores oficiales se publican en **[GitHub Releases](https://github.com/robexe7/cotapdf/releases)**:
 
 | Plataforma | Paquete | Notas |
 | --- | --- | --- |

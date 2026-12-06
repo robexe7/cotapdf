@@ -7,7 +7,7 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["Robexe (@Robexe_)"]
-repository = "https://github.com/orbiauto/cotapdf"
+repository = "https://github.com/robexe7/cotapdf"
 
 [profile.release]
 opt-level = 3

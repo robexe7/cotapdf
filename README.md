@@ -3,7 +3,7 @@
 **English** · [Español](README.es.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Releases](https://img.shields.io/github/v/release/orbiauto/cotapdf?label=Downloads)](https://github.com/orbiauto/cotapdf/releases)
+[![Releases](https://img.shields.io/github/v/release/robexe7/cotapdf?label=Downloads)](https://github.com/robexe7/cotapdf/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Android-2ea44f)](#downloads)
 
 A blazing-fast, all-in-one **PDF reader, editor, tablet note-taking app, and CAD measurement tool** built on a custom PDF engine written from scratch in **Rust** — zero Electron, zero heavy runtime, zero lag.
@@ -22,7 +22,7 @@ Created by **Robexe** ([@Robexe_](https://x.com/Robexe_)).
 
 ## Downloads
 
-Pre-built binaries are published on **[GitHub Releases](https://github.com/orbiauto/cotapdf/releases)**:
+Pre-built binaries are published on **[GitHub Releases](https://github.com/robexe7/cotapdf/releases)**:
 
 | Platform | Package | Notes |
 | --- | --- | --- |
