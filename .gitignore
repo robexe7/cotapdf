@@ -19,3 +19,8 @@
 .env.*
 *.apk
 CotaPDF-iconos.zip
+/video/
+/crates/movil/examples/video.rs
+/crates/visor-core/examples/video.rs
+/tools/gen_demo_video.py
+/tools/gen_musica_video.py
