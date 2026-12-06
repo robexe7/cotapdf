@@ -46,6 +46,8 @@ public class MainActivity extends NativeActivity {
     private int busy;
     private String textEvent;
     private String searchEvent;
+    private String folderEvent;
+    private File importDir;
     private volatile int topInsetPx;
     private volatile int bottomInsetPx;
 
@@ -314,7 +316,87 @@ public class MainActivity extends NativeActivity {
         return e;
     }
 
-    /** Comparte o exporta un PDF de la biblioteca hacia otras apps (Drive, WhatsApp, Correo, Archivos...). */
+    /** Abre un cuadro nativo con teclado para pedir el nombre de una nueva carpeta en la biblioteca. */
+    public void nuevaCarpeta() {
+        synchronized (this) {
+            folderEvent = null;
+        }
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder b = new AlertDialog.Builder(
+                    this,
+                    android.R.style.Theme_Material_Dialog_Alert
+                );
+                float d = getResources().getDisplayMetrics().density;
+                int padH = (int) (20 * d);
+                int padV = (int) (12 * d);
+
+                LinearLayout box = new LinearLayout(b.getContext());
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(padH, padV, padH, padV / 2);
+
+                EditText edit = new EditText(b.getContext());
+                edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                edit.setSingleLine(true);
+                edit.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                edit.setHint("Nombre de la carpeta…");
+                box.addView(edit);
+
+                b.setTitle("Nueva carpeta");
+                b.setView(box);
+                b.setPositiveButton("Crear", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        folderEvent = "N" + edit.getText().toString();
+                    }
+                });
+                b.setNegativeButton("Cancelar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        folderEvent = "C";
+                    }
+                });
+                AlertDialog dlg = b.create();
+                edit.setOnEditorActionListener((v, actionId, ev) -> {
+                    if (actionId == EditorInfo.IME_ACTION_DONE
+                        || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                        synchronized (MainActivity.this) {
+                            folderEvent = "N" + edit.getText().toString();
+                        }
+                        dlg.dismiss();
+                        return true;
+                    }
+                    return false;
+                });
+                dlg.setOnCancelListener(d2 -> {
+                    synchronized (MainActivity.this) {
+                        if (folderEvent == null) {
+                            folderEvent = "C";
+                        }
+                    }
+                });
+                if (dlg.getWindow() != null) {
+                    dlg.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    );
+                }
+                dlg.show();
+                edit.requestFocus();
+            } catch (Exception e) {
+                synchronized (MainActivity.this) {
+                    folderEvent = "C";
+                }
+                setError("No se pudo abrir el diálogo de carpeta: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Resultado del cuadro de nueva carpeta: null (pendiente), "C" (cancelado), "N..." (nombre). */
+    public synchronized String takeFolderEvent() {
+        String e = folderEvent;
+        folderEvent = null;
+        return e;
+    }
+
+    /** Comparte o exporta un PDF de la biblioteca (raíz o subcarpeta) hacia otras apps. */
     public void compartir(final String ruta) {
         runOnUiThread(() -> {
             try {
@@ -323,11 +405,23 @@ public class MainActivity extends NativeActivity {
                     setError("No se encontró el PDF para compartir");
                     return;
                 }
-                Uri uri = new Uri.Builder()
+                File lib = library();
+                String libCanon = lib.getCanonicalPath();
+                String fCanon = f.getCanonicalPath();
+                if (!fCanon.startsWith(libCanon + File.separator)) {
+                    setError("No se encontró el PDF dentro de la biblioteca");
+                    return;
+                }
+                String rel = fCanon.substring(libCanon.length() + 1);
+                Uri.Builder ub = new Uri.Builder()
                     .scheme("content")
-                    .authority(PdfProvider.AUTHORITY)
-                    .appendPath(f.getName())
-                    .build();
+                    .authority(PdfProvider.AUTHORITY);
+                for (String seg : rel.split(java.util.regex.Pattern.quote(File.separator))) {
+                    if (!seg.isEmpty()) {
+                        ub.appendPath(seg);
+                    }
+                }
+                Uri uri = ub.build();
                 Intent send = new Intent(Intent.ACTION_SEND);
                 send.setType("application/pdf");
                 send.putExtra(Intent.EXTRA_STREAM, uri);
@@ -361,15 +455,30 @@ public class MainActivity extends NativeActivity {
             uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
         }
         if (uri != null) {
-            copyAsync(new Uri[] {uri}, true);
+            copyAsync(new Uri[] {uri}, true, library());
             // Que al volver a la app no se importe otra vez.
             intent.setAction(Intent.ACTION_MAIN);
             intent.setData(null);
         }
     }
 
-    /** Abre el selector de PDF del sistema (lo llama Rust). */
-    public void importar() {
+    /** Abre el selector de PDF del sistema guardando en la carpeta `ruta` (o la raíz si es null). */
+    public void importarEn(final String ruta) {
+        File dest = library();
+        if (ruta != null && !ruta.isEmpty()) {
+            try {
+                File cand = new File(ruta);
+                String libCanon = dest.getCanonicalPath();
+                String candCanon = cand.getCanonicalPath();
+                if (cand.isDirectory() && (candCanon.equals(libCanon) || candCanon.startsWith(libCanon + File.separator))) {
+                    dest = cand;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        synchronized (this) {
+            importDir = dest;
+        }
         runOnUiThread(() -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -383,11 +492,20 @@ public class MainActivity extends NativeActivity {
         });
     }
 
+    /** Abre el selector de PDF del sistema (lo llama Rust). */
+    public void importar() {
+        importarEn(null);
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         if (request != IMPORTAR || result != RESULT_OK || data == null) {
             return;
+        }
+        File targetDir;
+        synchronized (this) {
+            targetDir = (importDir != null && importDir.isDirectory()) ? importDir : library();
         }
         ClipData clip = data.getClipData();
         if (clip != null && clip.getItemCount() > 0) {
@@ -396,9 +514,9 @@ public class MainActivity extends NativeActivity {
                 uris[k] = clip.getItemAt(k).getUri();
             }
             // Uno solo: se abre; varios: quedan en la biblioteca.
-            copyAsync(uris, uris.length == 1);
+            copyAsync(uris, uris.length == 1, targetDir);
         } else if (data.getData() != null) {
-            copyAsync(new Uri[] {data.getData()}, true);
+            copyAsync(new Uri[] {data.getData()}, true, targetDir);
         }
     }
 
@@ -432,15 +550,16 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    private void copyAsync(final Uri[] uris, final boolean open) {
+    private void copyAsync(final Uri[] uris, final boolean open, final File targetDir) {
         synchronized (this) {
             busy++;
         }
+        final File dir = (targetDir != null && targetDir.isDirectory()) ? targetDir : library();
         new Thread(() -> {
             String last = null;
             for (Uri uri : uris) {
                 try {
-                    last = copy(uri);
+                    last = copy(uri, dir);
                 } catch (Exception e) {
                     setError("No se pudo importar: " + e.getMessage());
                 }
@@ -477,8 +596,8 @@ public class MainActivity extends NativeActivity {
         return name;
     }
 
-    private String copy(Uri uri) throws Exception {
-        File dir = library();
+    private String copy(Uri uri, File dir) throws Exception {
+        dir.mkdirs();
         String name = displayName(uri);
         File tmp = new File(dir, "." + name + ".importando");
         long size = 0;

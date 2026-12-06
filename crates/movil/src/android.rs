@@ -8,7 +8,7 @@ use jni::objects::{JObject, JString, JValue};
 use jni::JNIEnv;
 use winit::platform::android::activity::AndroidApp;
 
-use crate::{Platform, SearchResult, TextResult};
+use crate::{FolderResult, Platform, SearchResult, TextResult};
 
 pub struct AndroidPlatform {
     vm: jni::JavaVM,
@@ -50,8 +50,14 @@ impl AndroidPlatform {
 }
 
 impl Platform for AndroidPlatform {
-    fn import(&mut self) -> Result<(), String> {
-        self.call(|env, a| env.call_method(a, "importar", "()V", &[]).map(|_| ()))
+    fn import(&mut self, dest: &std::path::Path) -> Result<(), String> {
+        let ruta = dest.to_string_lossy().into_owned();
+        self.call(|env, a| {
+            let js = env.new_string(&ruta)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "importarEn", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        })
     }
 
     fn take(&mut self) -> Option<Result<PathBuf, String>> {
@@ -125,6 +131,19 @@ impl Platform for AndroidPlatform {
             Some(SearchResult::Clear)
         } else {
             Some(SearchResult::Cancel)
+        }
+    }
+
+    fn create_folder(&mut self) -> Result<(), String> {
+        self.call(|env, a| env.call_method(a, "nuevaCarpeta", "()V", &[]).map(|_| ()))
+    }
+
+    fn take_folder(&mut self) -> Option<FolderResult> {
+        let raw = self.string("takeFolderEvent")?;
+        if let Some(rest) = raw.strip_prefix('N') {
+            Some(FolderResult::Create(rest.to_string()))
+        } else {
+            Some(FolderResult::Cancel)
         }
     }
 }
@@ -235,15 +254,27 @@ pub fn main(app: AndroidApp) {
         }
         for a in actions {
             match a {
-                Action::Import => {
+                Action::Import(dir) => {
                     check_jni = true;
-                    if let Err(e) = platform.import() {
+                    if let Err(e) = platform.import(&dir) {
+                        screen.set_message(e);
+                    }
+                }
+                Action::CreateFolder => {
+                    check_jni = true;
+                    if let Err(e) = platform.create_folder() {
+                        screen.cancel_folder_input();
                         screen.set_message(e);
                     }
                 }
                 Action::Open(p) => screen.open(&p, make_notify()),
                 Action::Remove(p) => {
-                    if let Err(e) = std::fs::remove_file(&p) {
+                    let res = if p.is_dir() {
+                        std::fs::remove_dir_all(&p)
+                    } else {
+                        std::fs::remove_file(&p)
+                    };
+                    if let Err(e) = res {
                         screen.set_message(format!("No se pudo quitar: {e}"));
                     } else {
                         screen.forget_page(&p);
@@ -276,7 +307,7 @@ pub fn main(app: AndroidApp) {
         // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto o búsqueda.
         // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
         // al volver a primer plano, al importar, o como mucho cada 250 ms (100 ms si hay diálogo abierto).
-        let dialog_open = screen.is_editing_text() || screen.is_searching_input();
+        let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder();
         let jni_interval = if dialog_open {
             Duration::from_millis(100)
         } else {
@@ -303,6 +334,11 @@ pub fn main(app: AndroidApp) {
             }
             if let Some(sr) = platform.take_search() {
                 if screen.finish_search_input(sr) {
+                    redraw = true;
+                }
+            }
+            if let Some(fr) = platform.take_folder() {
+                if screen.finish_folder_input(fr) {
                     redraw = true;
                 }
             }
@@ -348,7 +384,7 @@ pub fn main(app: AndroidApp) {
                     present(win, &buf, w, h, screen.last_dirty_rect());
                 }
             }
-            let dialog_open = screen.is_editing_text() || screen.is_searching_input();
+            let dialog_open = screen.is_editing_text() || screen.is_searching_input() || screen.is_creating_folder();
             if busy || dialog_open {
                 let soon = Instant::now() + Duration::from_millis(if dialog_open { 120 } else { 300 });
                 next = Some(next.map_or(soon, |t| t.min(soon)));

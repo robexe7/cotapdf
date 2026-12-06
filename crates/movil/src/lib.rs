@@ -44,7 +44,7 @@ use ui_tablet::{
     downscale_thumb, draw_dashed_polyline, draw_dashed_rect, draw_hue_bar, draw_line, draw_sv_square,
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up,
     icon_back, icon_close, icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page,
-    icon_fit_width, icon_grip, icon_lasso,
+    icon_fit_width, icon_folder, icon_grip, icon_lasso,
     icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_search, icon_share,
     icon_sidebar, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle, stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
@@ -71,10 +71,17 @@ pub enum SearchResult {
     Cancel,
 }
 
+/// Resultado del cuadro nativo para crear una nueva carpeta en la biblioteca.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderResult {
+    Create(String),
+    Cancel,
+}
+
 /// Lo que depende del sistema: importar, texto nativo y márgenes de pantalla.
 pub trait Platform {
-    /// Abrir el selector de archivos para importar PDF a la biblioteca.
-    fn import(&mut self) -> Result<(), String> {
+    /// Abrir el selector de archivos para importar PDF a la carpeta destino `dest`.
+    fn import(&mut self, _dest: &Path) -> Result<(), String> {
         Err("Importar solo está en la tablet o el móvil".into())
     }
     /// Documento que hay que abrir (importado, «Abrir con», «Compartir»), o
@@ -111,6 +118,14 @@ pub trait Platform {
     fn take_search(&mut self) -> Option<SearchResult> {
         None
     }
+    /// Abre un cuadro nativo con teclado para pedir el nombre de una nueva carpeta.
+    fn create_folder(&mut self) -> Result<(), String> {
+        Err("Crear carpetas con teclado nativo está disponible en Android".into())
+    }
+    /// Recoge el resultado del cuadro de nueva carpeta.
+    fn take_folder(&mut self) -> Option<FolderResult> {
+        None
+    }
 }
 
 /// Escritorio (pruebas): sin importar.
@@ -130,6 +145,8 @@ enum Button {
     FitWidth,
     Back,
     Import,
+    NewFolder,
+    FolderUp,
     Tool(Ink),
     Color(usize),
     ColorPicker,
@@ -213,6 +230,10 @@ enum Popover {
     },
     Size,
     Page,
+    MovePdf {
+        path: PathBuf,
+        targets: Vec<(String, PathBuf)>,
+    },
 }
 
 /// Acción dentro de un panel flotante.
@@ -228,6 +249,7 @@ enum PopHit {
     DuplicatePage,
     RotatePage,
     DeletePage,
+    MoveTarget(usize),
     Close,
 }
 
@@ -282,11 +304,13 @@ pub(crate) const TEXT_MAX: f64 = 64.0;
 /// Identificador del lápiz cuando interactúa con la interfaz o la biblioteca.
 const PEN_ID: u64 = u64::MAX - 1;
 
-/// Un plano de la biblioteca.
+/// Un elemento de la biblioteca (carpeta o documento PDF).
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
     pub name: String,
+    pub is_dir: bool,
+    pub item_count: usize,
     pub size: u64,
     pub modified: SystemTime,
 }
@@ -353,12 +377,16 @@ pub struct Screen {
     zoomed: bool,
     /// Ya se ajustó la primera vez que hubo tamaño.
     fitted: bool,
-    /// Carpeta de la biblioteca (None: sin biblioteca).
+    /// Carpeta raíz de la biblioteca (None: sin biblioteca).
     library: Option<PathBuf>,
+    /// Carpeta actualmente abierta dentro de la biblioteca (`None` = raíz).
+    current_dir: Option<PathBuf>,
+    /// Hay un cuadro nativo de nueva carpeta abierto esperando respuesta.
+    folder_input_open: bool,
     entries: Vec<Entry>,
     list_scroll: f64,
-    /// Filas de la lista (índice, caja, caja del botón «Quitar»).
-    rows: Vec<(usize, [f64; 4], [f64; 4])>,
+    /// Filas de la lista (índice, caja de tarjeta, caja «Mover» opcional, caja «Quitar»).
+    rows: Vec<(usize, [f64; 4], Option<[f64; 4]>, [f64; 4])>,
     /// Fila con «¿Quitar?» pendiente de confirmar.
     confirm: Option<usize>,
     /// Se está importando algo.
@@ -519,6 +547,8 @@ impl Screen {
             zoomed: false,
             fitted: false,
             library: None,
+            current_dir: None,
+            folder_input_open: false,
             entries: Vec::new(),
             list_scroll: 0.0,
             rows: Vec::new(),
@@ -988,12 +1018,22 @@ impl Screen {
         prefs::save_prefs(dir, &p);
     }
 
+    fn doc_key_for(&self, path: &Path) -> Option<String> {
+        let lib = self.library.as_ref()?;
+        let rel = path.strip_prefix(lib).ok()?;
+        let s: String = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        (!s.is_empty()).then_some(s)
+    }
+
     fn doc_key(&self) -> Option<String> {
-        let p = self.doc_path.as_ref()?;
-        if !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
-            return None;
-        }
-        Some(p.file_name()?.to_string_lossy().into_owned())
+        self.doc_key_for(self.doc_path.as_ref()?)
     }
 
     fn persist_current_page(&mut self) {
@@ -1010,15 +1050,270 @@ impl Screen {
         prefs::save_pages(dir, &self.saved_pages);
     }
 
-    /// Olvida la última página recordada al quitar un PDF de la biblioteca.
+    /// Olvida la última página recordada al quitar un PDF o carpeta de la biblioteca.
     pub fn forget_page(&mut self, path: &Path) {
         let Some(dir) = &self.library else { return };
-        let Some(name) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
-            return;
-        };
-        if self.saved_pages.remove(&name).is_some() {
+        let Some(key) = self.doc_key_for(path) else { return };
+        let prefix = format!("{key}/");
+        let before = self.saved_pages.len();
+        self.saved_pages.retain(|k, _| k != &key && !k.starts_with(&prefix));
+        if self.saved_pages.len() != before {
             prefs::save_pages(dir, &self.saved_pages);
         }
+    }
+
+    /// Carpeta activa de la biblioteca (la subcarpeta abierta o la raíz).
+    pub fn active_library_dir(&self) -> Option<PathBuf> {
+        let root = self.library.as_ref()?;
+        if let Some(cur) = self.current_dir.as_ref() {
+            if cur.starts_with(root) && cur.is_dir() {
+                return Some(cur.clone());
+            }
+        }
+        Some(root.clone())
+    }
+
+    /// Devuelve `true` si estamos navegando dentro de una subcarpeta de la biblioteca.
+    pub fn is_in_subfolder(&self) -> bool {
+        let (Some(root), Some(cur)) = (&self.library, &self.current_dir) else {
+            return false;
+        };
+        cur != root && cur.starts_with(root) && cur.is_dir()
+    }
+
+    /// Ruta legible de la carpeta actual (`"Matemáticas"` o `"Uni / Cálculo"`).
+    fn folder_breadcrumb(&self) -> String {
+        let (Some(root), Some(cur)) = (&self.library, &self.current_dir) else {
+            return "Biblioteca".into();
+        };
+        let Ok(rel) = cur.strip_prefix(root) else {
+            return "Biblioteca".into();
+        };
+        let parts: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if parts.is_empty() {
+            "Biblioteca".into()
+        } else {
+            parts.join(" / ")
+        }
+    }
+
+    /// Entra en una subcarpeta de la biblioteca.
+    pub fn enter_folder(&mut self, dir: &Path) {
+        let Some(root) = &self.library else { return };
+        if dir.starts_with(root) && dir.is_dir() {
+            self.current_dir = if dir == root { None } else { Some(dir.to_path_buf()) };
+            self.list_scroll = 0.0;
+            self.fling = None;
+            self.confirm = None;
+            self.popover = None;
+            self.refresh_library();
+            self.invalidate_frame();
+        }
+    }
+
+    /// Sube un nivel hacia la raíz de la biblioteca. Devuelve `true` si subió.
+    pub fn leave_folder(&mut self) -> bool {
+        if !self.is_in_subfolder() {
+            return false;
+        }
+        let Some(root) = self.library.clone() else { return false };
+        let parent = self
+            .current_dir
+            .as_ref()
+            .and_then(|d| d.parent())
+            .filter(|p| p.starts_with(&root))
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| root.clone());
+        self.current_dir = if parent == root { None } else { Some(parent) };
+        self.list_scroll = 0.0;
+        self.fling = None;
+        self.confirm = None;
+        self.popover = None;
+        self.refresh_library();
+        self.invalidate_frame();
+        true
+    }
+
+    pub fn is_creating_folder(&self) -> bool {
+        self.folder_input_open
+    }
+
+    pub fn cancel_folder_input(&mut self) {
+        self.folder_input_open = false;
+    }
+
+    /// Crea una carpeta con nombre limpio dentro de la carpeta actual de la biblioteca.
+    pub fn create_folder_named(&mut self, raw: &str) -> Result<PathBuf, String> {
+        let dir = self.active_library_dir().ok_or_else(|| "Sin biblioteca disponible".to_string())?;
+        let clean: String = raw
+            .trim()
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\n' | '\r' | '\t' => ' ',
+                _ => c,
+            })
+            .collect::<String>()
+            .trim()
+            .trim_start_matches('.')
+            .trim()
+            .to_string();
+        if clean.is_empty() || clean == "." || clean == ".." {
+            return Err("Escribe un nombre válido para la carpeta".into());
+        }
+        let target = dir.join(&clean);
+        if target.exists() {
+            return Err(format!("Ya existe «{clean}» en esta carpeta"));
+        }
+        std::fs::create_dir_all(&target).map_err(|e| format!("No se pudo crear la carpeta: {e}"))?;
+        self.refresh_library();
+        self.invalidate_frame();
+        self.message = Some(format!("Carpeta «{clean}» creada"));
+        Ok(target)
+    }
+
+    /// Aplica el resultado del cuadro nativo de nueva carpeta.
+    pub fn finish_folder_input(&mut self, res: FolderResult) -> bool {
+        self.folder_input_open = false;
+        match res {
+            FolderResult::Cancel => false,
+            FolderResult::Create(name) => {
+                if let Err(e) = self.create_folder_named(&name) {
+                    self.message = Some(e);
+                }
+                true
+            }
+        }
+    }
+
+    /// Lista todas las carpetas destino posibles en la biblioteca (raíz + subcarpetas).
+    fn all_library_folders(&self) -> Vec<(String, PathBuf)> {
+        let Some(root) = self.library.clone() else { return Vec::new() };
+        let mut out = vec![("Biblioteca (inicio)".to_string(), root.clone())];
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>, depth: usize) {
+            if depth > 6 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            let mut subdirs: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    let name = p.file_name()?.to_string_lossy();
+                    if name.starts_with('.') || !e.metadata().ok()?.is_dir() {
+                        return None;
+                    }
+                    Some(p)
+                })
+                .collect();
+            subdirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            for sub in subdirs {
+                if let Ok(rel) = sub.strip_prefix(root) {
+                    let label = rel
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    if !label.is_empty() {
+                        out.push((label, sub.clone()));
+                    }
+                }
+                walk(root, &sub, out, depth + 1);
+            }
+        }
+        walk(&root, &root, &mut out, 0);
+        out
+    }
+
+    /// Abre el selector de carpeta destino para mover `pdf`.
+    fn open_move_picker(&mut self, pdf: PathBuf) {
+        let cur_parent = pdf.parent().map(Path::to_path_buf);
+        let targets: Vec<(String, PathBuf)> = self
+            .all_library_folders()
+            .into_iter()
+            .filter(|(_, p)| cur_parent.as_ref() != Some(p))
+            .collect();
+        if targets.is_empty() {
+            self.message = Some("Crea primero una carpeta con «+ Carpeta»".into());
+            return;
+        }
+        self.confirm = None;
+        self.popover = Some(Popover::MovePdf { path: pdf, targets });
+    }
+
+    /// Mueve un PDF de la biblioteca a otra carpeta `dest_dir`, evitando colisiones
+    /// de nombre y conservando su última página guardada.
+    pub fn move_pdf_to(&mut self, src: &Path, dest_dir: &Path) -> Result<PathBuf, String> {
+        let root = self.library.clone().ok_or_else(|| "Sin biblioteca".to_string())?;
+        if !src.starts_with(&root) || !dest_dir.starts_with(&root) || !dest_dir.is_dir() {
+            return Err("Carpeta de destino no válida".into());
+        }
+        let file_name = src
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| "Nombre de fichero no válido".to_string())?;
+        let mut dest = dest_dir.join(&file_name);
+        if dest == src {
+            return Ok(dest);
+        }
+        if dest.exists() {
+            let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "documento".into());
+            let ext = src.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "pdf".into());
+            for k in 2..=999 {
+                let cand = dest_dir.join(format!("{stem} ({k}).{ext}"));
+                if !cand.exists() {
+                    dest = cand;
+                    break;
+                }
+            }
+        }
+        let old_key = self.doc_key_for(src);
+        std::fs::rename(src, &dest).map_err(|e| format!("No se pudo mover el PDF: {e}"))?;
+        if let (Some(ok), Some(nk)) = (old_key, self.doc_key_for(&dest)) {
+            if let Some(p) = self.saved_pages.remove(&ok) {
+                self.saved_pages.insert(nk, p);
+                prefs::save_pages(&root, &self.saved_pages);
+            }
+        }
+        let dest_label = if dest_dir == root {
+            "Biblioteca".to_string()
+        } else {
+            dest_dir
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "carpeta".into())
+        };
+        self.refresh_library();
+        self.invalidate_frame();
+        self.message = Some(format!("Movido a «{dest_label}»"));
+        Ok(dest)
+    }
+
+    fn count_folder_items(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            return false;
+                        }
+                        match e.metadata() {
+                            Ok(md) => md.is_dir() || name.to_lowercase().ends_with(".pdf"),
+                            Err(_) => false,
+                        }
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
     }
 
     fn schedule_autosave(&mut self) {
@@ -1029,32 +1324,53 @@ impl Screen {
         self.state_save_at = Some(Instant::now() + Duration::from_millis(1500));
     }
 
-    /// Vuelve a leer la biblioteca (los más recientes primero).
+    /// Vuelve a leer la carpeta activa de la biblioteca (carpetas primero A-Z,
+    /// luego PDFs más recientes primero).
     pub fn refresh_library(&mut self) {
-        let Some(dir) = &self.library else { return };
-        let mut v: Vec<Entry> = std::fs::read_dir(dir)
-            .map(|rd| {
-                rd.filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let path = e.path();
-                        let file = path.file_name()?.to_string_lossy().to_string();
-                        if file.starts_with('.') || !file.to_lowercase().ends_with(".pdf") {
-                            return None;
-                        }
-                        let md = e.metadata().ok()?;
-                        let name = file[..file.len() - 4].to_string();
-                        Some(Entry {
-                            path,
-                            name,
-                            size: md.len(),
-                            modified: md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        v.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
-        self.entries = v;
+        let Some(dir) = self.active_library_dir() else { return };
+        if self.current_dir.as_ref().is_some_and(|d| !d.is_dir()) {
+            self.current_dir = None;
+        }
+        let mut folders: Vec<Entry> = Vec::new();
+        let mut pdfs: Vec<Entry> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let path = e.path();
+                let Some(file) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+                    continue;
+                };
+                if file.starts_with('.') {
+                    continue;
+                }
+                let Ok(md) = e.metadata() else { continue };
+                let modified = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                if md.is_dir() {
+                    let item_count = Self::count_folder_items(&path);
+                    folders.push(Entry {
+                        path,
+                        name: file,
+                        is_dir: true,
+                        item_count,
+                        size: 0,
+                        modified,
+                    });
+                } else if file.to_lowercase().ends_with(".pdf") {
+                    let name = file[..file.len() - 4].to_string();
+                    pdfs.push(Entry {
+                        path,
+                        name,
+                        is_dir: false,
+                        item_count: 0,
+                        size: md.len(),
+                        modified,
+                    });
+                }
+            }
+        }
+        folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        pdfs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        folders.extend(pdfs);
+        self.entries = folders;
         self.confirm = None;
     }
 
@@ -2213,6 +2529,7 @@ impl Screen {
 
     fn paint_library(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let s = self.scale as f32;
+        let in_sub = self.is_in_subfolder();
         let mut cv = Canvas { px: buf, w, h };
         cv.fill(0, bar as i32, w as i32, h as i32, CANVAS_BG);
         self.rows.clear();
@@ -2221,16 +2538,21 @@ impl Screen {
         if self.entries.is_empty() {
             let cx = w as f32 / 2.0;
             let y = h as f32 * 0.42;
-            let title = "Tu biblioteca está vacía";
+            let title = if in_sub { "Esta carpeta está vacía" } else { "Tu biblioteca está vacía" };
             let tw = b.width(title, 22.0 * s);
             b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT_PRIMARY);
-            for (k, l) in [
-                "Pulsa «Importar» para traer planos o apuntes desde Archivos o Drive.",
-                "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».",
-            ]
-            .iter()
-            .enumerate()
-            {
+            let lines = if in_sub {
+                [
+                    "Pulsa «+ Importar» para traer PDFs directamente a esta carpeta.",
+                    "También puedes crear subcarpetas o mover PDFs aquí desde la biblioteca.",
+                ]
+            } else {
+                [
+                    "Pulsa «+ Importar» para traer PDFs o «+ Carpeta» para organizarlos.",
+                    "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».",
+                ]
+            };
+            for (k, l) in lines.iter().enumerate() {
                 let l = t.fit(l, 15.0 * s, w as f32 - 48.0 * s);
                 let lw = t.width(&l, 15.0 * s);
                 t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, TEXT_SECONDARY);
@@ -2253,20 +2575,30 @@ impl Screen {
             fill_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, CARD_BG, 255);
             stroke_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, (1.0 * s).max(1.0), BORDER, 160);
 
-            // Icono de documento PDF.
             let (ix, iy, iw, ih) = (col_x + 14.0 * s, y0 + 13.0 * s, 34.0 * s, card_h - 26.0 * s);
-            fill_rrect(&mut cv, ix, iy, iw, ih, 4.0 * s, 0xF4F5F7, 255);
-            let f = 9.0 * s;
-            cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], CARD_BG);
-            cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xCBD5E1);
-            let ly = iy + ih * 0.66;
-            fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, ORANGE, 255);
+            if e.is_dir {
+                // Icono de carpeta cálido.
+                fill_rrect(&mut cv, ix - 2.0 * s, iy + 2.0 * s, iw + 4.0 * s, ih - 4.0 * s, 9.0 * s, 0x2F2920, 255);
+                icon_folder(&mut cv, ix + iw * 0.5, iy + ih * 0.5 + 1.0 * s, s * 1.08, 0xE8A93C);
+            } else {
+                // Icono de documento PDF.
+                fill_rrect(&mut cv, ix, iy, iw, ih, 4.0 * s, 0xF4F5F7, 255);
+                let f = 9.0 * s;
+                cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], CARD_BG);
+                cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xCBD5E1);
+                let ly = iy + ih * 0.66;
+                fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, ORANGE, 255);
+            }
 
             // Botón redondeado «Quitar» a la derecha.
             let confirming = self.confirm == Some(i);
-            let label = if confirming { "¿Quitar?" } else { "Quitar" };
+            let label = if confirming {
+                if e.is_dir { "¿Borrar?" } else { "¿Quitar?" }
+            } else {
+                "Quitar"
+            };
             let size = 13.5 * s;
-            let qw = t.width(label, size) + 26.0 * s;
+            let qw = t.width(label, size) + 24.0 * s;
             let qh = 36.0 * s;
             let qx1 = col_x + max_col - 14.0 * s;
             let qy0 = y0 + (card_h - qh) * 0.5;
@@ -2274,33 +2606,57 @@ impl Screen {
             fill_rrect(&mut cv, qx0, qy0, qw, qh, qh * 0.5, if confirming { DANGER } else { SURFACE_ALT }, 255);
             t.draw(
                 &mut cv,
-                qx0 + 13.0 * s,
+                qx0 + 12.0 * s,
                 qy0 + qh * 0.5 + size * 0.35,
                 label,
                 size,
                 if confirming { 0xFFFFFF } else { TEXT_SECONDARY },
             );
 
+            // Botón «Mover» en tarjetas de PDF (a la izquierda de «Quitar»).
+            let mut left_edge = qx0;
+            let move_rect = if !e.is_dir {
+                let ml = "Mover";
+                let mw = t.width(ml, size) + 24.0 * s;
+                let mx1 = qx0 - 8.0 * s;
+                let mx0 = mx1 - mw;
+                fill_rrect(&mut cv, mx0, qy0, mw, qh, qh * 0.5, SURFACE_ALT, 255);
+                t.draw(&mut cv, mx0 + 12.0 * s, qy0 + qh * 0.5 + size * 0.35, ml, size, TEXT_PRIMARY);
+                left_edge = mx0;
+                Some([mx0 as f64, qy0 as f64, mx1 as f64, (qy0 + qh) as f64])
+            } else {
+                None
+            };
+
             // Nombre y metadatos.
             let tx = ix + iw + 16.0 * s;
-            let max_tw = (qx0 - tx - 14.0 * s).max(40.0 * s);
+            let max_tw = (left_edge - tx - 14.0 * s).max(40.0 * s);
             let name = b.fit(&e.name, 16.5 * s, max_tw);
             b.draw(&mut cv, tx, y0 + card_h * 0.43, &name, 16.5 * s, TEXT_PRIMARY);
-            let d = days(e.modified);
-            let when = if d == today {
-                "hoy".to_string()
-            } else if d + 1 == today {
-                "ayer".to_string()
+            let info = if e.is_dir {
+                match e.item_count {
+                    0 => "Carpeta vacía".to_string(),
+                    1 => "1 elemento".to_string(),
+                    n => format!("{n} elementos"),
+                }
             } else {
-                let (yy, mm, dd) = civil(d);
-                format!("{dd}/{mm}/{yy}")
+                let d = days(e.modified);
+                let when = if d == today {
+                    "hoy".to_string()
+                } else if d + 1 == today {
+                    "ayer".to_string()
+                } else {
+                    let (yy, mm, dd) = civil(d);
+                    format!("{dd}/{mm}/{yy}")
+                };
+                format!("{} · {}", size_text(e.size), when)
             };
-            let info = format!("{} · {}", size_text(e.size), when);
             t.draw(&mut cv, tx, y0 + card_h * 0.74, &info, 13.0 * s, TEXT_SECONDARY);
 
             self.rows.push((
                 i,
                 [col_x as f64, y0 as f64, (col_x + max_col) as f64, (y0 + card_h) as f64],
+                move_rect,
                 [qx0 as f64, qy0 as f64, qx1 as f64, (qy0 + qh) as f64],
             ));
         }
@@ -2460,6 +2816,8 @@ impl Screen {
         let sidebar_open = self.sidebar_open;
         let page_open = matches!(self.popover, Some(Popover::Page));
         let search_open = self.search_query.is_some();
+        let in_sub = self.is_in_subfolder();
+        let crumb = if in_sub { self.folder_breadcrumb() } else { String::new() };
 
         let mut cv = Canvas { px: buf, w, h };
         self.buttons.clear();
@@ -2637,20 +2995,50 @@ impl Screen {
                 let bh = 36.0 * s;
                 let y0 = top_off + (top_h - bh) * 0.5;
                 let cy = top_off + top_h * 0.5;
+                let mut rx = wf - pad;
                 if has_library {
-                    let label = "+ Importar";
                     let sz = 14.0 * s;
+                    let label = "+ Importar";
                     let lw = bold.width(label, sz);
-                    let bw = lw + 28.0 * s;
-                    let x0 = wf - pad - bw;
-                    fill_rrect(&mut cv, x0, y0, bw, bh, bh * 0.5, ACCENT, 255);
-                    bold.draw(&mut cv, x0 + 14.0 * s, cy + sz * 0.35, label, sz, 0xFFFFFF);
-                    self.buttons.push((Button::Import, [x0 as f64, y0 as f64, (x0 + bw) as f64, (y0 + bh) as f64]));
+                    let bw = lw + 26.0 * s;
+                    rx -= bw;
+                    fill_rrect(&mut cv, rx, y0, bw, bh, bh * 0.5, ACCENT, 255);
+                    bold.draw(&mut cv, rx + 13.0 * s, cy + sz * 0.35, label, sz, 0xFFFFFF);
+                    self.buttons.push((Button::Import, [rx as f64, y0 as f64, (rx + bw) as f64, (y0 + bh) as f64]));
+                    rx -= 8.0 * s;
+
+                    let flabel = "+ Carpeta";
+                    let flw = bold.width(flabel, sz);
+                    let fbw = flw + 24.0 * s;
+                    rx -= fbw;
+                    fill_rrect(&mut cv, rx, y0, fbw, bh, bh * 0.5, SURFACE_ALT, 255);
+                    stroke_rrect(&mut cv, rx, y0, fbw, bh, bh * 0.5, (1.0 * s).max(1.0), BORDER, 200);
+                    bold.draw(&mut cv, rx + 12.0 * s, cy + sz * 0.35, flabel, sz, TEXT_PRIMARY);
+                    self.buttons.push((Button::NewFolder, [rx as f64, y0 as f64, (rx + fbw) as f64, (y0 + bh) as f64]));
+                    rx -= 12.0 * s;
                 }
-                fill_rrect(&mut cv, pad, y0 + 7.0 * s, 4.0 * s, bh - 14.0 * s, 2.0 * s, ACCENT, 255);
-                let title = if has_library { "Biblioteca" } else { "Cota PDF" };
                 let tsz = 17.5 * s;
-                bold.draw(&mut cv, pad + 14.0 * s, cy + tsz * 0.35, title, tsz, TEXT_PRIMARY);
+                let mut lx = pad;
+                if in_sub {
+                    let bw = 36.0 * s;
+                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::FolderUp, [lx as f64, y0 as f64, (lx + bw) as f64, (y0 + bh) as f64]));
+                    lx += bw + 10.0 * s;
+                } else {
+                    fill_rrect(&mut cv, lx, y0 + 7.0 * s, 4.0 * s, bh - 14.0 * s, 2.0 * s, ACCENT, 255);
+                    lx += 14.0 * s;
+                }
+                let title_raw = if !has_library {
+                    "Cota PDF".to_string()
+                } else if in_sub {
+                    crumb.clone()
+                } else {
+                    "Biblioteca".to_string()
+                };
+                let max_tw = (rx - lx).max(60.0 * s);
+                let title = bold.fit(&title_raw, tsz, max_tw);
+                bold.draw(&mut cv, lx, cy + tsz * 0.35, &title, tsz, TEXT_PRIMARY);
             }
         }
     }
@@ -3530,6 +3918,54 @@ impl Screen {
                     [dx as f64, y as f64, (dx + half_w) as f64, (y + row3_h) as f64],
                 ));
             }
+            Popover::MovePdf { path, targets } => {
+                let pw = (340.0 * s).min(wf - 28.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 44.0 * s;
+                let gap = 8.0 * s;
+                let max_shown = (((hf - bar as f32 - bottom_inset - 140.0 * s) / (row_h + gap)).floor() as usize).clamp(3, 9);
+                let shown = targets.len().min(max_shown);
+                let ph = pad + 26.0 * s + 18.0 * s + 12.0 * s + shown as f32 * row_h + shown.saturating_sub(1) as f32 * gap + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
+                    .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, "Mover a carpeta", 15.0 * s, TEXT_PRIMARY);
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 26.0 * s;
+
+                let doc_name = path
+                    .file_stem()
+                    .map(|st| st.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Documento".into());
+                let sub = t.fit(&doc_name, 12.0 * s, inner_w);
+                t.draw(&mut cv, px + pad, y + 12.0 * s, &sub, 12.0 * s, TEXT_SECONDARY);
+                y += 18.0 * s + 12.0 * s;
+
+                let sx = px + pad;
+                for (idx, (label, _)) in targets.iter().take(shown).enumerate() {
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT, 255);
+                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                    icon_folder(&mut cv, sx + 22.0 * s, y + row_h * 0.5, s * 0.78, 0xE8A93C);
+                    let lbl = t.fit(label, 13.8 * s, inner_w - 54.0 * s);
+                    t.draw(&mut cv, sx + 42.0 * s, y + row_h * 0.5 + 13.8 * s * 0.36, &lbl, 13.8 * s, TEXT_PRIMARY);
+                    self.popover_hits.push((
+                        PopHit::MoveTarget(idx),
+                        [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                    ));
+                    y += row_h + gap;
+                }
+            }
         }
     }
 
@@ -3708,6 +4144,15 @@ impl Screen {
             }
             PopHit::DeletePage => {
                 self.request_delete_current_page();
+            }
+            PopHit::MoveTarget(idx) => {
+                if let Some(Popover::MovePdf { path, targets }) = self.popover.take() {
+                    if let Some((_, dest)) = targets.get(idx) {
+                        if let Err(e) = self.move_pdf_to(&path, dest) {
+                            self.message = Some(e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -4637,7 +5082,10 @@ impl Screen {
             self.invalidate_frame();
             return true;
         }
-        self.library.is_some() && self.close()
+        if self.viewer.is_some() {
+            return self.library.is_some() && self.close();
+        }
+        self.leave_folder()
     }
 
     fn gesture(&mut self, g: Gesture, t: f64) -> Option<Action> {
@@ -4653,9 +5101,9 @@ impl Screen {
                     let hit = self
                         .rows
                         .iter()
-                        .find(|(_, r, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                        .find(|(_, r, _, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
                         .copied();
-                    let Some((i, _, q)) = hit else {
+                    let Some((i, _, mv, q)) = hit else {
                         self.confirm = None;
                         return None;
                     };
@@ -4667,7 +5115,18 @@ impl Screen {
                         self.confirm = Some(i);
                         return None;
                     }
+                    if let Some(m) = mv {
+                        if x >= m[0] && x < m[2] && y >= m[1] && y < m[3] {
+                            self.open_move_picker(self.entries[i].path.clone());
+                            return None;
+                        }
+                    }
                     self.confirm = None;
+                    if self.entries[i].is_dir {
+                        let p = self.entries[i].path.clone();
+                        self.enter_folder(&p);
+                        return None;
+                    }
                     return Some(Action::Open(self.entries[i].path.clone()));
                 }
                 _ => {}
@@ -4720,7 +5179,18 @@ impl Screen {
 
     fn button(&mut self, b: Button) -> Option<Action> {
         if b == Button::Import {
-            return Some(Action::Import);
+            self.popover = None;
+            return self.active_library_dir().map(Action::Import);
+        }
+        if b == Button::NewFolder {
+            self.popover = None;
+            self.confirm = None;
+            self.folder_input_open = true;
+            return Some(Action::CreateFolder);
+        }
+        if b == Button::FolderUp {
+            self.leave_folder();
+            return None;
         }
         if b == Button::Back {
             self.close();
@@ -5056,7 +5526,8 @@ fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
 /// Lo que pide el usuario y hace la app (con el sistema).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Import,
+    Import(PathBuf),
+    CreateFolder,
     Open(PathBuf),
     Remove(PathBuf),
     EditText { initial: String, allow_delete: bool },
@@ -5153,19 +5624,35 @@ impl App {
             self.screen.finish_text_edit(tr);
             changed = true;
         }
+        if let Some(fr) = self.platform.take_folder() {
+            if self.screen.finish_folder_input(fr) {
+                changed = true;
+            }
+        }
         changed
     }
 
     fn act(&mut self, a: Action) {
         match a {
-            Action::Import => {
-                if let Err(e) = self.platform.import() {
+            Action::Import(dir) => {
+                if let Err(e) = self.platform.import(&dir) {
+                    self.screen.set_message(e);
+                }
+            }
+            Action::CreateFolder => {
+                if let Err(e) = self.platform.create_folder() {
+                    self.screen.cancel_folder_input();
                     self.screen.set_message(e);
                 }
             }
             Action::Open(p) => self.open(&p),
             Action::Remove(p) => {
-                if let Err(e) = std::fs::remove_file(&p) {
+                let res = if p.is_dir() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+                if let Err(e) = res {
                     self.screen.set_message(format!("No se pudo quitar: {e}"));
                 } else {
                     self.screen.forget_page(&p);
@@ -5562,7 +6049,7 @@ mod tests {
         let mut buf = vec![0u32; w * h];
         s.paint(&mut buf, w, h);
         // Tocar la fila: abrir.
-        let (_, row_r, q_r) = s.rows[0];
+        let (_, row_r, _, q_r) = s.rows[0];
         let y = (row_r[1] + row_r[3]) * 0.5;
         s.touch(1, TouchPhase::Started, row_r[0] + 80.0, y);
         let (a, _) = s.touch(1, TouchPhase::Ended, row_r[0] + 80.0, y);
@@ -5572,7 +6059,7 @@ mod tests {
         s.touch(1, TouchPhase::Started, qx, y);
         assert_eq!(s.touch(1, TouchPhase::Ended, qx, y).0, None);
         s.paint(&mut buf, w, h);
-        let (_, _, q_r2) = s.rows[0];
+        let (_, _, _, q_r2) = s.rows[0];
         let qx2 = (q_r2[0] + q_r2[2]) * 0.5;
         s.touch(1, TouchPhase::Started, qx2, y);
         std::thread::sleep(std::time::Duration::from_millis(350));
@@ -6684,6 +7171,97 @@ mod tests {
         assert_eq!(s2.viewer.as_ref().unwrap().annotations(1).len(), 6);
 
         s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn biblioteca_carpetas_crear_entrar_mover_y_borrar() {
+        let dir = std::env::temp_dir().join(format!("cota_folders_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf_root = dir.join("tema1.pdf");
+        std::fs::copy(&src, &pdf_root).unwrap();
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.paint(&mut buf, w, h);
+
+        // 1. Pulsar «+ Carpeta» emite Action::CreateFolder y crear «Matemáticas».
+        let nf_r = s
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == Button::NewFolder)
+            .expect("botón + Carpeta")
+            .1;
+        let (act, _) = s.touch(1, TouchPhase::Started, (nf_r[0] + nf_r[2]) * 0.5, (nf_r[1] + nf_r[3]) * 0.5);
+        assert_eq!(act, Some(Action::CreateFolder));
+        assert!(s.is_creating_folder());
+        assert!(s.finish_folder_input(FolderResult::Create("Matemáticas".into())));
+        assert!(!s.is_creating_folder());
+
+        // Carpetas primero, luego PDFs.
+        assert_eq!(s.entries().len(), 2);
+        assert!(s.entries()[0].is_dir);
+        assert_eq!(s.entries()[0].name, "Matemáticas");
+        assert_eq!(s.entries()[0].item_count, 0);
+        assert!(!s.entries()[1].is_dir);
+        assert_eq!(s.entries()[1].name, "tema1");
+
+        // 2. Pulsar «Mover» en el PDF -> abre selector y mueve tema1.pdf a Matemáticas.
+        s.paint(&mut buf, w, h);
+        let mv_r = s.rows[1].2.expect("botón Mover en tarjeta PDF");
+        let (mx, my) = ((mv_r[0] + mv_r[2]) * 0.5, (mv_r[1] + mv_r[3]) * 0.5);
+        s.touch(2, TouchPhase::Started, mx, my);
+        s.touch(2, TouchPhase::Ended, mx, my);
+        s.paint(&mut buf, w, h);
+        assert!(matches!(s.popover, Some(Popover::MovePdf { .. })));
+        let target_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::MoveTarget(0))
+            .expect("destino Matemáticas en selector Mover")
+            .1;
+        s.touch(3, TouchPhase::Started, (target_r[0] + target_r[2]) * 0.5, (target_r[1] + target_r[3]) * 0.5);
+        assert!(!pdf_root.exists(), "el PDF salió de la raíz");
+        assert!(dir.join("Matemáticas").join("tema1.pdf").is_file(), "el PDF llegó a la carpeta");
+        assert_eq!(s.entries().len(), 1);
+        assert_eq!(s.entries()[0].item_count, 1);
+
+        // 3. Tocar la carpeta entra dentro; «+ Importar» apunta a la carpeta actual; Atrás sube.
+        s.paint(&mut buf, w, h);
+        let folder_r = s.rows[0].1;
+        let (fx, fy) = (folder_r[0] + 60.0, (folder_r[1] + folder_r[3]) * 0.5);
+        s.touch(4, TouchPhase::Started, fx, fy);
+        s.touch(4, TouchPhase::Ended, fx, fy);
+        assert!(s.is_in_subfolder());
+        assert_eq!(s.entries().len(), 1);
+        assert_eq!(s.entries()[0].name, "tema1");
+
+        s.paint(&mut buf, w, h);
+        let imp_r = s.buttons.iter().find(|(b, _)| *b == Button::Import).unwrap().1;
+        let (act_imp, _) = s.touch(5, TouchPhase::Started, (imp_r[0] + imp_r[2]) * 0.5, (imp_r[1] + imp_r[3]) * 0.5);
+        assert_eq!(act_imp, Some(Action::Import(dir.join("Matemáticas"))));
+
+        // Atrás sale de la subcarpeta de vuelta a la raíz.
+        assert!(s.back());
+        assert!(!s.is_in_subfolder());
+        assert_eq!(s.entries().len(), 1);
+
+        // 4. Dos toques en «Quitar» de la carpeta emiten Action::Remove(carpeta).
+        s.paint(&mut buf, w, h);
+        let q_r = s.rows[0].3;
+        let (qx, qy) = ((q_r[0] + q_r[2]) * 0.5, (q_r[1] + q_r[3]) * 0.5);
+        s.touch(6, TouchPhase::Started, qx, qy);
+        assert_eq!(s.touch(6, TouchPhase::Ended, qx, qy).0, None);
+        s.paint(&mut buf, w, h);
+        let q_r2 = s.rows[0].3;
+        let (qx2, qy2) = ((q_r2[0] + q_r2[2]) * 0.5, (q_r2[1] + q_r2[3]) * 0.5);
+        s.touch(7, TouchPhase::Started, qx2, qy2);
+        assert_eq!(s.touch(7, TouchPhase::Ended, qx2, qy2).0, Some(Action::Remove(dir.join("Matemáticas"))));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

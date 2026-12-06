@@ -461,6 +461,20 @@ pub fn icon_fit_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, cx + 2.5 * s, cy + 2.0 * s, cx, cy + 4.2 * s, (1.4 * s).max(1.0), c, 220);
 }
 
+/// Icono de carpeta redondeada (para tarjetas de carpeta y selector de destino).
+pub fn icon_folder(cv: &mut Canvas, cx: f32, cy: f32, s: f32, col: u32) {
+    let w = 22.0 * s;
+    let h = 16.0 * s;
+    let x0 = cx - w * 0.5;
+    let y0 = cy - h * 0.5;
+    // Pestaña superior izquierda.
+    fill_rrect(cv, x0, y0 - 2.0 * s, w * 0.44, 6.0 * s, 2.2 * s, col, 230);
+    // Cuerpo de la carpeta.
+    fill_rrect(cv, x0, y0 + 1.5 * s, w, h - 1.5 * s, 3.2 * s, col, 255);
+    // Línea sutil superior para dar volumen limpio.
+    fill_rrect(cv, x0 + 2.0 * s, y0 + 4.2 * s, w - 4.0 * s, (1.4 * s).max(1.0), 0.7 * s, 0xFFFFFF, 60);
+}
+
 /// Icono de añadir página (hoja con un signo «+» centrado).
 pub fn icon_add_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.6 * s).max(1.2);

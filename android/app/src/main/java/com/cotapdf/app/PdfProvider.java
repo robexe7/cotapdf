@@ -34,14 +34,23 @@ public class PdfProvider extends ContentProvider {
         if (ctx == null || uri == null) {
             throw new FileNotFoundException("sin contexto");
         }
-        String name = uri.getLastPathSegment();
-        if (name == null || name.isEmpty() || name.startsWith(".")
-            || name.contains("/") || name.contains("\\") || name.contains("..")
-            || !name.toLowerCase().endsWith(".pdf")) {
-            throw new FileNotFoundException("nombre no válido");
+        java.util.List<String> segs = uri.getPathSegments();
+        if (segs == null || segs.isEmpty()) {
+            throw new FileNotFoundException("ruta vacía");
         }
         File lib = new File(ctx.getFilesDir(), "biblioteca");
-        File target = new File(lib, name);
+        File target = lib;
+        for (int i = 0; i < segs.size(); i++) {
+            String seg = segs.get(i);
+            if (seg == null || seg.isEmpty() || seg.startsWith(".")
+                || seg.contains("/") || seg.contains("\\") || seg.contains("..")) {
+                throw new FileNotFoundException("ruta no válida");
+            }
+            if (i == segs.size() - 1 && !seg.toLowerCase().endsWith(".pdf")) {
+                throw new FileNotFoundException("no es un PDF");
+            }
+            target = new File(target, seg);
+        }
         try {
             String libCanon = lib.getCanonicalPath();
             String targetCanon = target.getCanonicalPath();

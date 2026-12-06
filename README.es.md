@@ -42,7 +42,7 @@ Comparte exactamente el mismo motor de renderizado en Rust que el escritorio (`c
   - **Paleta personalizable:** 5 ranuras de color con selector HSV/HEX + 3 grosores rápidos y deslizador continuo.
   - **Borrador de trazos** (también desde el botón lateral del S Pen), **Lazo de selección** (rodea trazos, subrayados o textos para mover, copiar, duplicar, borrar o pegar en cualquier página), **Cajas de texto (`T`)** con teclado nativo, **Deshacer** y **Rehacer**.
 - **Páginas y búsqueda:** panel lateral de miniaturas con salto rápido, gestión completa de páginas (añadir página en blanco, duplicar, rotar 90°, reordenar arriba/abajo y borrar con doble toque) y **búsqueda de texto completo (`🔍`)** en todo el documento.
-- **Biblioteca y exportación estándar:** importa varios PDFs a la vez (o ábrelos con *Abrir con* / *Compartir* desde otras apps), autoguardado incremental en segundo plano sin congelar la pantalla y botón de **Compartir / Exportar** como anotaciones PDF estándar legibles en Acrobat, Vista Previa, MuPDF o cualquier otro visor.
+- **Biblioteca, carpetas y exportación estándar:** organiza tus PDFs en carpetas (crea carpetas y subcarpetas, importa directamente en la carpeta actual y mueve PDFs entre carpetas), importa varios PDFs a la vez (o ábrelos con *Abrir con* / *Compartir* desde otras apps), autoguardado incremental en segundo plano sin congelar la pantalla y botón de **Compartir / Exportar** como anotaciones PDF estándar legibles en Acrobat, Vista Previa, MuPDF o cualquier otro visor.
 - **Probar en el escritorio (desarrollo):**
   ```bash
   cargo run --release -p movil --example escritorio -- ruta/a/carpeta_o_fichero.pdf
