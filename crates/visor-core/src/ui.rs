@@ -123,6 +123,96 @@ impl Canvas<'_> {
             }
         });
     }
+
+    /// Rectángulo redondeado con antialiasing SDF (rápido y nítido en 1× y Retina).
+    pub fn rrect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: u32) {
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let r = r.max(0.0).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+        if r < 0.5 {
+            self.fill(x0.round() as i32, y0.round() as i32, x1.round() as i32, y1.round() as i32, c);
+            return;
+        }
+        let ix0 = (x0.floor() as i32).clamp(0, self.w as i32);
+        let iy0 = (y0.floor() as i32).clamp(0, self.h as i32);
+        let ix1 = (x1.ceil() as i32).clamp(0, self.w as i32);
+        let iy1 = (y1.ceil() as i32).clamp(0, self.h as i32);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = (x1 - x0) * 0.5 - r;
+        let hy = (y1 - y0) * 0.5 - r;
+        let inner_y0 = (y0 + r).ceil() as i32;
+        let inner_y1 = (y1 - r).floor() as i32;
+        let solid_x0 = (x0 + 1.0).ceil() as i32;
+        let solid_x1 = (x1 - 1.0).floor() as i32;
+        for y in iy0..iy1 {
+            let py = y as f32 + 0.5;
+            if y >= inner_y0 && y < inner_y1 && solid_x0 < solid_x1 {
+                let row = y as usize * self.w;
+                let sx0 = solid_x0.clamp(ix0, ix1) as usize;
+                let sx1 = solid_x1.clamp(ix0, ix1) as usize;
+                self.px[row + sx0..row + sx1].fill(c);
+                for x in ix0..sx0 as i32 {
+                    let dx = ((x as f32 + 0.5) - cx).abs() - hx;
+                    let dy = (py - cy).abs() - hy;
+                    let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                    let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+                for x in sx1 as i32..ix1 {
+                    let dx = ((x as f32 + 0.5) - cx).abs() - hx;
+                    let dy = (py - cy).abs() - hy;
+                    let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
+                    let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+                continue;
+            }
+            let dy = (py - cy).abs() - hy;
+            let dy_pos = dy.max(0.0);
+            for x in ix0..ix1 {
+                let dx = ((x as f32 + 0.5) - cx).abs() - hx;
+                let d = dx.max(0.0).hypot(dy_pos) + dx.max(dy).min(0.0) - r;
+                if d <= -0.5 {
+                    self.px[y as usize * self.w + x as usize] = c;
+                } else if d < 0.5 {
+                    let cov = ((0.5 - d) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+            }
+        }
+    }
+
+    /// Rectángulo redondeado con relleno y borde fino de 1 px (en dos capas limpias).
+    pub fn rrect_framed(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, fill: u32, border: u32) {
+        self.rrect(x0, y0, x1, y1, r, border);
+        self.rrect(x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, (r - 1.0).max(0.0), fill);
+    }
+
+    /// Círculo relleno con antialiasing.
+    pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: u32) {
+        if r <= 0.0 {
+            return;
+        }
+        let ix0 = ((cx - r - 1.0).floor() as i32).clamp(0, self.w as i32);
+        let iy0 = ((cy - r - 1.0).floor() as i32).clamp(0, self.h as i32);
+        let ix1 = ((cx + r + 1.0).ceil() as i32).clamp(0, self.w as i32);
+        let iy1 = ((cy + r + 1.0).ceil() as i32).clamp(0, self.h as i32);
+        for y in iy0..iy1 {
+            let dy = y as f32 + 0.5 - cy;
+            for x in ix0..ix1 {
+                let dx = x as f32 + 0.5 - cx;
+                let d = dx.hypot(dy) - r;
+                if d <= -0.5 {
+                    self.px[y as usize * self.w + x as usize] = c;
+                } else if d < 0.5 {
+                    let cov = ((0.5 - d) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+            }
+        }
+    }
 }
 
 struct Glyph {
@@ -258,13 +348,15 @@ impl Text {
 // Panel de capas
 // ----------------------------------------------------------------------
 
-const BG: u32 = 0x2B2D31;
-const EDGE: u32 = 0x1E1F22;
-const HOVER: u32 = 0x35373C;
-const TEXT: u32 = 0xE8E8EA;
-const DIM: u32 = 0x8C8F95;
+const BG: u32 = 0x24262B;
+const EDGE: u32 = 0x343740;
+const BORDER: u32 = 0x3C404A;
+const HOVER: u32 = 0x31343C;
+const TEXT: u32 = 0xECEEF2;
+const DIM: u32 = 0x8E939E;
 const ACCENT: u32 = 0x4C8BF5;
-const BUTTON: u32 = 0x3A3D43;
+const BUTTON: u32 = 0x2E3138;
+const SURFACE_DARK: u32 = 0x181A1F;
 
 /// Qué hacer tras un clic en el panel.
 pub enum PanelAction {
@@ -375,7 +467,7 @@ impl LayerPanel {
                 let by = ry + (row - bs) / 2.0;
                 if l.mixed {
                     // A medias: casilla con un guion.
-                    cv.fill(bx as i32, by as i32, (bx + bs) as i32, (by + bs) as i32, ACCENT);
+                    cv.rrect(bx, by, bx + bs, by + bs, 3.5 * scale, ACCENT);
                     let s = bs / 14.0;
                     cv.fill(
                         (bx + 3.5 * s) as i32,
@@ -385,7 +477,7 @@ impl LayerPanel {
                         0xFFFFFF,
                     );
                 } else if l.visible {
-                    cv.fill(bx as i32, by as i32, (bx + bs) as i32, (by + bs) as i32, ACCENT);
+                    cv.rrect(bx, by, bx + bs, by + bs, 3.5 * scale, ACCENT);
                     let s = bs / 14.0;
                     cv.poly(
                         &[
@@ -399,14 +491,14 @@ impl LayerPanel {
                         0xFFFFFF,
                     );
                 } else {
-                    let t1 = (1.2 * scale).max(1.0);
-                    cv.fill(bx as i32, by as i32, (bx + bs) as i32, (by + bs) as i32, DIM);
-                    cv.fill(
-                        (bx + t1) as i32,
-                        (by + t1) as i32,
-                        (bx + bs - t1) as i32,
-                        (by + bs - t1) as i32,
+                    cv.rrect_framed(
+                        bx,
+                        by,
+                        bx + bs,
+                        by + bs,
+                        3.5 * scale,
                         if hover_row == Some(i) { HOVER } else { BG },
+                        DIM,
                     );
                 }
                 let tx = bx + bs + 10.0 * scale;
@@ -423,13 +515,7 @@ impl LayerPanel {
             let bh = (view * view / content).max(24.0 * scale);
             let by = head + (view - bh) * self.scroll / (content - view);
             let bw = 4.0 * scale;
-            cv.fill(
-                x0 + pw - (bw + 3.0 * scale) as i32,
-                by as i32,
-                x0 + pw - (3.0 * scale) as i32,
-                (by + bh) as i32,
-                0x55585E,
-            );
+            cv.rrect(fx + pw as f32 - bw - 3.0 * scale, by, fx + pw as f32 - 3.0 * scale, by + bh, bw * 0.5, 0x555964);
         }
 
         // Cabecera (encima de la lista).
@@ -454,14 +540,23 @@ impl LayerPanel {
                 let over = mouse.is_some_and(|(mx, my)| {
                     (by0..by1).contains(&my) && (mx < half) == (k == 0)
                 });
-                cv.fill(bx0 as i32, by0 as i32, bx1 as i32, by1 as i32, if over { 0x4A4E55 } else { BUTTON });
-                let lw = t.width(label, 12.5 * scale);
+                cv.rrect_framed(
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    6.0 * scale,
+                    if over { 0x383C46 } else { BUTTON },
+                    BORDER,
+                );
+                let ls = 12.0 * scale;
+                let lw = t.width(label, ls);
                 t.draw(
                     cv,
                     (bx0 + bx1 - lw) / 2.0,
-                    by1 - 7.0 * scale,
+                    (by0 + by1) / 2.0 + ls * 0.36,
                     label,
-                    12.5 * scale,
+                    ls,
                     TEXT,
                 );
             }
@@ -566,8 +661,7 @@ pub fn draw_input_bar_at(
     let m = (12.0 * scale) as i32;
     let x0 = (area_w - w - m).max(0);
     let y0 = m;
-    cv.fill(x0 - 1, y0 - 1, x0 + w + 1, y0 + h + 1, EDGE);
-    cv.fill(x0, y0, x0 + w, y0 + h, BG);
+    cv.rrect_framed(x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32, 7.0 * scale, BG, BORDER);
     let size = 14.0 * scale;
     let base = y0 as f32 + h as f32 / 2.0 + size * 0.36;
     let pad = 12.0 * scale;
@@ -628,7 +722,14 @@ pub fn draw_input_bar_at(
             mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
         });
         if over {
-            cv.fill(r.0, r.1 + 1, r.2, r.3 - 1, if k == BarButton::Close { 0x8A2B2B } else { 0x45484F });
+            cv.rrect(
+                r.0 as f32 + 2.0 * scale,
+                r.1 as f32 + 4.0 * scale,
+                r.2 as f32 - 2.0 * scale,
+                r.3 as f32 - 4.0 * scale,
+                5.0 * scale,
+                if k == BarButton::Close { 0x8F3232 } else { 0x3A3E47 },
+            );
         }
         let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
         let s = 5.0 * scale;
@@ -756,14 +857,12 @@ impl ActionBar {
 
     pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
         let (x0, y0, x1, y1) = self.rect;
-        let sh = (2.0 * scale) as i32;
-        cv.fill(x0 + sh, y0 + sh, x1 + sh, y1 + sh, 0x1A1B1E);
-        cv.fill(x0, y0, x1, y1, BG);
+        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 7.0 * scale, BG, BORDER);
         let size = 13.0 * scale;
         for (a, label, r) in &self.buttons {
             let over = mouse.is_some_and(|(mx, my)| self.hit(mx, my) == Some(*a));
             if over {
-                cv.fill(r.0, r.1, r.2, r.3, 0x45484F);
+                cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 5.0 * scale, HOVER);
             }
             let mut tx = r.0 as f32 + 12.0 * scale;
             if let Some(col) = swatch(*a) {
@@ -1115,6 +1214,33 @@ pub enum Tool {
 
 impl Tool {
     fn tip(self) -> &'static str {
+        #[cfg(target_os = "macos")]
+        return match self {
+            Tool::Thumbs => "Miniaturas de las páginas",
+            Tool::Open => "Abrir… (Cmd+O)",
+            Tool::Save => "Guardar (Cmd+S) · Guardar como: Cmd+Mayús+S",
+            Tool::Undo => "Deshacer (Cmd+Z)",
+            Tool::PrevPage => "Página anterior (RePág)",
+            Tool::PageField => "Ir a una página: escribe el número y pulsa Intro",
+            Tool::NextPage => "Página siguiente (AvPág)",
+            Tool::ZoomOut => "Alejar (Cmd + −)",
+            Tool::ZoomIn => "Acercar (Cmd + +)",
+            Tool::FitPage => "Página entera (Cmd+0)",
+            Tool::FitWidth => "Ancho de página (Cmd+2)",
+            Tool::AddText => "Escribir texto en la página",
+            Tool::Sign => "Firmar",
+            Tool::Note => "Nota adhesiva: clic en la página y escribe",
+            Tool::Pen => "Dibujar a mano alzada (Esc para terminar)",
+            Tool::Rect => "Rectángulo: arrastra sobre la página",
+            Tool::Ellipse => "Elipse: arrastra sobre la página",
+            Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
+            Tool::Cover => "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF",
+            Tool::Measure => "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala",
+            Tool::Search => "Buscar (Cmd+F)",
+            Tool::MeasureList => "Lista de medidas: grupos, totales y exportar a Excel (M)",
+            Tool::Layers => "Capas (L)",
+        };
+        #[cfg(not(target_os = "macos"))]
         match self {
             Tool::Thumbs => "Miniaturas de las páginas",
             Tool::Open => "Abrir… (Ctrl+O)",
@@ -1195,8 +1321,8 @@ impl Toolbar {
     }
 }
 
-const BAR: u32 = 0x232428;
-const BAR_EDGE: u32 = 0x161719;
+const BAR: u32 = 0x1D1F23;
+const BAR_EDGE: u32 = 0x30333B;
 
 /// Rectángulo hueco.
 fn frame(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, c: u32) {
@@ -1416,13 +1542,14 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
 /// se está usando al medir).
 pub fn draw_badge(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, scale: f32) {
     let size = 13.0 * scale;
-    let pad = 8.0 * scale;
-    let w = text.width(label, size) + 2.0 * pad;
-    let h = size + 2.0 * pad;
+    let pad = 9.0 * scale;
+    let dot = 8.0 * scale;
+    let w = pad + dot + 8.0 * scale + text.width(label, size) + pad;
+    let h = size + 14.0 * scale;
     let (x0, y0) = (x as f32, y as f32);
-    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x1B3A6B);
-    cv.fill(x0 as i32, y0 as i32, (x0 + 3.0 * scale) as i32, (y0 + h) as i32, 0x4C8BF5);
-    text.draw(cv, x0 + pad + 2.0 * scale, y0 + pad + size * 0.8, label, size, 0xFFFFFF);
+    cv.rrect_framed(x0, y0, x0 + w, y0 + h, 7.0 * scale, SURFACE_DARK, BORDER);
+    cv.circle(x0 + pad + dot * 0.5, y0 + h * 0.5, dot * 0.45, ACCENT);
+    text.draw(cv, x0 + pad + dot + 8.0 * scale, y0 + h * 0.5 + size * 0.36, label, size, TEXT);
 }
 
 /// Etiqueta de la escala al medir: el texto, la fiabilidad en su color y,
@@ -1441,22 +1568,23 @@ pub fn draw_scale_badge(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> (IRect, Option<IRect>) {
-    let size = 13.0 * scale;
-    let pad = 8.0 * scale;
+    let size = 12.5 * scale;
+    let pad = 10.0 * scale;
     let gap = 10.0 * scale;
+    let dot_space = 16.0 * scale;
     let tw = text.width(trust, size);
-    let bw = button.map(|b| text.width(b, size) + 2.0 * pad).unwrap_or(0.0);
-    let max = cv.w as f32 - x as f32 - 12.0 * scale - tw - bw - 3.0 * pad - gap;
+    let bw = button.map(|b| text.width(b, size) + 22.0 * scale).unwrap_or(0.0);
+    let max = cv.w as f32 - x as f32 - 14.0 * scale - tw - bw - 3.0 * pad - gap - dot_space;
     let label = text.fit(label, size, max.max(60.0 * scale));
     let lw = text.width(&label, size);
-    let h = size + 2.0 * pad;
+    let h = (30.0 * scale).round();
     let (x0, y0) = (x as f32, y as f32);
-    let w = pad + 2.0 * scale + lw + gap + tw + pad;
-    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x202329);
-    cv.fill(x0 as i32, y0 as i32, (x0 + 4.0 * scale) as i32, (y0 + h) as i32, color);
-    let base = y0 + pad + size * 0.8;
-    text.draw(cv, x0 + pad + 2.0 * scale, base, &label, size, 0xFFFFFF);
-    text.draw(cv, x0 + pad + 2.0 * scale + lw + gap, base, trust, size, color);
+    let w = pad + dot_space + lw + gap + tw + pad;
+    cv.rrect_framed(x0, y0, x0 + w, y0 + h, 7.0 * scale, 0x1E2026, BORDER);
+    cv.circle(x0 + pad + 4.0 * scale, y0 + h * 0.5, 4.0 * scale, color);
+    let base = y0 + h * 0.5 + size * 0.36;
+    text.draw(cv, x0 + pad + dot_space, base, &label, size, TEXT);
+    text.draw(cv, x0 + pad + dot_space + lw + gap, base, trust, size, color);
     let rect = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
     let btn = button.map(|b| {
         let bx0 = x0 + w + 6.0 * scale;
@@ -1464,8 +1592,8 @@ pub fn draw_scale_badge(
         let over = mouse.is_some_and(|(mx, my)| {
             (mx as i32) >= r.0 && (mx as i32) < r.2 && (my as i32) >= r.1 && (my as i32) < r.3
         });
-        cv.fill(r.0, r.1, r.2, r.3, if over { 0xF2C068 } else { color });
-        text.draw(cv, bx0 + pad, base, b, size, 0x1A1A1A);
+        cv.rrect(bx0, y0, bx0 + bw, y0 + h, 7.0 * scale, if over { 0xF0BC5E } else { color });
+        text.draw(cv, bx0 + 11.0 * scale, base, b, size, 0x181A1E);
         r
     });
     (rect, btn)
@@ -1473,10 +1601,10 @@ pub fn draw_scale_badge(
 
 /// Etiqueta oscura junto al cursor (la medida mientras se dibuja).
 pub fn draw_tag(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, scale: f32) {
-    let size = 13.0 * scale;
-    let pad = 7.0 * scale;
+    let size = 12.5 * scale;
+    let pad = 8.0 * scale;
     let w = text.width(label, size) + 2.0 * pad;
-    let h = size + 2.0 * pad;
+    let h = size + 12.0 * scale;
     let mut x0 = x as f32 + 16.0 * scale;
     let mut y0 = y as f32 + 14.0 * scale;
     if x0 + w > cv.w as f32 - 4.0 {
@@ -1485,8 +1613,8 @@ pub fn draw_tag(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, s
     if y0 + h > cv.h as f32 - 4.0 {
         y0 = y as f32 - 14.0 * scale - h;
     }
-    cv.fill(x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32, 0x101113);
-    text.draw(cv, x0 + pad, y0 + pad + size * 0.8, label, size, 0xFFFFFF);
+    cv.rrect_framed(x0, y0, x0 + w, y0 + h, 6.0 * scale, SURFACE_DARK, BORDER);
+    text.draw(cv, x0 + pad, y0 + h * 0.5 + size * 0.36, label, size, TEXT);
 }
 
 /// Dibuja la barra de herramientas (ancho de `cv`, alto `Toolbar::height`).
@@ -1575,24 +1703,35 @@ pub fn draw_toolbar(
         let over = hover == Some((*t, true)) && *on;
         if *t == Tool::PageField {
             // Campo "12 / 247" (o lo que se está escribiendo).
-            let fx0 = r.0 + (4.0 * scale) as i32;
-            let fx1 = r.2 - (4.0 * scale) as i32;
+            let fx0 = r.0 as f32 + 4.0 * scale;
+            let fx1 = r.2 as f32 - 4.0 * scale;
+            let fy0 = r.1 as f32 + 3.0 * scale;
+            let fy1 = r.3 as f32 - 3.0 * scale;
             let editing = st.goto.is_some();
-            cv.fill(fx0, r.1 + 3, fx1, r.3 - 3, if editing { 0xFFFFFF } else { 0x2E3035 });
-            if !editing {
-                frame(cv, fx0 as f32, (r.1 + 3) as f32, fx1 as f32, (r.3 - 3) as f32, 1.0, if over { 0x6A6E76 } else { 0x3F4248 });
+            if editing {
+                cv.rrect_framed(fx0, fy0, fx1, fy1, 6.0 * scale, 0xFFFFFF, ACCENT);
+            } else {
+                cv.rrect_framed(
+                    fx0,
+                    fy0,
+                    fx1,
+                    fy1,
+                    6.0 * scale,
+                    0x16181C,
+                    if over { 0x585D68 } else { 0x343842 },
+                );
             }
             let label = match &st.goto {
                 Some(g) => format!("{g}|"),
                 None if d => format!("{} / {}", st.page + 1, st.pages),
                 None => "—".into(),
             };
-            let size = 13.0 * scale;
+            let size = 12.5 * scale;
             let lw = text.width(&label, size);
             let base = (r.1 + r.3) as f32 / 2.0 + size * 0.36;
             text.draw(
                 cv,
-                (fx0 + fx1) as f32 / 2.0 - lw / 2.0,
+                (fx0 + fx1) / 2.0 - lw / 2.0,
                 base,
                 &label,
                 size,
@@ -1601,12 +1740,27 @@ pub fn draw_toolbar(
             continue;
         }
         if active {
-            cv.fill(r.0 + 2, r.1, r.2 - 2, r.3, 0x37475F);
+            cv.rrect_framed(
+                r.0 as f32 + 2.0 * scale,
+                r.1 as f32 + 1.0 * scale,
+                r.2 as f32 - 2.0 * scale,
+                r.3 as f32 - 1.0 * scale,
+                6.0 * scale,
+                0x283A56,
+                0x3F6194,
+            );
         } else if over {
-            cv.fill(r.0 + 2, r.1, r.2 - 2, r.3, 0x3A3D43);
+            cv.rrect(
+                r.0 as f32 + 2.0 * scale,
+                r.1 as f32 + 1.0 * scale,
+                r.2 as f32 - 2.0 * scale,
+                r.3 as f32 - 1.0 * scale,
+                6.0 * scale,
+                0x2E313A,
+            );
         }
         let col = if !on {
-            0x5C5F66
+            0x555964
         } else if active {
             0x9CC2FF
         } else {
@@ -1616,20 +1770,19 @@ pub fn draw_toolbar(
         if *t == Tool::Measure {
             // Flechita del desplegable a la derecha.
             cx -= 5.0 * scale;
-            let (ax, ay, k) = (r.2 as f32 - 8.0 * scale, cy + 1.0 * scale, 3.2 * scale);
+            let (ax, ay, k) = (r.2 as f32 - 9.0 * scale, cy + 1.0 * scale, 3.0 * scale);
             cv.poly(&[(ax - k, ay - k * 0.6), (ax + k, ay - k * 0.6), (ax, ay + k * 0.6)], col);
         }
         icon(cv, *t, cx, cy, s, col);
         if *t == Tool::Save && st.dirty {
             // Punto de "cambios sin guardar".
-            let dd = (4.0 * scale) as i32;
-            cv.fill(r.2 - dd * 2 - 2, r.1 + 3, r.2 - dd - 2, r.1 + 3 + dd, 0xFFB020);
+            cv.circle(r.2 as f32 - 7.5 * scale, r.1 as f32 + 6.5 * scale, 2.8 * scale, 0xF5B041);
         }
     }
     // Zoom en porcentaje.
     if d {
         let label = format!("{:.0}%", st.zoom_pct);
-        let size = 13.0 * scale;
+        let size = 12.5 * scale;
         let lw = text.width(&label, size);
         let base = (y0 + y0 + bh) as f32 / 2.0 + size * 0.36;
         text.draw(cv, zoom_x as f32 + (zoom_w as f32 - lw) / 2.0, base, &label, size, TEXT);
@@ -1640,18 +1793,18 @@ pub fn draw_toolbar(
         if let Some((_, r, _)) = bar.item_at(mouse.unwrap().0, mouse.unwrap().1) {
             let tip = t.tip();
             let size = 12.0 * scale;
-            let tw = text.width(tip, size) as i32 + (16.0 * scale) as i32;
-            let th = (24.0 * scale) as i32;
-            let tx = ((r.0 + r.2) / 2 - tw / 2).clamp(4, (w - tw - 4).max(4));
+            let tw = text.width(tip, size) as i32 + (18.0 * scale) as i32;
+            let th = (26.0 * scale) as i32;
+            let tx = ((r.0 + r.2) / 2 - tw / 2).clamp(6, (w - tw - 6).max(6));
             let ty = h + (6.0 * scale) as i32;
-            cv.fill(tx, ty, tx + tw, ty + th, 0x101113);
+            cv.rrect_framed(tx as f32, ty as f32, (tx + tw) as f32, (ty + th) as f32, 6.0 * scale, SURFACE_DARK, BORDER);
             text.draw(
                 cv,
-                tx as f32 + 8.0 * scale,
+                tx as f32 + 9.0 * scale,
                 ty as f32 + th as f32 / 2.0 + size * 0.36,
                 tip,
                 size,
-                0xF0F0F0,
+                TEXT,
             );
         }
     }
@@ -1872,18 +2025,21 @@ impl Thumbs {
                 let sel = self.selected.contains(&i);
                 // Fondo de selección; marco azul la actual, gris bajo el ratón.
                 if sel {
-                    cv.fill(
-                        (x0 - 2.0 * b) as i32,
-                        (y0 - 2.0 * b) as i32,
-                        (x0 + tw + 2.0 * b) as i32,
-                        (y0 + th + 22.0 * scale) as i32,
-                        0x34445C,
+                    cv.rrect(
+                        x0 - 2.0 * b,
+                        y0 - 2.0 * b,
+                        x0 + tw + 2.0 * b,
+                        y0 + th + 22.0 * scale,
+                        6.0 * scale,
+                        0x2A384E,
                     );
                 }
                 if i == current {
-                    cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, ACCENT);
+                    cv.rrect(x0 - b, y0 - b, x0 + tw + b, y0 + th + b, 4.0 * scale, ACCENT);
                 } else if hover == Some(i) {
-                    cv.fill((x0 - b) as i32, (y0 - b) as i32, (x0 + tw + b) as i32, (y0 + th + b) as i32, 0x6A6E76);
+                    cv.rrect(x0 - b, y0 - b, x0 + tw + b, y0 + th + b, 4.0 * scale, 0x565C68);
+                } else {
+                    cv.fill((x0 - 1.0) as i32, (y0 - 1.0) as i32, (x0 + tw + 1.0) as i32, (y0 + th + 1.0) as i32, 0x181A1F);
                 }
                 cv.fill(x0 as i32, y0 as i32, (x0 + tw) as i32, (y0 + th) as i32, 0xFFFFFF);
                 if let Some(bmp) = get(i) {
@@ -1941,7 +2097,14 @@ impl Thumbs {
         let hover_btn = mouse.and_then(|(mx, my)| self.header_hit(mx, my, w, scale));
         for (a, r) in Self::header_buttons(w, scale) {
             if hover_btn == Some(a) {
-                cv.fill(r.0 + 1, r.1, r.2 - 1, r.3, if a == ThumbAction::Delete { 0x8A2B2B } else { 0x3A3D43 });
+                cv.rrect(
+                    r.0 as f32 + 2.0 * scale,
+                    r.1 as f32 + 1.0 * scale,
+                    r.2 as f32 - 2.0 * scale,
+                    r.3 as f32 - 1.0 * scale,
+                    5.0 * scale,
+                    if a == ThumbAction::Delete { 0x8F3232 } else { 0x333741 },
+                );
             }
             let (cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
             thumb_icon(cv, a, cx, cy, 8.0 * scale, TEXT);
@@ -1950,12 +2113,12 @@ impl Thumbs {
         if let Some(a) = hover_btn {
             let tip = a.tip();
             let size = 11.5 * scale;
-            let tw = (text.width(tip, size) + 14.0 * scale) as i32;
-            let th = (22.0 * scale) as i32;
-            let tx = ((w as i32 - tw) / 2).max(2);
-            let ty = hh as i32 + (4.0 * scale) as i32;
-            cv.fill(tx, ty, tx + tw, ty + th, 0x101113);
-            text.draw(cv, tx as f32 + 7.0 * scale, ty as f32 + th as f32 / 2.0 + size * 0.36, tip, size, 0xF0F0F0);
+            let tw = (text.width(tip, size) + 16.0 * scale) as i32;
+            let th = (24.0 * scale) as i32;
+            let tx = ((w as i32 - tw) / 2).max(4);
+            let ty = hh as i32 + (5.0 * scale) as i32;
+            cv.rrect_framed(tx as f32, ty as f32, (tx + tw) as f32, (ty + th) as f32, 5.0 * scale, SURFACE_DARK, BORDER);
+            text.draw(cv, tx as f32 + 8.0 * scale, ty as f32 + th as f32 / 2.0 + size * 0.36, tip, size, TEXT);
         }
         // Que la caché no crezca sin límite.
         if self.cache.len() > 400 {
@@ -2121,7 +2284,7 @@ impl Scrollbar {
 
     pub fn draw(&self, cv: &mut Canvas, hover: bool, dragging: bool, scale: f32) {
         let (x0, y0, x1, y1) = self.track;
-        cv.fill(x0, y0, x1, y1, 0x2B2D31);
+        cv.fill(x0, y0, x1, y1, 0x222429);
         let m = (3.0 * scale) as i32;
         let (a, b, c, d) = self.thumb;
         let (a, b, c, d) = if self.vertical {
@@ -2134,25 +2297,25 @@ impl Scrollbar {
         } else if hover {
             0x8E929A
         } else {
-            0x6A6E76
+            0x5E636E
         };
-        cv.fill(a, b, c, d, col);
+        let rad = ((c - a).min(d - b) as f32) * 0.5;
+        cv.rrect(a as f32, b as f32, c as f32, d as f32, rad, col);
     }
 }
 
 /// Globo junto al tirador con la página a la que se va al arrastrar.
 pub fn draw_scroll_bubble(cv: &mut Canvas, text: &mut Text, bar: &Scrollbar, label: &str, scale: f32) {
-    let size = 13.0 * scale;
-    let tw = text.width(label, size) as i32 + (20.0 * scale) as i32;
+    let size = 12.5 * scale;
+    let tw = text.width(label, size) as i32 + (22.0 * scale) as i32;
     let th = (30.0 * scale) as i32;
     let (_, b, _, d) = bar.thumb;
     let x1 = bar.track.0 - (8.0 * scale) as i32;
     let x0 = x1 - tw;
     let cy = (b + d) / 2;
     let y0 = (cy - th / 2).clamp(4, (cv.h as i32 - th - 4).max(4));
-    cv.fill(x0 + 2, y0 + 2, x1 + 2, y0 + th + 2, 0x1A1B1E);
-    cv.fill(x0, y0, x1, y0 + th, BG);
-    text.draw(cv, x0 as f32 + 10.0 * scale, y0 as f32 + th as f32 / 2.0 + size * 0.36, label, size, TEXT);
+    cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, (y0 + th) as f32, 6.0 * scale, 0x1E2026, BORDER);
+    text.draw(cv, x0 as f32 + 11.0 * scale, y0 as f32 + th as f32 / 2.0 + size * 0.36, label, size, TEXT);
 }
 
 #[cfg(test)]
@@ -2183,40 +2346,44 @@ pub struct Menu {
     pub items: Vec<String>,
     pub rect: IRect,
     item_h: i32,
+    pad_y: i32,
     pub selected: Option<usize>,
 }
 
 impl Menu {
     pub fn layout(text: &Text, items: Vec<String>, anchor: (f64, f64, f64, f64), area: (i32, i32), selected: Option<usize>, scale: f32) -> Menu {
         let size = 13.0 * scale;
-        let item_h = (26.0 * scale) as i32;
+        let item_h = (28.0 * scale) as i32;
+        let pad_y = (5.0 * scale) as i32;
         let w = items
             .iter()
             .map(|s| text.width(s, size) as i32)
             .max()
             .unwrap_or(0)
             .max((anchor.2 - anchor.0) as i32)
-            + (24.0 * scale) as i32;
-        let h = item_h * items.len().min(12) as i32;
-        let x0 = (anchor.0 as i32).clamp(2, (area.0 - w - 2).max(2));
-        let mut y0 = anchor.3 as i32 + 2;
-        if y0 + h > area.1 - 2 {
-            y0 = (anchor.1 as i32 - h - 2).max(2);
+            + (30.0 * scale) as i32;
+        let h = item_h * items.len().min(12) as i32 + 2 * pad_y;
+        let margin = (6.0 * scale) as i32;
+        let x0 = (anchor.0 as i32).clamp(margin, (area.0 - w - margin).max(margin));
+        let mut y0 = anchor.3 as i32 + (6.0 * scale) as i32;
+        if y0 + h > area.1 - margin {
+            y0 = (anchor.1 as i32 - h - (6.0 * scale) as i32).max(margin);
         }
         Menu {
             items,
             rect: (x0, y0, x0 + w, y0 + h),
             item_h,
+            pad_y,
             selected,
         }
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let (x, y) = (x as i32, y as i32);
-        if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 || y >= self.rect.3 {
+        if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 + self.pad_y || y >= self.rect.3 - self.pad_y {
             return None;
         }
-        let i = ((y - self.rect.1) / self.item_h) as usize;
+        let i = ((y - (self.rect.1 + self.pad_y)) / self.item_h) as usize;
         (i < self.items.len()).then_some(i)
     }
 
@@ -2227,19 +2394,33 @@ impl Menu {
 
     pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
         let (x0, y0, x1, y1) = self.rect;
-        cv.fill(x0 + 2, y0 + 2, x1 + 2, y1 + 2, 0x1A1B1E);
-        cv.fill(x0 - 1, y0 - 1, x1 + 1, y1 + 1, EDGE);
-        cv.fill(x0, y0, x1, y1, BG);
+        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 8.0 * scale, 0x22242A, BORDER);
         let hover = mouse.and_then(|(x, y)| self.hit(x, y));
-        let size = 13.0 * scale;
+        let size = 12.5 * scale;
+        let inset = 5.0 * scale;
         for (i, item) in self.items.iter().enumerate().take(12) {
-            let iy = y0 + self.item_h * i as i32;
+            let iy = y0 + self.pad_y + self.item_h * i as i32;
             if hover == Some(i) {
-                cv.fill(x0, iy, x1, iy + self.item_h, 0x3A5A8C);
+                cv.rrect(
+                    x0 as f32 + inset,
+                    iy as f32 + 1.0 * scale,
+                    x1 as f32 - inset,
+                    (iy + self.item_h) as f32 - 1.0 * scale,
+                    5.0 * scale,
+                    0x2D4B7A,
+                );
             } else if self.selected == Some(i) {
-                cv.fill(x0, iy, x1, iy + self.item_h, 0x34445C);
+                cv.rrect(
+                    x0 as f32 + inset,
+                    iy as f32 + 1.0 * scale,
+                    x1 as f32 - inset,
+                    (iy + self.item_h) as f32 - 1.0 * scale,
+                    5.0 * scale,
+                    0x2A3649,
+                );
             }
-            text.draw(cv, x0 as f32 + 12.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, TEXT);
+            let tc = if hover == Some(i) { 0xFFFFFF } else { TEXT };
+            text.draw(cv, x0 as f32 + 15.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, tc);
         }
     }
 }
@@ -2481,10 +2662,10 @@ impl SignPad {
             *p = (r * 2 / 5) << 16 | (g * 2 / 5) << 8 | (b * 2 / 5);
         }
         let (x0, y0, x1, y1) = self.rect;
-        cv.fill(x0, y0, x1, y1, BG);
+        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 10.0 * scale, BG, BORDER);
         text.draw(cv, x0 as f32 + 20.0 * scale, y0 as f32 + 28.0 * scale, "Dibuja tu firma", 15.0 * scale, TEXT);
         let (a0, a1, a2, a3) = self.area;
-        cv.fill(a0, a1, a2, a3, 0xFFFFFF);
+        cv.rrect(a0 as f32, a1 as f32, a2 as f32, a3 as f32, 6.0 * scale, 0xFFFFFF);
         // Línea de firma.
         cv.fill(a0 + 20, a3 - (40.0 * scale) as i32, a2 - 20, a3 - (40.0 * scale) as i32 + 1, 0xB0B4BC);
         for s in &self.strokes {
@@ -2497,10 +2678,10 @@ impl SignPad {
             let col = match (accent, hover == Some(*b)) {
                 (true, true) => 0x5E9BFF,
                 (true, false) => ACCENT,
-                (false, true) => 0x4A4E55,
+                (false, true) => 0x3E424D,
                 (false, false) => BUTTON,
             };
-            cv.fill(r.0, r.1, r.2, r.3, col);
+            cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 6.0 * scale, col);
             let size = 13.0 * scale;
             let lw = text.width(label, size);
             text.draw(cv, (r.0 + r.2) as f32 / 2.0 - lw / 2.0, (r.1 + r.3) as f32 / 2.0 + size * 0.36, label, size, 0xFFFFFF);

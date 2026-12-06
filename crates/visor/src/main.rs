@@ -406,7 +406,13 @@ impl App {
                 }
                 t
             }
-            (None, None) => "Cota PDF — arrastra un PDF aquí o pulsa Ctrl+O".into(),
+            (None, None) => {
+                #[cfg(target_os = "macos")]
+                let k = "Cmd+O";
+                #[cfg(not(target_os = "macos"))]
+                let k = "Ctrl+O";
+                format!("Cota PDF — arrastra un PDF aquí o pulsa {k}")
+            }
         };
         w.set_title(&t);
     }
@@ -710,7 +716,7 @@ impl App {
         }
         let paper = v.measure_scale(page, pts[0]).trust() == Trust::None;
         let msg = match v.add_measure(page, kind, &pts, px / v.zoom()) {
-            Ok(l) if paper => format!("{}: {l} de papel. Esta hoja no tiene escala: Medir ▾ → Calibrar para medir en metros", kind.label()),
+            Ok(l) if paper => format!("{}: {l} de papel. Esta hoja no tiene escala: Medir → Calibrar para medir en metros", kind.label()),
             Ok(l) => format!("{}: {l} · Ctrl+Z deshace · Esc para terminar", kind.label()),
             Err(e) => format!("No se pudo medir: {e}"),
         };
@@ -785,7 +791,7 @@ impl App {
             }
             let paper = v.measure_scale(page, pa).trust() == Trust::None;
             let msg = match v.add_distance(page, pa, pb, px / v.zoom()) {
-                Ok(l) if paper => format!("Medida: {l} de papel. Esta hoja no tiene escala: Medir ▾ → Calibrar para medir en metros"),
+                Ok(l) if paper => format!("Medida: {l} de papel. Esta hoja no tiene escala: Medir → Calibrar para medir en metros"),
                 Ok(l) => format!("Medida: {l} · Ctrl+Z deshace · Esc para terminar"),
                 Err(e) => format!("No se pudo medir: {e}"),
             };
@@ -1865,10 +1871,10 @@ impl App {
         self.scale_at = Some((page, at));
         let left = list.len();
         let msg = if s.trust() == Trust::None {
-            format!("Hoja {}: sin escala. Si tiene un plano, Medir ▾ → Calibrar · quedan {left} por revisar", page + 1)
+            format!("Hoja {}: sin escala. Si tiene un plano, Medir → Calibrar · quedan {left} por revisar", page + 1)
         } else {
             format!(
-                "Hoja {}: {} sin confirmar. Si es correcta, pulsa «Es correcta» al medir (o Medir ▾) · quedan {left} por revisar",
+                "Hoja {}: {} sin confirmar. Si es correcta, pulsa «Es correcta» al medir (o en Medir) · quedan {left} por revisar",
                 page + 1,
                 describe_scale(&s)
             )

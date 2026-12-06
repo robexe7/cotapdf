@@ -6,13 +6,15 @@ use motor::medidas::{totals, Kind, Measure};
 
 use crate::ui::{Canvas, Text};
 
-const BG: u32 = 0x2B2D31;
-const EDGE: u32 = 0x1E1F22;
-const HOVER: u32 = 0x35373C;
-const TEXT: u32 = 0xE8E8EA;
-const DIM: u32 = 0x8C8F95;
-const BUTTON: u32 = 0x3A3D43;
-const ACTIVE: u32 = 0x37475F;
+const BG: u32 = 0x24262B;
+const EDGE: u32 = 0x343740;
+const BORDER: u32 = 0x3C404A;
+const HOVER: u32 = 0x31343C;
+const TEXT: u32 = 0xECEEF2;
+const DIM: u32 = 0x8E939E;
+const BUTTON: u32 = 0x2E3138;
+const ACTIVE: u32 = 0x283A56;
+const TRACK: u32 = 0x181A1F;
 
 /// Una fila del panel.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,7 +97,7 @@ pub fn describe(m: &Measure) -> String {
 pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
     let shown: Vec<usize> = (0..ms.len()).filter(|&i| page.is_none_or(|p| ms[i].0 == p)).collect();
     if shown.is_empty() {
-        let msg = if page.is_some() { "No hay medidas en esta hoja" } else { "Aún no hay medidas: usa Medir ▾" };
+        let msg = if page.is_some() { "No hay medidas en esta hoja" } else { "Aún no hay medidas: usa Medir" };
         return vec![Row::Empty(msg.into())];
     }
     let mut groups: Vec<&str> = Vec::new();
@@ -165,7 +167,7 @@ impl MeasurePanel {
 
     /// (alto de la cabecera, alto de fila, tamaño de letra)
     fn metrics(scale: f32) -> (f32, f32, f32) {
-        (160.0 * scale, 26.0 * scale, 13.0 * scale)
+        (166.0 * scale, 26.0 * scale, 13.0 * scale)
     }
 
     fn row_h(r: &Row, row: f32) -> f32 {
@@ -207,15 +209,15 @@ impl MeasurePanel {
     fn buttons(w: f32, scale: f32) -> [(f32, f32, f32, f32); 3] {
         let pad = 14.0 * scale;
         let half = w / 2.0;
-        let (a0, a1) = (42.0 * scale, 64.0 * scale);
-        let (b0, b1) = (72.0 * scale, 96.0 * scale);
-        [(pad, a0, half - 2.0 * scale, a1), (half + 2.0 * scale, a0, w - pad, a1), (pad, b0, w - pad, b1)]
+        let (a0, a1) = (40.0 * scale, 66.0 * scale);
+        let (b0, b1) = (74.0 * scale, 100.0 * scale);
+        [(pad, a0, half - 1.0 * scale, a1), (half + 1.0 * scale, a0, w - pad, a1), (pad, b0, w - pad, b1)]
     }
 
     /// Botón «Revisar ›» de la línea de escalas.
     fn review_button(w: f32, scale: f32) -> (f32, f32, f32, f32) {
         let pad = 14.0 * scale;
-        (pad, 126.0 * scale, w - pad, 150.0 * scale)
+        (pad, 128.0 * scale, w - pad, 154.0 * scale)
     }
 
     /// Clic en (x, y) relativo a la esquina del panel.
@@ -280,10 +282,10 @@ impl MeasurePanel {
             }
             match r {
                 Row::Group { name, color, count, totals } => {
-                    cv.fill(x0 + 1, (ry + 4.0 * scale) as i32, x0 + pw, (ry + rh) as i32, 0x26282C);
-                    let sw = 10.0 * scale;
+                    cv.fill(x0 + 1, (ry + 4.0 * scale) as i32, x0 + pw, (ry + rh) as i32, 0x1F2126);
+                    let sw = 9.0 * scale;
                     let sy = ry + 4.0 * scale + row * 0.5 - sw / 2.0 + 2.0 * scale;
-                    cv.fill((fx + pad) as i32, sy as i32, (fx + pad + sw) as i32, (sy + sw) as i32, *color);
+                    cv.rrect(fx + pad, sy, fx + pad + sw, sy + sw, 2.5 * scale, *color);
                     let tx = fx + pad + sw + 8.0 * scale;
                     let base = ry + 4.0 * scale + row * 0.5 + size * 0.36 + 2.0 * scale;
                     let n = format!("{count}");
@@ -300,11 +302,11 @@ impl MeasurePanel {
                 }
                 Row::Item { title, value, color, trust, .. } => {
                     if hover == Some(i) {
-                        cv.fill(x0 + 1, ry as i32, x0 + pw, (ry + rh) as i32, HOVER);
+                        cv.rrect(fx + 6.0 * scale, ry + 1.0 * scale, fx + pw as f32 - 6.0 * scale, ry + rh - 1.0 * scale, 5.0 * scale, HOVER);
                     }
-                    let d = 6.0 * scale;
-                    let (dx, dy) = (fx + pad + 2.0 * scale, ry + rh / 2.0 - d / 2.0);
-                    cv.fill(dx as i32, dy as i32, (dx + d) as i32, (dy + d) as i32, *color);
+                    let r_dot = 3.2 * scale;
+                    let (dx, dy) = (fx + pad + 5.0 * scale, ry + rh / 2.0);
+                    cv.circle(dx, dy, r_dot, *color);
                     let base = ry + rh / 2.0 + size * 0.36;
                     let edit_x = fx + pw as f32 - 30.0 * scale;
                     if let Some(t) = self.text.as_mut() {
@@ -315,17 +317,17 @@ impl MeasurePanel {
                             _ => TEXT,
                         };
                         t.draw(cv, edit_x - vw, base, value, size, vc);
-                        let tx = dx + d + 10.0 * scale;
+                        let tx = dx + r_dot + 9.0 * scale;
                         let tt = t.fit(title, size, edit_x - vw - tx - 10.0 * scale);
                         t.draw(cv, tx, base, &tt, size, 0xC8CACE);
                     }
                     // «···»: opciones (nombre y grupo).
                     let c = if hover == Some(i) && over_edit { TEXT } else { DIM };
-                    let k = (2.0 * scale).max(1.5);
+                    let k = (1.6 * scale).max(1.2);
                     for j in 0..3 {
                         let cx = edit_x + 9.0 * scale + j as f32 * 5.0 * scale;
                         let cy = ry + rh / 2.0;
-                        cv.fill((cx - k / 2.0) as i32, (cy - k / 2.0) as i32, (cx + k / 2.0).ceil() as i32, (cy + k / 2.0).ceil() as i32, c);
+                        cv.circle(cx, cy, k, c);
                     }
                 }
                 Row::Total { totals } => {
@@ -362,7 +364,7 @@ impl MeasurePanel {
             let bh = (view * view / content).max(24.0 * scale);
             let by = head + (view - bh) * self.scroll / (content - view);
             let bw = 4.0 * scale;
-            cv.fill(x0 + pw - (bw + 3.0 * scale) as i32, by as i32, x0 + pw - (3.0 * scale) as i32, (by + bh) as i32, 0x55585E);
+            cv.rrect(fx + pw as f32 - bw - 3.0 * scale, by, fx + pw as f32 - 3.0 * scale, by + bh, bw * 0.5, 0x555964);
         }
 
         // Cabecera (encima de la lista).
@@ -379,30 +381,60 @@ impl MeasurePanel {
             let iw = t.width(&info, 12.0 * scale);
             t.draw(cv, right - iw, 26.0 * scale, &info, 12.0 * scale, DIM);
             let bs = Self::buttons(pw as f32, scale);
-            let labels = ["Todo el documento", "Esta hoja", "Exportar a Excel (CSV)"];
-            for (k, (b, label)) in bs.iter().zip(labels).enumerate() {
+            // Control segmentado para «Todo el documento» / «Esta hoja».
+            cv.rrect_framed(fx + bs[0].0, bs[0].1, fx + bs[1].2, bs[0].3, 7.0 * scale, TRACK, 0x2F323B);
+            let seg_labels = ["Todo el documento", "Esta hoja"];
+            for (k, (b, label)) in bs[0..2].iter().zip(seg_labels).enumerate() {
                 let on = (k == 0 && !self.only_page) || (k == 1 && self.only_page);
                 let over = mouse.is_some_and(|(mx, my)| mx >= b.0 && mx < b.2 && my >= b.1 && my < b.3);
-                let bg = if on { ACTIVE } else if over { 0x4A4E55 } else { BUTTON };
-                cv.fill((fx + b.0) as i32, b.1 as i32, (fx + b.2) as i32, b.3 as i32, bg);
-                let ls = 12.5 * scale;
+                let m = 2.0 * scale;
+                if on {
+                    cv.rrect_framed(fx + b.0 + m, b.1 + m, fx + b.2 - m, b.3 - m, 5.0 * scale, ACTIVE, 0x3F6194);
+                } else if over {
+                    cv.rrect(fx + b.0 + m, b.1 + m, fx + b.2 - m, b.3 - m, 5.0 * scale, 0x262931);
+                }
+                let ls = 12.0 * scale;
                 let lw = t.width(label, ls);
-                let col = if on { 0x9CC2FF } else { TEXT };
+                let col = if on { 0xB8D4FF } else if over { TEXT } else { DIM };
                 t.draw(cv, fx + (b.0 + b.2 - lw) / 2.0, (b.1 + b.3) / 2.0 + ls * 0.36, label, ls, col);
             }
+            // Botón «Exportar a Excel (CSV)».
+            let eb = bs[2];
+            let e_over = mouse.is_some_and(|(mx, my)| mx >= eb.0 && mx < eb.2 && my >= eb.1 && my < eb.3);
+            cv.rrect_framed(
+                fx + eb.0,
+                eb.1,
+                fx + eb.2,
+                eb.3,
+                6.0 * scale,
+                if e_over { 0x383C46 } else { BUTTON },
+                BORDER,
+            );
+            let els = 12.0 * scale;
+            let elabel = "Exportar a Excel (CSV)";
+            let elw = t.width(elabel, els);
+            t.draw(cv, fx + (eb.0 + eb.2 - elw) / 2.0, (eb.1 + eb.3) / 2.0 + els * 0.36, elabel, els, TEXT);
+
             // Escalas del documento y «Revisar ›».
             let rb = Self::review_button(pw as f32, scale);
             let ls = 12.0 * scale;
-            let line = t.fit(&scales.text, ls, pw as f32 - 2.0 * pad - 14.0 * scale);
-            let ly = 112.0 * scale;
-            cv.fill((fx + pad) as i32, (ly - 7.0 * scale) as i32, (fx + pad + 8.0 * scale) as i32, (ly + 1.0 * scale) as i32, scales.color);
+            let line = t.fit(&scales.text, ls, pw as f32 - 2.0 * pad - 16.0 * scale);
+            let ly = 117.0 * scale;
+            cv.circle(fx + pad + 4.0 * scale, ly - 3.5 * scale, 3.8 * scale, scales.color);
             t.draw(cv, fx + pad + 14.0 * scale, ly, &line, ls, 0xC8CACE);
             if scales.review {
                 let over = mouse.is_some_and(|(mx, my)| mx >= rb.0 && mx < rb.2 && my >= rb.1 && my < rb.3);
-                cv.fill((fx + rb.0) as i32, rb.1 as i32, (fx + rb.2) as i32, rb.3 as i32, if over { 0xF2C068 } else { 0xE8A93C });
+                cv.rrect(
+                    fx + rb.0,
+                    rb.1,
+                    fx + rb.2,
+                    rb.3,
+                    6.0 * scale,
+                    if over { 0xF0BC5E } else { 0xE5A638 },
+                );
                 let label = "Revisar las hojas con la escala sin confirmar ›";
                 let lw = t.width(label, ls);
-                t.draw(cv, fx + (rb.0 + rb.2 - lw) / 2.0, (rb.1 + rb.3) / 2.0 + ls * 0.36, label, ls, 0x1A1A1A);
+                t.draw(cv, fx + (rb.0 + rb.2 - lw) / 2.0, (rb.1 + rb.3) / 2.0 + ls * 0.36, label, ls, 0x181A1E);
             }
         }
     }
