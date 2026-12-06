@@ -40,7 +40,7 @@ Built on the exact same Rust rendering core as the desktop app (`crates/movil` +
 - **Floating, dockable toolbar** (Top, Bottom, Left, or Right):
   - **Pen** and **Smart Highlighter** (multiply blend mode that auto-straightens straight strokes over text).
   - **Custom palette:** 5 customizable color slots with HSV/HEX picker + 3 quick stroke sizes and continuous width slider.
-  - **Stroke Eraser** (also triggered via the S Pen side button), **Text Boxes (`T`)** with native keyboard, **Undo**, and **Redo**.
+  - **Stroke Eraser** (also triggered via the S Pen side button), **Lasso Select** (circle strokes, highlights, or text boxes to move, copy, duplicate, delete, or paste onto any page), **Text Boxes (`T`)** with native keyboard, **Undo**, and **Redo**.
 - **Pages & Search:** Thumbnail sidebar for instant page jumps, full page management (add blank page, duplicate, rotate 90°, reorder up/down, two-tap delete), and **full-text search (`🔍`)** across the entire document.
 - **Library & Standard PDF Export:** Import multiple PDFs at once (or open via Android's *Open with* / *Share*), automatic incremental background saving without freezing the UI, and **Share / Export** back as standard PDF annotations readable in Acrobat, Preview, MuPDF, or any other viewer.
 - **Desktop preview for development:**

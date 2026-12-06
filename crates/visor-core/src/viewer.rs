@@ -1458,6 +1458,117 @@ impl Viewer {
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
+    /// Selecciona todas las anotaciones editables (tinta, subrayados, cajas de
+    /// texto, formas...) de `page` que caen dentro del polígono de lazo `poly`
+    /// (en puntos de página). Devuelve `(id, rect)` de cada una.
+    pub fn annots_in_polygon(&self, page: usize, poly: &[Pt]) -> Vec<(motor::ObjRef, [f64; 4])> {
+        if poly.len() < 3 {
+            return Vec::new();
+        }
+        let doc = &self.engine.shared.doc;
+        let Ok(list) = motor::annot::list(doc, page) else { return Vec::new() };
+        let (mut px0, mut py0, mut px1, mut py1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for p in poly {
+            px0 = px0.min(p.x as f64);
+            py0 = py0.min(p.y as f64);
+            px1 = px1.max(p.x as f64);
+            py1 = py1.max(p.y as f64);
+        }
+        let in_poly = |x: f64, y: f64| -> bool {
+            let mut inside = false;
+            let mut j = poly.len() - 1;
+            for i in 0..poly.len() {
+                let (xi, yi) = (poly[i].x as f64, poly[i].y as f64);
+                let (xj, yj) = (poly[j].x as f64, poly[j].y as f64);
+                if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        };
+        let mut out = Vec::new();
+        for a in list {
+            if a.hidden {
+                continue;
+            }
+            if matches!(a.subtype.as_str(), "Link" | "Widget" | "Popup") {
+                continue;
+            }
+            let r = [
+                a.rect[0].min(a.rect[2]),
+                a.rect[1].min(a.rect[3]),
+                a.rect[0].max(a.rect[2]),
+                a.rect[1].max(a.rect[3]),
+            ];
+            if r[2] < px0 || r[0] > px1 || r[3] < py0 || r[1] > py1 {
+                continue;
+            }
+            let cx = (r[0] + r[2]) * 0.5;
+            let cy = (r[1] + r[3]) * 0.5;
+            let hit = if a.subtype == "Ink" {
+                let pts = motor::annot::ink_points(doc, a.id);
+                if pts.is_empty() {
+                    in_poly(cx, cy)
+                } else {
+                    pts.iter().any(|p| in_poly(p.x as f64, p.y as f64)) || in_poly(cx, cy)
+                }
+            } else {
+                in_poly(cx, cy)
+                    || in_poly(r[0], r[1])
+                    || in_poly(r[2], r[1])
+                    || in_poly(r[0], r[3])
+                    || in_poly(r[2], r[3])
+                    || poly.iter().any(|p| {
+                        let (x, y) = (p.x as f64, p.y as f64);
+                        x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]
+                    })
+            };
+            if hit {
+                out.push((a.id, r));
+            }
+        }
+        out
+    }
+
+    /// Captura anotaciones en memoria para pegarlas más tarde en cualquier página.
+    pub fn snapshot_annots(&self, ids: &[motor::ObjRef]) -> motor::Result<Vec<motor::annot::AnnotClip>> {
+        motor::annot::snapshot(&self.engine.shared.doc, ids)
+    }
+
+    /// Mueve un grupo de anotaciones `(dx, dy)` puntos de página (un solo Deshacer).
+    pub fn move_annots(&mut self, page: usize, ids: &[motor::ObjRef], dx: f64, dy: f64) -> motor::Result<()> {
+        let b = motor::annot::translate_many(&self.engine.shared.doc, ids, dx, dy)?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
+    }
+
+    /// Borra un grupo de anotaciones en `page` (un solo Deshacer).
+    pub fn delete_annots(&mut self, page: usize, ids: &[motor::ObjRef]) -> motor::Result<()> {
+        let b = motor::annot::delete_many(&self.engine.shared.doc, page, ids)?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
+    }
+
+    /// Pega anotaciones capturadas en `page` desplazadas `(dx, dy)` puntos y
+    /// devuelve sus nuevos `ObjRef` (un solo Deshacer).
+    pub fn paste_annots(
+        &mut self,
+        page: usize,
+        clips: &[motor::annot::AnnotClip],
+        dx: f64,
+        dy: f64,
+    ) -> motor::Result<Vec<motor::ObjRef>> {
+        let (b, ids) = motor::annot::paste_many(&self.engine.shared.doc, page, clips, dx, dy)?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))?;
+        Ok(ids)
+    }
+
+    /// Caja de la página `page` en puntos (`[x0, y0, x1, y1]`).
+    pub fn page_media_box(&self, page: usize) -> Option<[f64; 4]> {
+        let pg = self.engine.shared.doc.page(page).ok()?;
+        let r = pg.media_box;
+        Some([r.x0, r.y0, r.x1, r.y1])
+    }
+
     pub fn set_annot_contents(&mut self, page: usize, id: motor::ObjRef, text: &str) -> motor::Result<()> {
         let b = motor::annot::set_contents(&self.engine.shared.doc, id, text)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))

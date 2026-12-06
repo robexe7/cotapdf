@@ -334,6 +334,75 @@ pub fn icon_text(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, accent: u32)
     draw_line(cv, cx - 6.0 * s, cy + 8.0 * s, cx + 6.0 * s, cy + 8.0 * s, (2.4 * s).max(1.8), accent, 255);
 }
 
+/// Icono de lazo de selección (bucle discontinuo + nudo/cuerda).
+pub fn icon_lasso(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.65 * s).max(1.2);
+    let rx = 7.4 * s;
+    let ry = 5.4 * s;
+    let oy = cy - 1.6 * s;
+    // 7 pequeños arcos discontinuos formando el lazo ovalado.
+    let segs = 7usize;
+    for i in 0..segs {
+        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU + 0.15;
+        let a1 = a0 + (std::f32::consts::TAU / segs as f32) * 0.58;
+        let p0 = (cx + rx * a0.cos(), oy + ry * a0.sin());
+        let pm = (cx + rx * ((a0 + a1) * 0.5).cos(), oy + ry * ((a0 + a1) * 0.5).sin());
+        let p1 = (cx + rx * a1.cos(), oy + ry * a1.sin());
+        draw_line(cv, p0.0, p0.1, pm.0, pm.1, t, c, 255);
+        draw_line(cv, pm.0, pm.1, p1.0, p1.1, t, c, 255);
+    }
+    // Nudo y rabito inferior del lazo.
+    fill_circle(cv, cx + 1.8 * s, oy + ry, 1.9 * s, ACCENT, 255);
+    draw_line(cv, cx + 1.8 * s, oy + ry + 1.0 * s, cx + 0.4 * s, cy + 7.4 * s, t, c, 255);
+    draw_line(cv, cx + 0.4 * s, cy + 7.4 * s, cx + 4.4 * s, cy + 8.4 * s, t, c, 255);
+}
+
+/// Dibuja una polilínea discontinua limpia (para el bucle del lazo en vivo).
+pub fn draw_dashed_polyline(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, dash: f32, gap: f32, c: u32, alpha: u8) {
+    if pts.len() < 2 {
+        return;
+    }
+    let period = (dash + gap).max(1.0);
+    let mut dist = 0.0f32;
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        let seg = (x1 - x0).hypot(y1 - y0);
+        if seg < 0.01 {
+            continue;
+        }
+        let mut t = 0.0f32;
+        while t < seg {
+            let phase = (dist + t) % period;
+            if phase < dash {
+                let step = (dash - phase).min(seg - t);
+                let u0 = t / seg;
+                let u1 = (t + step) / seg;
+                draw_line(
+                    cv,
+                    x0 + (x1 - x0) * u0,
+                    y0 + (y1 - y0) * u0,
+                    x0 + (x1 - x0) * u1,
+                    y0 + (y1 - y0) * u1,
+                    width,
+                    c,
+                    alpha,
+                );
+                t += step;
+            } else {
+                t += (period - phase).min(seg - t);
+            }
+        }
+        dist += seg;
+    }
+}
+
+/// Dibuja un rectángulo discontinuo (para la caja de selección del lazo).
+pub fn draw_dashed_rect(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, width: f32, dash: f32, gap: f32, c: u32, alpha: u8) {
+    let pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
+    draw_dashed_polyline(cv, &pts, width, dash, gap, c, alpha);
+}
+
 /// Icono de borrador inclinado.
 pub fn icon_eraser(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     // Línea de borrado.

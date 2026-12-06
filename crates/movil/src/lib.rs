@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use softbuffer::{Context, Surface};
 use visor_core::gestos::{Fling, Gesture, Gestures};
+use visor_core::motor::annot::AnnotClip;
 use visor_core::motor::render::geom::Pt;
 use visor_core::motor::ObjRef;
 use visor_core::ui::{draw_stroke_clipped, draw_stroke_multiply, Canvas, Text};
@@ -40,9 +41,10 @@ mod prefs;
 mod ui_tablet;
 
 use ui_tablet::{
-    downscale_thumb, draw_hue_bar, draw_line, draw_sv_square, fill_circle, fill_rrect, format_hex,
-    hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up, icon_back, icon_close,
-    icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page, icon_fit_width, icon_grip,
+    downscale_thumb, draw_dashed_polyline, draw_dashed_rect, draw_hue_bar, draw_line, draw_sv_square,
+    fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up,
+    icon_back, icon_close, icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page,
+    icon_fit_width, icon_grip, icon_lasso,
     icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_search, icon_share,
     icon_sidebar, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle, stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
@@ -133,17 +135,54 @@ enum Button {
     ColorPicker,
     Width(usize),
     WidthPicker,
+    Paste,
     Undo,
     Redo,
 }
 
-/// Qué hace el lápiz (o el toque en modo texto).
+/// Qué hace el lápiz (o el toque en modo texto / lazo).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink {
     Pen,
     Highlighter,
     Text,
+    Lasso,
     Eraser,
+}
+
+/// Acción de la barra flotante sobre una selección hecha con el Lazo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LassoAction {
+    Copy,
+    Duplicate,
+    Delete,
+}
+
+/// Anotaciones seleccionadas actualmente con el Lazo en una página.
+#[derive(Clone, Debug)]
+struct LassoSelection {
+    page: usize,
+    ids: Vec<ObjRef>,
+    /// Caja envolvente en puntos de página `[x0, y0, x1, y1]`.
+    rect: [f64; 4],
+}
+
+/// Arrastre activo para mover una selección del Lazo.
+struct LassoDrag {
+    id: u64,
+    start_x: f64,
+    start_y: f64,
+    cur_x: f64,
+    cur_y: f64,
+    moved: bool,
+}
+
+/// Portapapeles interno del Lazo: sobrevive al cambio de página o de herramienta.
+#[derive(Clone, Debug)]
+struct LassoClipboard {
+    clips: Vec<AnnotClip>,
+    bbox: [f64; 4],
+    source_page: usize,
 }
 
 /// Dónde se acopla la barra flotante de herramientas.
@@ -432,6 +471,20 @@ pub struct Screen {
     search_bar_rect: Option<[f64; 4]>,
     /// Botones interactivos dentro de la pastilla de búsqueda.
     search_hits: Vec<(SearchHit, [f64; 4])>,
+
+    // --- Herramienta Lazo (rodear, mover, copiar, duplicar y pegar) ---
+    /// Bucle dibujado en directo con el Lazo (en coordenadas de la vista).
+    lasso_path: Vec<(f64, f64)>,
+    /// Grupo de anotaciones actualmente seleccionadas con el Lazo.
+    lasso_sel: Option<LassoSelection>,
+    /// Arrastre activo de la caja seleccionada con el Lazo.
+    lasso_drag: Option<LassoDrag>,
+    /// Portapapeles del Lazo (copiar y pegar en la misma u otra página).
+    lasso_clip: Option<LassoClipboard>,
+    /// Caja de la pastilla flotante de acciones del Lazo (`Copiar · Duplicar · Borrar`).
+    lasso_menu_rect: Option<[f64; 4]>,
+    /// Botones interactivos de la pastilla flotante del Lazo.
+    lasso_menu_hits: Vec<(LassoAction, [f64; 4])>,
 }
 
 #[derive(Default)]
@@ -538,6 +591,12 @@ impl Screen {
             search_input_open: false,
             search_bar_rect: None,
             search_hits: Vec::new(),
+            lasso_path: Vec::new(),
+            lasso_sel: None,
+            lasso_drag: None,
+            lasso_clip: None,
+            lasso_menu_rect: None,
+            lasso_menu_hits: Vec::new(),
         }
     }
 
@@ -586,9 +645,23 @@ impl Screen {
     /// Selecciona la herramienta de lápiz (útil en capturas y pruebas).
     pub fn set_ink(&mut self, ink: Ink) {
         self.ink = ink;
-        if ink == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
+        if ink != Ink::Lasso {
+            self.clear_lasso_selection();
+        }
+        if matches!(ink, Ink::Eraser | Ink::Lasso) && matches!(self.popover, Some(Popover::Color { .. })) {
             self.popover = None;
         }
+        if ink == Ink::Lasso && matches!(self.popover, Some(Popover::Size)) {
+            self.popover = None;
+        }
+    }
+
+    fn clear_lasso_selection(&mut self) {
+        self.lasso_path.clear();
+        self.lasso_sel = None;
+        self.lasso_drag = None;
+        self.lasso_menu_rect = None;
+        self.lasso_menu_hits.clear();
     }
 
     /// Abre o cierra el panel lateral izquierdo de páginas.
@@ -605,7 +678,7 @@ impl Screen {
 
     /// Abre el selector de color/HEX para la herramienta actual (bolígrafo o subrayador).
     pub fn open_color_picker(&mut self) {
-        if self.ink == Ink::Eraser {
+        if matches!(self.ink, Ink::Eraser | Ink::Lasso) {
             self.ink = Ink::Pen;
         }
         let col = self.active_color_u32();
@@ -812,7 +885,7 @@ impl Screen {
     /// Grosor/tamaño lógico actual y rango `(min, max)` de la herramienta activa.
     fn active_width_info(&self) -> (f64, f64, f64) {
         match self.ink {
-            Ink::Pen => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
+            Ink::Pen | Ink::Lasso => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
             Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
             Ink::Text => (self.text_sizes[self.text_size_idx], TEXT_MIN, TEXT_MAX),
             Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
@@ -825,12 +898,13 @@ impl Screen {
             Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
             Ink::Text => self.text_sizes[self.text_size_idx] = w.clamp(TEXT_MIN, TEXT_MAX),
             Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
+            Ink::Lasso => {}
         }
     }
 
     fn active_width_presets(&self) -> (&[f64; 3], usize) {
         match self.ink {
-            Ink::Pen => (&self.pen_widths, self.pen_width_idx),
+            Ink::Pen | Ink::Lasso => (&self.pen_widths, self.pen_width_idx),
             Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
             Ink::Text => (&self.text_sizes, self.text_size_idx),
             Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
@@ -1145,6 +1219,7 @@ impl Screen {
         self.search_input_open = false;
         self.search_bar_rect = None;
         self.search_hits.clear();
+        self.clear_lasso_selection();
         self.pending_text = None;
         self.text_drag = None;
         self.text_tap = None;
@@ -1378,6 +1453,7 @@ impl Screen {
             self.paint_stroke(buf, w, h, bar);
             self.paint_eraser_cursor(buf, w, h);
             self.paint_text_overlay(buf, w, h, bar);
+            self.paint_lasso_overlay(buf, w, h, bar);
             if self.sidebar_open {
                 self.paint_sidebar(buf, w, h, bar);
             } else {
@@ -1411,6 +1487,8 @@ impl Screen {
             self.palette_buttons.clear();
             self.search_bar_rect = None;
             self.search_hits.clear();
+            self.lasso_menu_rect = None;
+            self.lasso_menu_hits.clear();
         }
         self.paint_popover(buf, w, h, bar);
         self.paint_message(buf, w, h);
@@ -1704,6 +1782,117 @@ impl Screen {
             fill_rrect(&mut cv, x - 3.0 * s, y - 3.0 * s, bw, bh, 6.0 * s, ACCENT, 32);
             stroke_rrect(&mut cv, x - 3.0 * s, y - 3.0 * s, bw, bh, 6.0 * s, (1.6 * s).max(1.2), ACCENT, 210);
             draw_line(&mut cv, x + 2.0 * s, y + 1.0 * s, x + 2.0 * s, y + bh - 7.0 * s, (2.0 * s).max(1.4), ACCENT, 255);
+        }
+    }
+
+    /// Devuelve el recuadro en pantalla `(x0, y0, x1, y1)` de la selección actual del Lazo
+    /// (incluyendo el desplazamiento en vivo si se está arrastrando).
+    fn lasso_screen_rect(&self, bar: f64) -> Option<[f64; 4]> {
+        let sel = self.lasso_sel.as_ref()?;
+        let v = self.viewer.as_ref()?;
+        let (bx0, by0, bx1, by1) = v.page_rect_box(sel.page, sel.rect)?;
+        let (dx, dy) = self
+            .lasso_drag
+            .as_ref()
+            .filter(|d| d.moved)
+            .map(|d| (d.cur_x - d.start_x, d.cur_y - d.start_y))
+            .unwrap_or((0.0, 0.0));
+        let pad = 6.0 * self.scale;
+        Some([
+            bx0 + dx - pad,
+            by0 + bar + dy - pad,
+            bx1 + dx + pad,
+            by1 + bar + dy + pad,
+        ])
+    }
+
+    /// Dibuja el bucle del Lazo en vivo, la caja de selección discontinua y la
+    /// pastilla flotante de acciones (`Copiar · Duplicar · Borrar`).
+    fn paint_lasso_overlay(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        self.lasso_menu_rect = None;
+        self.lasso_menu_hits.clear();
+
+        let s = self.scale as f32;
+        if self.lasso_path.len() >= 2 {
+            let sp: Vec<(f32, f32)> = self
+                .lasso_path
+                .iter()
+                .map(|&(x, y)| (x as f32, (y + bar as f64) as f32))
+                .collect();
+            let mut cv = Canvas { px: buf, w, h };
+            draw_dashed_polyline(&mut cv, &sp, (2.2 * s).max(1.4), 7.0 * s, 5.0 * s, ACCENT, 235);
+            if sp.len() >= 3 {
+                // Línea sutil de cierre entre el punto actual y el inicio del bucle.
+                draw_dashed_polyline(&mut cv, &[sp[sp.len() - 1], sp[0]], (1.5 * s).max(1.0), 4.0 * s, 5.0 * s, ACCENT, 130);
+            }
+            return;
+        }
+
+        let Some(sr) = self.lasso_screen_rect(bar as f64) else { return };
+        let dragging = self.lasso_drag.as_ref().is_some_and(|d| d.moved);
+        let x = sr[0] as f32;
+        let y = sr[1] as f32;
+        let bw = (sr[2] - sr[0]).max(20.0 * self.scale) as f32;
+        let bh = (sr[3] - sr[1]).max(20.0 * self.scale) as f32;
+
+        {
+            let mut cv = Canvas { px: buf, w, h };
+            fill_rrect(&mut cv, x, y, bw, bh, 6.0 * s, ACCENT, if dragging { 42 } else { 24 });
+            draw_dashed_rect(&mut cv, x, y, bw, bh, (2.0 * s).max(1.3), 7.0 * s, 5.0 * s, ACCENT, 240);
+            for (cx, cy) in [(x, y), (x + bw, y), (x, y + bh), (x + bw, y + bh)] {
+                fill_circle(&mut cv, cx, cy, 3.2 * s, ACCENT, 255);
+                fill_circle(&mut cv, cx, cy, 1.4 * s, 0xFFFFFF, 255);
+            }
+        }
+
+        if dragging {
+            return;
+        }
+
+        // Pastilla flotante limpia (sin sombras) con «Copiar · Duplicar · Borrar».
+        let Some(t) = self.text.as_mut() else { return };
+        let sz = 13.0 * s;
+        let items: [(LassoAction, &str, u32); 3] = [
+            (LassoAction::Copy, "Copiar", TEXT_PRIMARY),
+            (LassoAction::Duplicate, "Duplicar", TEXT_PRIMARY),
+            (LassoAction::Delete, "Borrar", 0xF87171),
+        ];
+        let pad_x = 12.0 * s;
+        let gap = 4.0 * s;
+        let outer = 5.0 * s;
+        let btn_h = 32.0 * s;
+        let widths: Vec<f32> = items.iter().map(|(_, lbl, _)| t.width(lbl, sz) + pad_x * 2.0).collect();
+        let mw: f32 = widths.iter().sum::<f32>() + outer * 2.0 + gap * (items.len() - 1) as f32;
+        let mh = btn_h + outer * 2.0;
+
+        let sidebar_x = if self.sidebar_open { self.sidebar_width as f32 } else { 0.0 };
+        let min_x = sidebar_x + 8.0 * s;
+        let max_x = (w as f32 - mw - 8.0 * s).max(min_x);
+        let mx = (x + bw * 0.5 - mw * 0.5).clamp(min_x, max_x);
+        let min_y = bar as f32 + 8.0 * s;
+        let max_y = (h as f32 - self.bottom_inset as f32 - mh - 8.0 * s).max(min_y);
+        let above = y - mh - 10.0 * s;
+        let my = if above >= min_y {
+            above
+        } else {
+            (y + bh + 10.0 * s).min(max_y)
+        };
+
+        let mut cv = Canvas { px: buf, w, h };
+        fill_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, TOOL_BAR_BG, 252);
+        stroke_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, (1.1 * s).max(1.0), BORDER, 255);
+        self.lasso_menu_rect = Some([mx as f64, my as f64, (mx + mw) as f64, (my + mh) as f64]);
+
+        let mut cx = mx + outer;
+        for ((act, lbl, col), w_btn) in items.iter().zip(&widths) {
+            let bx = cx;
+            let by = my + outer;
+            fill_rrect(&mut cv, bx, by, *w_btn, btn_h, 8.0 * s, SURFACE_ALT, 210);
+            let tw = t.width(lbl, sz);
+            t.draw(&mut cv, bx + (*w_btn - tw) * 0.5, by + btn_h * 0.5 + sz * 0.36, lbl, sz, *col);
+            self.lasso_menu_hits
+                .push((*act, [bx as f64, by as f64, (bx + *w_btn) as f64, (by + btn_h) as f64]));
+            cx += *w_btn + gap;
         }
     }
 
@@ -2474,6 +2663,7 @@ impl Screen {
         ink: Ink,
         s: f32,
         size_pill_main: f32,
+        paste_pill_main: f32,
     ) -> (f32, f32, usize, bool) {
         let pad_m = 8.0 * s;
         let handle_m = 22.0 * s;
@@ -2489,7 +2679,17 @@ impl Screen {
         let undo_m = 34.0 * s;
         let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (4.0 * tool_m + 3.0 * tool_gap) + div_m + undo_pair_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (5.0 * tool_m + 4.0 * tool_gap) + div_m + undo_pair_m;
+        if ink == Ink::Lasso {
+            let extra = if paste_pill_main > 0.0 { div_m + paste_pill_main } else { 0.0 };
+            let total_m = base_m + extra;
+            let cross = if horizontal { 48.0 * s } else { 50.0 * s };
+            return if horizontal {
+                (total_m, cross, 0, false)
+            } else {
+                (cross, total_m, 0, false)
+            };
+        }
         let widths_full = div_m + 3.0 * w_m + 2.0 * w_gap + 4.0 * s + size_pill_main;
         let widths_compact = div_m + size_pill_main;
 
@@ -2614,16 +2814,25 @@ impl Screen {
         let size_label = format!("{:.0}", cur_w.round());
         let ssz = 12.0 * s;
         let slw = t.width(&size_label, ssz);
+        let has_clip = self.lasso_clip.is_some();
+        let paste_label = "Pegar";
+        let plw = t.width(paste_label, ssz);
 
         let horiz = self.dock.is_horizontal();
         let size_pill_main = if horiz { (slw + 16.0 * s).max(34.0 * s) } else { 28.0 * s };
+        let paste_pill_main = if ink == Ink::Lasso && has_clip {
+            if horiz { (plw + 20.0 * s).max(52.0 * s) } else { 32.0 * s }
+        } else {
+            0.0
+        };
         let avail_main = if horiz {
             (wf - sidebar_x - 20.0 * s).max(200.0 * s)
         } else {
             (hf - bottom_f - bar_f - 20.0 * s).max(200.0 * s)
         };
 
-        let (pw, ph, n_swatches, show_dots) = Self::palette_metrics(horiz, avail_main, ink, s, size_pill_main);
+        let (pw, ph, n_swatches, show_dots) =
+            Self::palette_metrics(horiz, avail_main, ink, s, size_pill_main, paste_pill_main);
 
         let mut cv = Canvas { px: buf, w, h };
 
@@ -2631,12 +2840,18 @@ impl Screen {
         let (px, py) = if let Some(drag) = self.palette_drag.as_ref().filter(|d| d.dragging) {
             let prev_h = drag.preview.is_horizontal();
             let prev_pill_main = if prev_h { (slw + 16.0 * s).max(34.0 * s) } else { 28.0 * s };
+            let prev_paste_main = if ink == Ink::Lasso && has_clip {
+                if prev_h { (plw + 20.0 * s).max(52.0 * s) } else { 32.0 * s }
+            } else {
+                0.0
+            };
             let prev_avail = if prev_h {
                 (wf - sidebar_x - 20.0 * s).max(200.0 * s)
             } else {
                 (hf - bottom_f - bar_f - 20.0 * s).max(200.0 * s)
             };
-            let (gpw, gph, _, _) = Self::palette_metrics(prev_h, prev_avail, ink, s, prev_pill_main);
+            let (gpw, gph, _, _) =
+                Self::palette_metrics(prev_h, prev_avail, ink, s, prev_pill_main, prev_paste_main);
             let (gx, gy) = Self::dock_origin(drag.preview, gpw, gph, wf, hf, bar_f, bottom_f, sidebar_x, s);
             fill_rrect(&mut cv, gx, gy, gpw, gph, 16.0 * s, ACCENT, 45);
             stroke_rrect(&mut cv, gx, gy, gpw, gph, 16.0 * s, (2.0 * s).max(1.5), ACCENT, 200);
@@ -2713,8 +2928,8 @@ impl Screen {
         };
         cursor += handle_m + handle_gap;
 
-        // 1. Herramientas: Bolígrafo, Subrayador, Caja de texto, Borrador.
-        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Eraser] {
+        // 1. Herramientas: Bolígrafo, Subrayador, Caja de texto, Lazo, Borrador.
+        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Lasso, Ink::Eraser] {
             let active = ink == tool;
             let (bx, by, bw, bh) = item_rect(cursor, tool_m, 36.0 * s);
             fill_rrect(
@@ -2735,6 +2950,7 @@ impl Screen {
                 Ink::Pen => icon_pen(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
                 Ink::Highlighter => icon_highlighter(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, hl_col),
                 Ink::Text => icon_text(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
+                Ink::Lasso => icon_lasso(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
                 Ink::Eraser => icon_eraser(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
             }
             self.palette_buttons
@@ -2743,86 +2959,103 @@ impl Screen {
         }
         cursor -= tool_gap;
 
-        // 2. Colores predeterminados + rueda HEX (para bolígrafo y subrayador).
-        if ink != Ink::Eraser {
+        if ink == Ink::Lasso {
+            if paste_pill_main > 0.0 {
+                draw_div(&mut cv, cursor);
+                cursor += div_m;
+                let (px_b, py_b, pw_b, ph_b) = item_rect(cursor, paste_pill_main, if horiz { 32.0 * s } else { 36.0 * s });
+                let pr = 9.0 * s;
+                fill_rrect(&mut cv, px_b, py_b, pw_b, ph_b, pr, ACCENT_SOFT, 255);
+                stroke_rrect(&mut cv, px_b, py_b, pw_b, ph_b, pr, (1.3 * s).max(1.0), ACCENT, 255);
+                let lbl = if horiz { paste_label } else { "P" };
+                let lw = t.width(lbl, ssz);
+                t.draw(&mut cv, px_b + (pw_b - lw) * 0.5, py_b + ph_b * 0.5 + ssz * 0.35, lbl, ssz, TEXT_PRIMARY);
+                self.palette_buttons
+                    .push((Button::Paste, [px_b as f64, py_b as f64, (px_b + pw_b) as f64, (py_b + ph_b) as f64]));
+                cursor += paste_pill_main;
+            }
+        } else {
+            // 2. Colores predeterminados + rueda HEX (para bolígrafo, subrayador y texto).
+            if ink != Ink::Eraser {
+                draw_div(&mut cv, cursor);
+                cursor += div_m;
+
+                for k in 0..n_swatches {
+                    let (bx, by, bw, bh) = item_rect(cursor, sw_m, 34.0 * s);
+                    let cx = bx + bw * 0.5;
+                    let cy = by + bh * 0.5;
+                    let selected = k == sel_col;
+                    let r = if selected { 10.5 * s } else { 8.8 * s };
+                    if selected {
+                        stroke_circle(&mut cv, cx, cy, r + 2.4 * s, (1.9 * s).max(1.4), 0xFFFFFF, 240);
+                    }
+                    fill_circle(&mut cv, cx, cy, r, palette[k], 255);
+                    stroke_circle(&mut cv, cx, cy, r, (1.0 * s).max(1.0), 0xFFFFFF, if selected { 90 } else { 65 });
+                    self.palette_buttons
+                        .push((Button::Color(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
+                    cursor += sw_m + sw_gap;
+                }
+                // Botón rueda cromática / código HEX.
+                let (wx, wy, ww, wh) = item_rect(cursor, wheel_m, 34.0 * s);
+                if color_open {
+                    fill_rrect(&mut cv, wx, wy, ww, wh, 9.0 * s, ACCENT_SOFT, 255);
+                    stroke_rrect(&mut cv, wx, wy, ww, wh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                }
+                icon_color_wheel(&mut cv, wx + ww * 0.5, wy + wh * 0.5, 10.0 * s);
+                fill_circle(&mut cv, wx + ww * 0.5, wy + wh * 0.5, 4.0 * s, active_col, 255);
+                self.palette_buttons
+                    .push((Button::ColorPicker, [wx as f64, wy as f64, (wx + ww) as f64, (wy + wh) as f64]));
+                cursor += wheel_m;
+            }
+
+            // 3. Grosores rápidos + pastilla numérica (deslizador y modo recto del subrayador).
             draw_div(&mut cv, cursor);
             cursor += div_m;
 
-            for k in 0..n_swatches {
-                let (bx, by, bw, bh) = item_rect(cursor, sw_m, 34.0 * s);
-                let cx = bx + bw * 0.5;
-                let cy = by + bh * 0.5;
-                let selected = k == sel_col;
-                let r = if selected { 10.5 * s } else { 8.8 * s };
-                if selected {
-                    stroke_circle(&mut cv, cx, cy, r + 2.4 * s, (1.9 * s).max(1.4), 0xFFFFFF, 240);
+            if show_dots {
+                for k in 0..3 {
+                    let active = k == sel_w;
+                    let (bx, by, bw, bh) = item_rect(cursor, w_m, 32.0 * s);
+                    fill_rrect(
+                        &mut cv,
+                        bx,
+                        by,
+                        bw,
+                        bh,
+                        9.0 * s,
+                        if active { ACCENT_SOFT } else { SURFACE_ALT },
+                        if active { 255 } else { 140 },
+                    );
+                    if active {
+                        stroke_rrect(&mut cv, bx, by, bw, bh, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
+                    }
+                    let frac = ((w_presets[k] - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
+                    let dot_r = (2.8 + frac * 6.0) * s;
+                    let cx = bx + bw * 0.5;
+                    let cy = by + bh * 0.5;
+                    if ink == Ink::Eraser {
+                        stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                    } else {
+                        fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                    }
+                    self.palette_buttons
+                        .push((Button::Width(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
+                    cursor += w_m + w_gap;
                 }
-                fill_circle(&mut cv, cx, cy, r, palette[k], 255);
-                stroke_circle(&mut cv, cx, cy, r, (1.0 * s).max(1.0), 0xFFFFFF, if selected { 90 } else { 65 });
-                self.palette_buttons
-                    .push((Button::Color(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
-                cursor += sw_m + sw_gap;
+                cursor += 1.0 * s;
             }
-            // Botón rueda cromática / código HEX.
-            let (wx, wy, ww, wh) = item_rect(cursor, wheel_m, 34.0 * s);
-            if color_open {
-                fill_rrect(&mut cv, wx, wy, ww, wh, 9.0 * s, ACCENT_SOFT, 255);
-                stroke_rrect(&mut cv, wx, wy, ww, wh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+
+            let (sx, sy, sw_p, sh_p) = item_rect(cursor, size_pill_main, if horiz { 30.0 * s } else { 36.0 * s });
+            let pr = sw_p.min(sh_p) * 0.5;
+            fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+            if size_open {
+                stroke_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, (1.3 * s).max(1.0), ACCENT, 255);
             }
-            icon_color_wheel(&mut cv, wx + ww * 0.5, wy + wh * 0.5, 10.0 * s);
-            fill_circle(&mut cv, wx + ww * 0.5, wy + wh * 0.5, 4.0 * s, active_col, 255);
+            t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
             self.palette_buttons
-                .push((Button::ColorPicker, [wx as f64, wy as f64, (wx + ww) as f64, (wy + wh) as f64]));
-            cursor += wheel_m;
+                .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
+            cursor += size_pill_main;
         }
-
-        // 3. Grosores rápidos + pastilla numérica (deslizador y modo recto del subrayador).
-        draw_div(&mut cv, cursor);
-        cursor += div_m;
-
-        if show_dots {
-            for k in 0..3 {
-                let active = k == sel_w;
-                let (bx, by, bw, bh) = item_rect(cursor, w_m, 32.0 * s);
-                fill_rrect(
-                    &mut cv,
-                    bx,
-                    by,
-                    bw,
-                    bh,
-                    9.0 * s,
-                    if active { ACCENT_SOFT } else { SURFACE_ALT },
-                    if active { 255 } else { 140 },
-                );
-                if active {
-                    stroke_rrect(&mut cv, bx, by, bw, bh, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
-                }
-                let frac = ((w_presets[k] - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
-                let dot_r = (2.8 + frac * 6.0) * s;
-                let cx = bx + bw * 0.5;
-                let cy = by + bh * 0.5;
-                if ink == Ink::Eraser {
-                    stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
-                } else {
-                    fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
-                }
-                self.palette_buttons
-                    .push((Button::Width(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
-                cursor += w_m + w_gap;
-            }
-            cursor += 1.0 * s;
-        }
-
-        let (sx, sy, sw_p, sh_p) = item_rect(cursor, size_pill_main, if horiz { 30.0 * s } else { 36.0 * s });
-        let pr = sw_p.min(sh_p) * 0.5;
-        fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
-        if size_open {
-            stroke_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, (1.3 * s).max(1.0), ACCENT, 255);
-        }
-        t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
-        self.palette_buttons
-            .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
-        cursor += size_pill_main;
 
         // 4. Deshacer y Rehacer integrados en la paleta de herramientas.
         draw_div(&mut cv, cursor);
@@ -3074,7 +3307,7 @@ impl Screen {
 
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Pen => "Grosor del bolígrafo",
+                    Ink::Pen | Ink::Lasso => "Grosor del bolígrafo",
                     Ink::Highlighter => "Grosor del subrayador",
                     Ink::Text => "Tamaño del texto",
                     Ink::Eraser => "Grosor del borrador",
@@ -3456,6 +3689,7 @@ impl Screen {
                     Ink::Highlighter => self.hl_width_idx = k.min(2),
                     Ink::Text => self.text_size_idx = k.min(2),
                     Ink::Eraser => self.eraser_width_idx = k.min(2),
+                    Ink::Lasso => {}
                 }
                 self.persist_prefs();
             }
@@ -3819,6 +4053,12 @@ impl Screen {
             }
             return (None, r);
         }
+        if let Some(r) = self.handle_lasso_ui(id, phase, x, y) {
+            if r {
+                self.invalidate_frame();
+            }
+            return (None, r);
+        }
         let bar = self.bar_height();
         let events = match phase {
             TouchPhase::Started => {
@@ -3906,6 +4146,14 @@ impl Screen {
             }
             return (None, r);
         }
+        if !eraser {
+            if let Some(r) = self.handle_lasso_ui(PEN_ID, phase, x, y) {
+                if r {
+                    self.invalidate_frame();
+                }
+                return (None, r);
+            }
+        }
         let top = self.bar_height();
         match phase {
             TouchPhase::Started => {
@@ -3929,6 +4177,15 @@ impl Screen {
                     };
                 }
                 let tool = if eraser { Ink::Eraser } else { self.ink };
+                if tool == Ink::Lasso {
+                    self.eraser_pos = None;
+                    self.stroke = None;
+                    self.text_drag = None;
+                    self.text_tap = None;
+                    self.clear_lasso_selection();
+                    self.lasso_path.push((x, y - top));
+                    return (None, true);
+                }
                 if tool == Ink::Text {
                     self.eraser_pos = None;
                     self.stroke = None;
@@ -3961,6 +4218,15 @@ impl Screen {
                 (None, true)
             }
             TouchPhase::Moved => {
+                if !self.lasso_path.is_empty() {
+                    let (vx, vy) = (x, y - top);
+                    if self.lasso_path.last().is_none_or(|&(lx, ly)| (vx - lx).hypot(vy - ly) >= 3.0) {
+                        self.lasso_path.push((vx, vy));
+                        self.invalidate_frame();
+                        return (None, true);
+                    }
+                    return (None, false);
+                }
                 if let Some(td) = self.text_drag.as_mut() {
                     td.cur_x = x;
                     td.cur_y = y;
@@ -3995,6 +4261,11 @@ impl Screen {
                 self.live.prev_hl_rect = None;
                 self.live.hl_base = Vec::new();
                 self.eraser_pos = None;
+                if !self.lasso_path.is_empty() {
+                    self.lasso_path.push((x, y - top));
+                    self.commit_lasso_loop();
+                    return (None, true);
+                }
                 if let Some(td) = self.text_drag.take() {
                     if td.moved {
                         if let Some(v) = self.viewer.as_mut() {
@@ -4043,6 +4314,8 @@ impl Screen {
                 self.live.hl_base = Vec::new();
                 self.eraser_pos = None;
                 self.stroke = None;
+                self.lasso_path.clear();
+                self.lasso_drag = None;
                 self.text_drag = None;
                 self.text_tap = None;
                 (None, true)
@@ -4068,7 +4341,7 @@ impl Screen {
     /// Guarda el trazo terminado como tinta del PDF.
     fn commit_stroke(&mut self) {
         let Some((tool, pts)) = self.stroke.take() else { return };
-        if tool == Ink::Eraser {
+        if matches!(tool, Ink::Eraser | Ink::Lasso) {
             return;
         }
         let pts = if tool == Ink::Highlighter && self.straight_highlight {
@@ -4088,6 +4361,244 @@ impl Screen {
             Ok(()) => self.schedule_autosave(),
             Err(e) => self.message = Some(format!("No se pudo pintar: {e}")),
         }
+    }
+
+    /// Interacción con la pastilla flotante del Lazo (`Copiar · Duplicar · Borrar`)
+    /// y arrastre directo de la caja seleccionada (tanto con dedo como con lápiz).
+    fn handle_lasso_ui(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> Option<bool> {
+        let top = self.bar_height();
+        if let Some(drag) = self.lasso_drag.as_mut() {
+            if drag.id == id {
+                match phase {
+                    TouchPhase::Moved => {
+                        drag.cur_x = x;
+                        drag.cur_y = y;
+                        if !drag.moved && (x - drag.start_x).hypot(y - drag.start_y) > 6.0 * self.scale {
+                            drag.moved = true;
+                        }
+                        return Some(drag.moved);
+                    }
+                    TouchPhase::Ended => {
+                        let d = self.lasso_drag.take()?;
+                        if d.moved {
+                            if let (Some(sel), Some(v)) = (self.lasso_sel.as_mut(), self.viewer.as_mut()) {
+                                if let (Some(p0), Some(p1)) = (
+                                    v.page_point_on(sel.page, d.start_x, d.start_y - top),
+                                    v.page_point_on(sel.page, x, y - top),
+                                ) {
+                                    let dx = p1.x as f64 - p0.x as f64;
+                                    let dy = p1.y as f64 - p0.y as f64;
+                                    match v.move_annots(sel.page, &sel.ids, dx, dy) {
+                                        Ok(()) => {
+                                            sel.rect[0] += dx;
+                                            sel.rect[1] += dy;
+                                            sel.rect[2] += dx;
+                                            sel.rect[3] += dy;
+                                            self.schedule_autosave();
+                                        }
+                                        Err(e) => self.message = Some(format!("No se pudo mover la selección: {e}")),
+                                    }
+                                }
+                            }
+                        }
+                        return Some(true);
+                    }
+                    TouchPhase::Cancelled => {
+                        self.lasso_drag = None;
+                        return Some(true);
+                    }
+                    TouchPhase::Started => {}
+                }
+            }
+        }
+
+        // Toque en la pastilla flotante (`Copiar · Duplicar · Borrar`).
+        if let Some(mr) = self.lasso_menu_rect {
+            if x >= mr[0] && x < mr[2] && y >= mr[1] && y < mr[3] {
+                if phase == TouchPhase::Started {
+                    let hit = self
+                        .lasso_menu_hits
+                        .iter()
+                        .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                        .map(|(a, _)| *a);
+                    match hit {
+                        Some(LassoAction::Copy) => self.lasso_copy(),
+                        Some(LassoAction::Duplicate) => self.lasso_duplicate(),
+                        Some(LassoAction::Delete) => self.lasso_delete(),
+                        None => {}
+                    }
+                    return Some(true);
+                }
+                return Some(false);
+            }
+        }
+
+        // Inicio de arrastre dentro de la caja seleccionada del Lazo.
+        if phase == TouchPhase::Started {
+            if let Some(sr) = self.lasso_screen_rect(top) {
+                let pad = 8.0 * self.scale;
+                if x >= sr[0] - pad && x <= sr[2] + pad && y >= sr[1] - pad && y <= sr[3] + pad {
+                    self.fling = None;
+                    self.gestures.cancel();
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.set_pinching(false);
+                    }
+                    self.lasso_drag = Some(LassoDrag {
+                        id,
+                        start_x: x,
+                        start_y: y,
+                        cur_x: x,
+                        cur_y: y,
+                        moved: false,
+                    });
+                    return Some(true);
+                }
+            }
+        }
+        None
+    }
+
+    /// Cierra el bucle trazado con el Lazo y selecciona todas las anotaciones encerradas.
+    fn commit_lasso_loop(&mut self) {
+        let pts = std::mem::take(&mut self.lasso_path);
+        if pts.len() < 3 {
+            self.clear_lasso_selection();
+            return;
+        }
+        let Some(v) = self.viewer.as_ref() else { return };
+        let Some(page) = pts.iter().find_map(|&(x, y)| v.page_point(x, y).map(|h| h.0)) else {
+            self.clear_lasso_selection();
+            return;
+        };
+        let poly: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
+        let found = v.annots_in_polygon(page, &poly);
+        if found.is_empty() {
+            self.clear_lasso_selection();
+            return;
+        }
+        let mut bbox = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        let mut ids = Vec::with_capacity(found.len());
+        for (id, r) in found {
+            ids.push(id);
+            bbox[0] = bbox[0].min(r[0]);
+            bbox[1] = bbox[1].min(r[1]);
+            bbox[2] = bbox[2].max(r[2]);
+            bbox[3] = bbox[3].max(r[3]);
+        }
+        self.lasso_sel = Some(LassoSelection { page, ids, rect: bbox });
+    }
+
+    /// Copia las anotaciones seleccionadas al portapapeles del Lazo.
+    pub fn lasso_copy(&mut self) {
+        let Some(sel) = self.lasso_sel.as_ref() else { return };
+        let Some(v) = self.viewer.as_ref() else { return };
+        match v.snapshot_annots(&sel.ids) {
+            Ok(clips) if !clips.is_empty() => {
+                let n = clips.len();
+                self.lasso_clip = Some(LassoClipboard {
+                    clips,
+                    bbox: sel.rect,
+                    source_page: sel.page,
+                });
+                self.message = Some(format!(
+                    "Copiado ({n}) · pulsa Pegar aquí o en cualquier página"
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => self.message = Some(format!("No se pudo copiar: {e}")),
+        }
+    }
+
+    /// Duplica las anotaciones seleccionadas al lado y selecciona la copia para moverla.
+    pub fn lasso_duplicate(&mut self) {
+        let Some(sel) = self.lasso_sel.clone() else { return };
+        let Some(v) = self.viewer.as_mut() else { return };
+        let clips = match v.snapshot_annots(&sel.ids) {
+            Ok(c) if !c.is_empty() => c,
+            Ok(_) => return,
+            Err(e) => {
+                self.message = Some(format!("No se pudo duplicar: {e}"));
+                return;
+            }
+        };
+        let (dx, dy) = Self::clamp_paste_delta(sel.rect, 18.0, -18.0, v.page_media_box(sel.page));
+        match v.paste_annots(sel.page, &clips, dx, dy) {
+            Ok(new_ids) => {
+                self.lasso_sel = Some(LassoSelection {
+                    page: sel.page,
+                    ids: new_ids,
+                    rect: [sel.rect[0] + dx, sel.rect[1] + dy, sel.rect[2] + dx, sel.rect[3] + dy],
+                });
+                self.schedule_autosave();
+            }
+            Err(e) => self.message = Some(format!("No se pudo duplicar: {e}")),
+        }
+    }
+
+    /// Pega el portapapeles del Lazo en la página visible actual y selecciona la copia.
+    pub fn lasso_paste(&mut self) {
+        let Some(clip) = self.lasso_clip.clone() else { return };
+        let top = self.bar_height();
+        let view_w = self.width.max(1.0);
+        let view_h = (self.height - top).max(1.0);
+        let Some(v) = self.viewer.as_mut() else { return };
+        let page = v.current_page();
+        let orig_visible = page == clip.source_page
+            && v.page_rect_box(page, clip.bbox).is_some_and(|(x0, y0, x1, y1)| {
+                x1 > 0.0 && x0 < view_w && y1 > 0.0 && y0 < view_h
+            });
+        let (raw_dx, raw_dy) = if orig_visible {
+            (22.0, -22.0)
+        } else if let Some(center) = v.page_point_on(page, view_w * 0.5, view_h * 0.5) {
+            let cx = (clip.bbox[0] + clip.bbox[2]) * 0.5;
+            let cy = (clip.bbox[1] + clip.bbox[3]) * 0.5;
+            (center.x as f64 - cx, center.y as f64 - cy)
+        } else {
+            (0.0, 0.0)
+        };
+        let (dx, dy) = Self::clamp_paste_delta(clip.bbox, raw_dx, raw_dy, v.page_media_box(page));
+        match v.paste_annots(page, &clip.clips, dx, dy) {
+            Ok(new_ids) => {
+                let rect = [
+                    clip.bbox[0] + dx,
+                    clip.bbox[1] + dy,
+                    clip.bbox[2] + dx,
+                    clip.bbox[3] + dy,
+                ];
+                self.ink = Ink::Lasso;
+                self.lasso_sel = Some(LassoSelection { page, ids: new_ids, rect });
+                self.message = None;
+                self.schedule_autosave();
+            }
+            Err(e) => self.message = Some(format!("No se pudo pegar: {e}")),
+        }
+    }
+
+    /// Borra todas las anotaciones seleccionadas por el Lazo en un solo paso de Deshacer.
+    pub fn lasso_delete(&mut self) {
+        let Some(sel) = self.lasso_sel.clone() else { return };
+        let Some(v) = self.viewer.as_mut() else { return };
+        match v.delete_annots(sel.page, &sel.ids) {
+            Ok(()) => {
+                self.clear_lasso_selection();
+                self.schedule_autosave();
+            }
+            Err(e) => self.message = Some(format!("No se pudo borrar: {e}")),
+        }
+    }
+
+    fn clamp_paste_delta(bbox: [f64; 4], dx: f64, dy: f64, page_box: Option<[f64; 4]>) -> (f64, f64) {
+        let Some(mb) = page_box else { return (dx, dy) };
+        let bw = bbox[2] - bbox[0];
+        let bh = bbox[3] - bbox[1];
+        let margin = 8.0;
+        let min_x = mb[0] + margin;
+        let max_x = (mb[2] - margin - bw).max(min_x);
+        let min_y = mb[1] + margin;
+        let max_y = (mb[3] - margin - bh).max(min_y);
+        let nx = (bbox[0] + dx).clamp(min_x, max_x);
+        let ny = (bbox[1] + dy).clamp(min_y, max_y);
+        (nx - bbox[0], ny - bbox[1])
     }
 
     /// Rueda del ratón (escritorio): desplaza el panel lateral, hace zoom o desplaza la biblioteca.
@@ -4246,21 +4757,32 @@ impl Screen {
             }
             Button::Tool(t) => {
                 if self.ink == t {
-                    // Volver a pulsar la herramienta activa abre/cierra su selector de grosor.
-                    if matches!(self.popover, Some(Popover::Size)) {
+                    if t == Ink::Lasso {
+                        self.popover = None;
+                    } else if matches!(self.popover, Some(Popover::Size)) {
                         self.popover = None;
                     } else {
                         self.open_size_picker();
                     }
                 } else {
                     self.ink = t;
+                    if t != Ink::Lasso {
+                        self.clear_lasso_selection();
+                    }
                     self.persist_prefs();
-                    if t == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
+                    if t == Ink::Lasso {
+                        self.popover = None;
+                    } else if t == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
                         self.popover = None;
                     } else if let Some(Popover::Color { .. }) = self.popover {
                         self.open_color_picker();
                     }
                 }
+                return None;
+            }
+            Button::Paste => {
+                self.popover = None;
+                self.lasso_paste();
                 return None;
             }
             Button::Color(k) => {
@@ -4319,6 +4841,7 @@ impl Screen {
                         self.eraser_width_idx = k;
                         s
                     }
+                    Ink::Lasso => false,
                 };
                 if !already {
                     self.persist_prefs();
@@ -4345,6 +4868,9 @@ impl Screen {
             _ => {}
         }
         self.popover = None;
+        if matches!(b, Button::Undo | Button::Redo) {
+            self.clear_lasso_selection();
+        }
         let v = self.viewer.as_mut()?;
         match b {
             Button::Prev => {
@@ -6001,6 +6527,163 @@ mod tests {
         assert!(s.has_document());
 
         s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazo_rodear_mover_copiar_pegar_otra_pagina_duplicar_y_borrar() {
+        let dir = std::env::temp_dir().join(format!("cota_lasso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("apuntes.pdf");
+        {
+            use visor_core::motor::object::{Dict, Object};
+            use visor_core::motor::writer::write_fresh;
+            let mut cat = Dict::new();
+            cat.insert(b"Type".to_vec(), Object::Name(b"Catalog".to_vec()));
+            cat.insert(b"Pages".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            let mut pages = Dict::new();
+            pages.insert(b"Type".to_vec(), Object::Name(b"Pages".to_vec()));
+            pages.insert(b"Kids".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(3, 0))]));
+            pages.insert(b"Count".to_vec(), Object::Int(1));
+            let mut pg = Dict::new();
+            pg.insert(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            pg.insert(b"Parent".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            pg.insert(
+                b"MediaBox".to_vec(),
+                Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(595), Object::Int(842)]),
+            );
+            let bytes = write_fresh(&[Object::Dict(cat), Object::Dict(pages), Object::Dict(pg)], ObjRef::new(1, 0), None);
+            std::fs::write(&pdf_path, bytes).unwrap();
+        }
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert!(s.add_blank_page());
+        s.viewer.as_mut().unwrap().goto_page(0);
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+
+        // 1. Pintar 2 trazos de bolígrafo + 1 subrayado dentro de [200..420, 320..460]
+        //    y 1 trazo fuera (abajo a la derecha) que NO debe quedar seleccionado.
+        s.set_ink(Ink::Pen);
+        s.pen(TouchPhase::Started, 230.0, top + 350.0, false);
+        s.pen(TouchPhase::Moved, 360.0, top + 360.0, false);
+        s.pen(TouchPhase::Ended, 360.0, top + 360.0, false);
+
+        s.pen(TouchPhase::Started, 240.0, top + 400.0, false);
+        s.pen(TouchPhase::Moved, 350.0, top + 410.0, false);
+        s.pen(TouchPhase::Ended, 350.0, top + 410.0, false);
+
+        s.set_ink(Ink::Highlighter);
+        s.pen(TouchPhase::Started, 225.0, top + 435.0, false);
+        s.pen(TouchPhase::Moved, 380.0, top + 435.0, false);
+        s.pen(TouchPhase::Ended, 380.0, top + 435.0, false);
+
+        // Trazo fuera del lazo.
+        s.set_ink(Ink::Pen);
+        s.pen(TouchPhase::Started, 700.0, top + 900.0, false);
+        s.pen(TouchPhase::Moved, 820.0, top + 920.0, false);
+        s.pen(TouchPhase::Ended, 820.0, top + 920.0, false);
+
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 4);
+
+        // 2. Seleccionar la herramienta Lazo y rodear solo los 3 primeros trazos.
+        s.set_ink(Ink::Lasso);
+        s.paint(&mut buf, w, h);
+        assert!(s.palette_buttons.iter().any(|(b, _)| *b == Button::Tool(Ink::Lasso)));
+        let loop_pts = [
+            (180.0, top + 310.0),
+            (430.0, top + 310.0),
+            (430.0, top + 480.0),
+            (180.0, top + 480.0),
+            (180.0, top + 310.0),
+        ];
+        s.pen(TouchPhase::Started, loop_pts[0].0, loop_pts[0].1, false);
+        for &(x, y) in &loop_pts[1..] {
+            s.pen(TouchPhase::Moved, x, y, false);
+        }
+        s.pen(TouchPhase::Ended, loop_pts[0].0, loop_pts[0].1, false);
+
+        let sel = s.lasso_sel.clone().expect("el lazo debe seleccionar los 3 trazos");
+        assert_eq!(sel.page, 0);
+        assert_eq!(sel.ids.len(), 3, "solo los 3 trazos rodeados, no el de abajo");
+        let rect_before = sel.rect;
+
+        // 3. Arrastrar la caja seleccionada para mover los 3 juntos (1 solo Undo).
+        s.paint(&mut buf, w, h);
+        assert!(s.lasso_menu_rect.is_some(), "debe aparecer la pastilla Copiar/Duplicar/Borrar");
+        let sr = s.lasso_screen_rect(top).unwrap();
+        let (cx, cy) = ((sr[0] + sr[2]) * 0.5, (sr[1] + sr[3]) * 0.5);
+        s.touch(10, TouchPhase::Started, cx, cy);
+        s.touch(10, TouchPhase::Moved, cx + 110.0, cy + 70.0);
+        s.touch(10, TouchPhase::Ended, cx + 110.0, cy + 70.0);
+        let rect_after = s.lasso_sel.as_ref().unwrap().rect;
+        assert!((rect_after[0] - rect_before[0]).abs() > 20.0, "los 3 trazos debieron moverse juntos");
+
+        // 4. Copiar desde la pastilla flotante -> aparece el botón «Pegar» en la barra.
+        s.paint(&mut buf, w, h);
+        let copy_r = s
+            .lasso_menu_hits
+            .iter()
+            .find(|(a, _)| *a == LassoAction::Copy)
+            .expect("botón Copiar")
+            .1;
+        s.touch(11, TouchPhase::Started, (copy_r[0] + copy_r[2]) * 0.5, (copy_r[1] + copy_r[3]) * 0.5);
+        assert!(s.lasso_clip.is_some());
+        s.paint(&mut buf, w, h);
+        let paste_r = s
+            .palette_buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Paste)
+            .expect("botón Pegar en la barra flotante")
+            .1;
+
+        // 5. Cambiar a la página 2 (índice 1) y pulsar «Pegar» -> pega los 3 trazos allí.
+        s.viewer.as_mut().unwrap().goto_page(1);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).len(), 0);
+        s.touch(12, TouchPhase::Started, (paste_r[0] + paste_r[2]) * 0.5, (paste_r[1] + paste_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).len(), 3, "debe pegar los 3 trazos en página 2");
+        assert_eq!(s.lasso_sel.as_ref().map(|x| (x.page, x.ids.len())), Some((1, 3)));
+
+        // 6. Duplicar la selección pegada en página 2 -> pasa de 3 a 6 anotaciones.
+        s.paint(&mut buf, w, h);
+        let dup_r = s
+            .lasso_menu_hits
+            .iter()
+            .find(|(a, _)| *a == LassoAction::Duplicate)
+            .expect("botón Duplicar")
+            .1;
+        s.touch(13, TouchPhase::Started, (dup_r[0] + dup_r[2]) * 0.5, (dup_r[1] + dup_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).len(), 6);
+
+        // 7. Borrar el duplicado -> vuelve a 3, y un solo Undo recupera los 3 borrados.
+        s.paint(&mut buf, w, h);
+        let del_r = s
+            .lasso_menu_hits
+            .iter()
+            .find(|(a, _)| *a == LassoAction::Delete)
+            .expect("botón Borrar")
+            .1;
+        s.touch(14, TouchPhase::Started, (del_r[0] + del_r[2]) * 0.5, (del_r[1] + del_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).len(), 3);
+        assert!(s.lasso_sel.is_none());
+
+        s.button(Button::Undo);
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(1).len(), 6, "un solo Undo restaura los 3 trazos borrados");
+
+        // 8. Guardar y reabrir para verificar persistencia en el PDF.
+        s.close();
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s2.viewer.as_ref().unwrap().annotations(0).len(), 4);
+        assert_eq!(s2.viewer.as_ref().unwrap().annotations(1).len(), 6);
+
+        s2.viewer = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

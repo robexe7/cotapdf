@@ -837,3 +837,164 @@ pub fn set_rect(doc: &Document, id: ObjRef, rect: [f64; 4]) -> Result<Vec<u8>> {
     up.set(id, Object::Dict(d));
     up.apply(doc)
 }
+
+/// Copia autosuficiente de una anotación (su diccionario y su stream `/AP /N`
+/// resuelto) para pegarla en otra posición o en otra página sin depender de
+/// los objetos originales.
+#[derive(Clone, Debug)]
+pub struct AnnotClip {
+    dict: Dict,
+    ap_n: Option<Object>,
+    pub rect: [f64; 4],
+}
+
+/// Puntos de los trazos (`/InkList`) de una anotación de tinta, si los tiene.
+pub fn ink_points(doc: &Document, id: ObjRef) -> Vec<Pt> {
+    let Ok(obj) = doc.get(id) else { return Vec::new() };
+    let Some(d) = obj.as_dict() else { return Vec::new() };
+    let Some(list_obj) = d.get(b"InkList") else { return Vec::new() };
+    let Ok(list_res) = doc.resolve(list_obj) else { return Vec::new() };
+    let Some(strokes) = list_res.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for s in strokes {
+        let Ok(s_res) = doc.resolve(s) else { continue };
+        let Some(nums) = s_res.as_array() else { continue };
+        for pair in nums.chunks_exact(2) {
+            if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                out.push(Pt::new(x as f32, y as f32));
+            }
+        }
+    }
+    out
+}
+
+/// Captura un conjunto de anotaciones como copias independientes listas para
+/// pegar en la misma página o en cualquier otra.
+pub fn snapshot(doc: &Document, ids: &[ObjRef]) -> Result<Vec<AnnotClip>> {
+    let mut out = Vec::with_capacity(ids.len());
+    for &id in ids {
+        let obj = doc.get(id)?;
+        let Some(orig) = obj.as_dict() else { continue };
+        let mut dict = orig.clone();
+        // Resolvemos arrays de coordenadas por si venían como referencias indirectas.
+        for key in [&b"Rect"[..], b"QuadPoints", b"InkList", b"L", b"Vertices", b"CL"] {
+            if let Some(o) = dict.get(key).cloned() {
+                if let Ok(r) = doc.resolve(&o) {
+                    dict.insert(key.to_vec(), (*r).clone());
+                }
+            }
+        }
+        let rect = dict
+            .get(b"Rect")
+            .and_then(|o| o.as_array())
+            .filter(|a| a.len() == 4)
+            .and_then(|a| Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?]))
+            .map(|r| [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])])
+            .unwrap_or([0.0; 4]);
+        let ap_n = dict
+            .get(b"AP")
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|ap| ap.as_dict().and_then(|d| d.get(b"N")).cloned())
+            .and_then(|n| doc.resolve(&n).ok().map(|r| (*r).clone()));
+        dict.remove(b"Popup");
+        dict.remove(b"P");
+        out.push(AnnotClip { dict, ap_n, rect });
+    }
+    Ok(out)
+}
+
+/// Pega un grupo de anotaciones capturadas en `page`, desplazadas `(dx, dy)`
+/// puntos de página, en una sola actualización incremental (un solo Deshacer).
+/// Devuelve `(bytes_pdf, nuevos_ids)`.
+pub fn paste_many(doc: &Document, page: usize, clips: &[AnnotClip], dx: f64, dy: f64) -> Result<(Vec<u8>, Vec<ObjRef>)> {
+    writable(doc)?;
+    if clips.is_empty() {
+        return Err(Error::invalid("no hay anotaciones que pegar"));
+    }
+    let pg = doc.page(page)?;
+    let mut up = Update::new(doc);
+    let mut new_ids = Vec::with_capacity(clips.len());
+    for clip in clips {
+        let mut d = clip.dict.clone();
+        for key in [&b"Rect"[..], b"QuadPoints", b"InkList", b"L", b"Vertices", b"CL"] {
+            if let Some(o) = d.get(key).cloned() {
+                if let Some(n) = shift_array(&o, dx, dy) {
+                    d.insert(key.to_vec(), n);
+                }
+            }
+        }
+        d.insert(b"P".to_vec(), Object::Ref(pg.id));
+        if let Some(ap_obj) = &clip.ap_n {
+            let ap_ref = up.add(ap_obj.clone());
+            set_ap(&mut d, ap_ref);
+        }
+        let r = up.add(Object::Dict(d));
+        new_ids.push(r);
+    }
+    edit_annots(doc, &mut up, page, |l| {
+        for &r in &new_ids {
+            l.push(Object::Ref(r));
+        }
+    })?;
+    Ok((up.apply(doc)?, new_ids))
+}
+
+/// Mueve varias anotaciones `(dx, dy)` puntos de página en una sola
+/// actualización incremental (un único paso de Deshacer).
+pub fn translate_many(doc: &Document, ids: &[ObjRef], dx: f64, dy: f64) -> Result<Vec<u8>> {
+    writable(doc)?;
+    if ids.is_empty() {
+        return Err(Error::invalid("no hay anotaciones seleccionadas"));
+    }
+    let mut up = Update::new(doc);
+    for &id in ids {
+        let obj = doc.get(id)?;
+        let Some(mut d) = obj.as_dict().cloned() else { continue };
+        for key in [&b"Rect"[..], b"QuadPoints", b"InkList", b"L", b"Vertices", b"CL"] {
+            if let Some(o) = d.get(key).cloned() {
+                let o = doc.resolve(&o).map(|r| (*r).clone()).unwrap_or(o);
+                if let Some(n) = shift_array(&o, dx, dy) {
+                    d.insert(key.to_vec(), n);
+                }
+            }
+        }
+        if let Some(p) = d.get(b"Popup").and_then(|o| o.as_objref()) {
+            if let Some(mut pd) = doc.get(p).ok().and_then(|o| o.as_dict().cloned()) {
+                if let Some(n) = pd.get(b"Rect").and_then(|o| shift_array(o, dx, dy)) {
+                    pd.insert(b"Rect".to_vec(), n);
+                    up.set(p, Object::Dict(pd));
+                }
+            }
+        }
+        up.set(id, Object::Dict(d));
+    }
+    up.apply(doc)
+}
+
+/// Borra varias anotaciones de una página en una sola actualización incremental.
+pub fn delete_many(doc: &Document, page: usize, ids: &[ObjRef]) -> Result<Vec<u8>> {
+    writable(doc)?;
+    if ids.is_empty() {
+        return Err(Error::invalid("no hay anotaciones seleccionadas"));
+    }
+    let mut remove: Vec<ObjRef> = Vec::with_capacity(ids.len() * 2);
+    for &id in ids {
+        remove.push(id);
+        if let Ok(obj) = doc.get(id) {
+            if let Some(p) = obj.as_dict().and_then(|d| d.get(b"Popup")).and_then(|o| o.as_objref()) {
+                remove.push(p);
+            }
+        }
+    }
+    let mut found = false;
+    let mut up = Update::new(doc);
+    edit_annots(doc, &mut up, page, |l| {
+        let n = l.len();
+        l.retain(|o| o.as_objref().is_none_or(|r| !remove.contains(&r)));
+        found = l.len() != n;
+    })?;
+    if !found {
+        return Err(Error::invalid("ninguna de esas anotaciones está en la página"));
+    }
+    up.apply(doc)
+}

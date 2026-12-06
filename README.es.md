@@ -40,7 +40,7 @@ Comparte exactamente el mismo motor de renderizado en Rust que el escritorio (`c
 - **Barra de herramientas flotante y acoplable** (arriba, abajo, izquierda o derecha):
   - **Bolígrafo** y **Subrayador inteligente** (trazo fluorescente con modo de fusión que se endereza automáticamente al subrayar recto).
   - **Paleta personalizable:** 5 ranuras de color con selector HSV/HEX + 3 grosores rápidos y deslizador continuo.
-  - **Borrador de trazos** (también desde el botón lateral del S Pen), **Cajas de texto (`T`)** con teclado nativo, **Deshacer** y **Rehacer**.
+  - **Borrador de trazos** (también desde el botón lateral del S Pen), **Lazo de selección** (rodea trazos, subrayados o textos para mover, copiar, duplicar, borrar o pegar en cualquier página), **Cajas de texto (`T`)** con teclado nativo, **Deshacer** y **Rehacer**.
 - **Páginas y búsqueda:** panel lateral de miniaturas con salto rápido, gestión completa de páginas (añadir página en blanco, duplicar, rotar 90°, reordenar arriba/abajo y borrar con doble toque) y **búsqueda de texto completo (`🔍`)** en todo el documento.
 - **Biblioteca y exportación estándar:** importa varios PDFs a la vez (o ábrelos con *Abrir con* / *Compartir* desde otras apps), autoguardado incremental en segundo plano sin congelar la pantalla y botón de **Compartir / Exportar** como anotaciones PDF estándar legibles en Acrobat, Vista Previa, MuPDF o cualquier otro visor.
 - **Probar en el escritorio (desarrollo):**
