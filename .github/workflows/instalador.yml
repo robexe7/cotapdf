@@ -1,10 +1,11 @@
-# Publicación de Cota PDF: instalador de Windows (x64 + ARM64) y APK de Android.
+# Publicación de Cota PDF: instalador de Windows (x64 + ARM64), macOS Universal
+# (Apple Silicon + Intel) y APK de Android (arm64).
 #
 # Se lanza a mano desde la pestaña Actions («Run workflow») o al etiquetar una
-# versión (`git tag v0.2.0` y `git push --tags`). Con etiqueta crea un borrador
-# en GitHub Releases con el instalador de Windows y el APK firmado adjuntos.
+# versión (`git tag v0.1.0` y `git push --tags`). Con etiqueta crea un borrador
+# en GitHub Releases con todos los instaladores adjuntos.
 
-name: Instalador
+name: Releases
 
 on:
   workflow_dispatch:
@@ -12,7 +13,7 @@ on:
     tags: ['v*']
 
 concurrency:
-  group: instalador-${{ github.ref }}
+  group: releases-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -51,6 +52,111 @@ jobs:
         with:
           name: cota-instalador
           path: instalador/salida/*.exe
+          retention-days: 30
+
+  macos:
+    name: macOS Universal (Apple Silicon + Intel)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust estable (Apple Silicon e Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos
+
+      - name: Compilar binario universal y empaquetar .dmg
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          cargo build --release -p visor --target aarch64-apple-darwin
+          cargo build --release -p visor --target x86_64-apple-darwin
+
+          APP="dist-macos/Cota PDF.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+
+          lipo -create \
+            target/aarch64-apple-darwin/release/visor \
+            target/x86_64-apple-darwin/release/visor \
+            -output "$APP/Contents/MacOS/CotaPDF"
+          chmod +x "$APP/Contents/MacOS/CotaPDF"
+
+          ICONSET="dist-macos/AppIcon.iconset"
+          mkdir -p "$ICONSET"
+          sips -z 16 16     tools/icono_256.png --out "$ICONSET/icon_16x16.png"      >/dev/null
+          sips -z 32 32     tools/icono_256.png --out "$ICONSET/icon_16x16@2x.png"   >/dev/null
+          sips -z 32 32     tools/icono_256.png --out "$ICONSET/icon_32x32.png"      >/dev/null
+          sips -z 64 64     tools/icono_256.png --out "$ICONSET/icon_32x32@2x.png"   >/dev/null
+          sips -z 128 128   tools/icono_256.png --out "$ICONSET/icon_128x128.png"    >/dev/null
+          sips -z 256 256   tools/icono_256.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   tools/icono_256.png --out "$ICONSET/icon_256x256.png"    >/dev/null
+          sips -z 512 512   tools/icono_256.png --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   tools/icono_256.png --out "$ICONSET/icon_512x512.png"    >/dev/null
+          iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+          rm -rf "$ICONSET"
+
+          cat > "$APP/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Cota PDF</string>
+            <key>CFBundleDisplayName</key>
+            <string>Cota PDF</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.cotapdf.desktop</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>CotaPDF</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>CFBundleDocumentTypes</key>
+            <array>
+              <dict>
+                <key>CFBundleTypeName</key>
+                <string>PDF Document</string>
+                <key>CFBundleTypeRole</key>
+                <string>Editor</string>
+                <key>LSItemContentTypes</key>
+                <array>
+                  <string>com.adobe.pdf</string>
+                </array>
+              </dict>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          codesign --force --deep --sign - "$APP"
+
+          mkdir -p dist-macos/dmg
+          cp -R "$APP" dist-macos/dmg/
+          ln -s /Applications dist-macos/dmg/Applications
+          hdiutil create \
+            -volname "Cota PDF" \
+            -srcfolder dist-macos/dmg \
+            -ov -format UDZO \
+            "dist-macos/CotaPDF-${VERSION}-macOS-universal.dmg"
+
+      - name: Guardar el DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: cota-macos
+          path: dist-macos/*.dmg
           retention-days: 30
 
   android:
@@ -115,7 +221,7 @@ jobs:
   publicar:
     name: Borrador de Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [instalador, android]
+    needs: [instalador, macos, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -126,13 +232,17 @@ jobs:
           path: dist/win
       - uses: actions/download-artifact@v4
         with:
+          name: cota-macos
+          path: dist/macos
+      - uses: actions/download-artifact@v4
+        with:
           name: cota-android-release
           path: dist/android
       - name: Crear borrador en Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/android/CotaPDF.apk \
+          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/macos/*.dmg dist/android/CotaPDF.apk \
             --draft \
             --title "Cota PDF ${{ github.ref_name }}" \
-            --notes "Instalador para Windows 10 y 11 (x64 y ARM64) y APK para Android (arm64)."
+            --notes "Instalador para Windows 10/11 (x64 y ARM64), macOS Universal (Apple Silicon + Intel) y APK firmado para Android (arm64)."
