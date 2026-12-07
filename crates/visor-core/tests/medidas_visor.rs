@@ -81,7 +81,10 @@ fn medir_en_grupos_calibrar_y_exportar() {
     assert_eq!((w.1.group.as_str(), w.1.number), ("Ventanas", 1));
     assert_eq!(w.1.color, visor_core::viewer::group_color("Ventanas"));
     assert_ne!(w.1.color, all[1].1.color);
+    visor_core::i18n::set_in_memory(visor_core::i18n::Lang::Es);
     assert_eq!(visor_core::panel_medidas::describe(&w.1), "Ventanas nº 1");
+    visor_core::i18n::set_in_memory(visor_core::i18n::Lang::En);
+    assert_eq!(visor_core::panel_medidas::describe(&w.1), "Ventanas #1");
 
     // Excel.
     let csv = v.measures_csv();
