@@ -182,7 +182,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            fonts-dejavu-core fonts-liberation
+            fonts-dejavu-core fonts-liberation xvfb openbox imagemagick
 
       - name: Rust stable (x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -229,7 +229,7 @@ jobs:
           Exec=cotapdf %F
           Icon=cotapdf
           Terminal=false
-          Categories=Office;Viewer;Graphics;
+          Categories=Office;Viewer;
           MimeType=application/pdf;
           StartupWMClass=visor
           EOF
@@ -253,12 +253,72 @@ jobs:
           chmod +x "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
           ls -lh "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
 
+      - name: Smoke test AppImage on Xvfb (launch + screenshot)
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          APPIMAGE="dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+
+          # Generate a minimal valid test PDF
+          python3 - <<'PY'
+          stream = (
+              b"BT /F1 24 Tf 0.1 0.2 0.5 rg 72 740 Tm (Cota PDF on Linux AppImage!) Tj "
+              b"/F1 13 Tf 0.15 0.15 0.15 rg 72 700 Tm (Rendered cleanly on Ubuntu x86_64 via Xvfb.) Tj ET\n"
+              b"0.18 0.45 0.85 RG 2 w 72 680 m 520 680 l S\n"
+          )
+          objs = [
+              b"<< /Type /Catalog /Pages 2 0 R >>",
+              b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+              b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+              b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+              f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"endstream",
+          ]
+          out = bytearray(b"%PDF-1.7\n")
+          offs = [0]
+          for i, o in enumerate(objs, 1):
+              offs.append(len(out))
+              out.extend(f"{i} 0 obj\n".encode() + o + b"\nendobj\n")
+          xp = len(out)
+          out.extend(f"xref\n0 {len(objs)+1}\n0000000000 65535 f \n".encode())
+          for off in offs[1:]:
+              out.extend(f"{off:010d} 00000 n \n".encode())
+          out.extend(f"trailer\n<< /Size {len(objs)+1} /Root 1 0 R >>\nstartxref\n{xp}\n%%EOF\n".encode())
+          open("dist-linux/smoke.pdf", "wb").write(out)
+          PY
+
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            openbox &
+            WM_PID=$!
+            sleep 1
+            "$1" --appimage-extract-and-run dist-linux/smoke.pdf >dist-linux/app.log 2>&1 &
+            APP_PID=$!
+            sleep 4
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              echo "ERROR: AppImage exited prematurely!"
+              cat dist-linux/app.log
+              exit 1
+            fi
+            import -window root dist-linux/linux-smoke-test.png
+            kill "$APP_PID" 2>/dev/null || true
+            kill "$WM_PID" 2>/dev/null || true
+            echo "AppImage ran cleanly! Log:"
+            cat dist-linux/app.log
+          ' _ "$APPIMAGE"
+          ls -lh dist-linux/linux-smoke-test.png
+
       - name: Upload Linux AppImage
         uses: actions/upload-artifact@v4
         with:
           name: cota-linux-appimage
           path: dist-linux/*.AppImage
           retention-days: 30
+
+      - name: Upload Linux smoke test screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: cota-linux-smoke
+          path: dist-linux/linux-smoke-test.png
+          retention-days: 7
 
   android:
     name: APK Android (arm64)
