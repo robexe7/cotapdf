@@ -1,13 +1,13 @@
-//! Estado de la vista y composición de cada fotograma.
+//! Estado de la vista y composiciÃ³n de cada fotograma.
 //!
-//! Capas, de abajo arriba, para que nunca haya un hueco ni un parón:
+//! Capas, de abajo arriba, para que nunca haya un hueco ni un parÃ³n:
 //! 1. Hoja blanca.
-//! 2. Vista previa de la página (baja resolución, llega enseguida).
+//! 2. Vista previa de la pÃ¡gina (baja resoluciÃ³n, llega enseguida).
 //! 3. Mosaicos del zoom anterior, escalados (mientras llegan los nuevos).
-//! 4. Mosaicos nítidos del zoom actual.
+//! 4. Mosaicos nÃ­tidos del zoom actual.
 //!
 //! Durante un gesto de zoom no se pinta nada nuevo: se escalan los mosaicos que
-//! ya hay. Cuando el zoom se queda quieto un instante, se piden los nítidos.
+//! ya hay. Cuando el zoom se queda quieto un instante, se piden los nÃ­tidos.
 
 use motor::sync::LockExt;
 use std::path::Path;
@@ -26,11 +26,11 @@ use crate::text::{Search, Selection, TextCache};
 use motor::render::geom::Pt;
 use std::sync::atomic::AtomicU64;
 
-/// Tiempo sin cambios de zoom tras el que se piden mosaicos nítidos (rueda/teclado).
+/// Tiempo sin cambios de zoom tras el que se piden mosaicos nÃ­tidos (rueda/teclado).
 const SETTLE: Duration = Duration::from_millis(140);
-/// Tiempo tras soltar un pellizco táctil antes de pedir los mosaicos nítidos.
+/// Tiempo tras soltar un pellizco tÃ¡ctil antes de pedir los mosaicos nÃ­tidos.
 const SETTLE_PINCH: Duration = Duration::from_millis(55);
-/// Máximo de niveles de zoom recientes conservados como respaldo durante el zoom.
+/// MÃ¡ximo de niveles de zoom recientes conservados como respaldo durante el zoom.
 const MAX_RECENT_ZOOMS: usize = 6;
 pub const MIN_ZOOM: f64 = 0.02;
 pub const MAX_ZOOM: f64 = 64.0;
@@ -42,9 +42,9 @@ pub struct Viewer {
     engine: Engine,
     layout: Layout,
     sizes_rx: Option<Receiver<Vec<(f64, f64)>>>,
-    /// Píxeles de pantalla por punto PDF.
+    /// PÃ­xeles de pantalla por punto PDF.
     zoom: f64,
-    /// Zoom al que se piden los mosaicos (el último "quieto").
+    /// Zoom al que se piden los mosaicos (el Ãºltimo "quieto").
     settled: f64,
     /// Niveles de zoom asentados recientes: sus mosaicos sirven de respaldo
     /// en capas para que nunca haya parpadeos en blanco al hacer zoom seguido.
@@ -52,7 +52,7 @@ pub struct Viewer {
     zoom_changed: Option<Instant>,
     /// Hay un pellizco activo con dos dedos: no asentar hasta soltar.
     pinching: bool,
-    /// El último cambio de zoom vino de un pellizco que acaba de soltarse.
+    /// El Ãºltimo cambio de zoom vino de un pellizco que acaba de soltarse.
     after_pinch: bool,
     /// Esquina superior izquierda de la vista, en puntos del documento.
     x: f64,
@@ -61,14 +61,14 @@ pub struct Viewer {
     h: u32,
     title: String,
     fitted: bool,
-    /// El usuario ya ha movido la vista (no reajustar automáticamente).
+    /// El usuario ya ha movido la vista (no reajustar automÃ¡ticamente).
     touched: bool,
-    /// En el último fotograma todo lo visible estaba nítido.
+    /// En el Ãºltimo fotograma todo lo visible estaba nÃ­tido.
     sharp: bool,
-    /// Versión de capas anterior: sus imágenes se muestran mientras llegan
+    /// VersiÃ³n de capas anterior: sus imÃ¡genes se muestran mientras llegan
     /// las nuevas tras encender o apagar una capa.
     old_gen: Option<u32>,
-    /// Qué páginas usan capas (se calcula al pedirlo y se guarda).
+    /// QuÃ© pÃ¡ginas usan capas (se calcula al pedirlo y se guarda).
     page_layers: std::collections::HashMap<usize, bool>,
     notify: Arc<dyn Fn() + Send + Sync>,
     texts: Arc<TextCache>,
@@ -79,39 +79,39 @@ pub struct Viewer {
     history: Vec<Undo>,
     /// Versiones deshechas (para rehacer).
     redo_history: Vec<Redo>,
-    /// Identificador de la revisión actual, el siguiente libre y la última guardada en disco.
+    /// Identificador de la revisiÃ³n actual, el siguiente libre y la Ãºltima guardada en disco.
     rev: u64,
     next_rev: u64,
     saved_rev: u64,
     /// Hay cambios sin guardar (`rev != saved_rev`).
     dirty: bool,
-    /// Páginas cuyas miniaturas se ven (para pedirlas en segundo plano).
+    /// PÃ¡ginas cuyas miniaturas se ven (para pedirlas en segundo plano).
     thumbs_wanted: Option<(usize, usize)>,
     /// Campos del formulario (si el documento tiene).
     fields: Vec<motor::forms::Field>,
-    /// Anotaciones por página (caché).
+    /// Anotaciones por pÃ¡gina (cachÃ©).
     annots: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<AnnotInfo>>>>,
-    /// Hojas analizadas para medir (escalas detectadas y geometría del imán)
-    /// y las que se están analizando.
+    /// Hojas analizadas para medir (escalas detectadas y geometrÃ­a del imÃ¡n)
+    /// y las que se estÃ¡n analizando.
     measures: Arc<std::sync::Mutex<std::collections::HashMap<usize, Arc<PageMeasure>>>>,
     measuring: Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
-    /// Repaso de las escalas de todas las hojas en segundo plano: si está en
-    /// marcha y para qué versión del análisis (cambia al rehacerlo).
+    /// Repaso de las escalas de todas las hojas en segundo plano: si estÃ¡ en
+    /// marcha y para quÃ© versiÃ³n del anÃ¡lisis (cambia al rehacerlo).
     scan_running: Arc<std::sync::atomic::AtomicBool>,
     scan_gen: Arc<AtomicU64>,
     summary_cache: std::sync::Mutex<Option<((u64, usize), ScaleSummary)>>,
-    /// Identidad de las páginas (para saber si el análisis sigue valiendo).
+    /// Identidad de las pÃ¡ginas (para saber si el anÃ¡lisis sigue valiendo).
     page_ids: Vec<motor::ObjRef>,
     /// Carpeta de copias de seguridad al guardar (None: sin copias).
     backup_dir: Option<std::path::PathBuf>,
-    /// Copia de seguridad del último guardado.
+    /// Copia de seguridad del Ãºltimo guardado.
     last_backup: Option<std::path::PathBuf>,
-    /// Ediciones hechas (cambia con cada edición y cada deshacer).
+    /// Ediciones hechas (cambia con cada ediciÃ³n y cada deshacer).
     edits: u64,
-    /// Grupo de las medidas nuevas y caché de la lista de medidas.
+    /// Grupo de las medidas nuevas y cachÃ© de la lista de medidas.
     measure_group: String,
     measure_cache: std::sync::Mutex<Option<(u64, Arc<Vec<(usize, motor::medidas::Measure)>>)>>,
-    /// El PDF lleva firma digital: antes de la primera edición se pregunta.
+    /// El PDF lleva firma digital: antes de la primera ediciÃ³n se pregunta.
     signed: bool,
     edit_ok: bool,
     confirm_edit: Option<Box<dyn FnMut() -> bool>>,
@@ -119,22 +119,22 @@ pub struct Viewer {
 
 /// Lo que se sabe de una hoja para medir en ella.
 pub struct PageMeasure {
-    /// Todos los trazos, para engancharse a esquinas, cruces y líneas
-    /// (llega un poco después que la escala).
+    /// Todos los trazos, para engancharse a esquinas, cruces y lÃ­neas
+    /// (llega un poco despuÃ©s que la escala).
     pub geom: std::sync::OnceLock<motor::snap::Geometry>,
-    /// Escalas encontradas en el dibujo (barras y rótulos), por zonas.
+    /// Escalas encontradas en el dibujo (barras y rÃ³tulos), por zonas.
     pub scales: Vec<motor::measure::Detected>,
 }
 
 /// Escalas de todo el documento, hoja a hoja.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScaleSummary {
-    /// Hojas por fiabilidad (la peor de sus zonas): índice = `Trust as usize`
+    /// Hojas por fiabilidad (la peor de sus zonas): Ã­ndice = `Trust as usize`
     /// (0 sin escala, 1 sin confirmar, 2 del PDF, 3 verificada).
     pub pages: [Vec<usize>; 4],
     /// Hojas con dibujos a distinta escala.
     pub zoned: Vec<usize>,
-    /// Hojas aún por analizar.
+    /// Hojas aÃºn por analizar.
     pub pending: usize,
 }
 
@@ -147,23 +147,23 @@ impl ScaleSummary {
     }
 }
 
-/// Cómo volver a la versión anterior del documento.
+/// CÃ³mo volver a la versiÃ³n anterior del documento.
 enum UndoData {
-    /// La edición solo añadió al final del fichero (lo normal: guardado
+    /// La ediciÃ³n solo aÃ±adiÃ³ al final del fichero (lo normal: guardado
     /// incremental): basta con recortar a esta longitud. No ocupa memoria.
     Prefix(usize),
-    /// Copia completa (si alguna edición reescribiera el fichero).
+    /// Copia completa (si alguna ediciÃ³n reescribiera el fichero).
     Full(Arc<Vec<u8>>),
 }
 
-/// Un nivel de deshacer: cómo volver, qué tocó la edición y qué revisión era.
+/// Un nivel de deshacer: cÃ³mo volver, quÃ© tocÃ³ la ediciÃ³n y quÃ© revisiÃ³n era.
 struct Undo {
     data: UndoData,
     scope: Scope,
     rev: u64,
 }
 
-/// Cómo avanzar a la versión deshecha (solo el sufijo incremental añadido, casi sin RAM).
+/// CÃ³mo avanzar a la versiÃ³n deshecha (solo el sufijo incremental aÃ±adido, casi sin RAM).
 enum RedoData {
     Suffix(Arc<Vec<u8>>),
     Full(Arc<Vec<u8>>),
@@ -218,7 +218,7 @@ impl Viewer {
         Self::open_with_password(path, b"", notify)
     }
 
-    /// Abre un PDF protegido (contraseña de usuario o de propietario).
+    /// Abre un PDF protegido (contraseÃ±a de usuario o de propietario).
     pub fn open_with_password(
         path: &Path,
         password: &[u8],
@@ -235,8 +235,8 @@ impl Viewer {
         let n2 = notify.clone();
         let engine = Engine::new(doc, Budgets::default(), Box::new(move || n2()));
 
-        // Maquetación provisional con el tamaño de la primera página; los tamaños
-        // reales se calculan en segundo plano (un documento de 100.000 páginas
+        // MaquetaciÃ³n provisional con el tamaÃ±o de la primera pÃ¡gina; los tamaÃ±os
+        // reales se calculan en segundo plano (un documento de 100.000 pÃ¡ginas
         // se abre al instante igualmente).
         let layout = Layout::new(vec![first; n]);
         let (tx, rx) = channel();
@@ -304,7 +304,7 @@ impl Viewer {
         .with_fields())
     }
 
-    /// true si en el último fotograma todo lo visible estaba nítido.
+    /// true si en el Ãºltimo fotograma todo lo visible estaba nÃ­tido.
     pub fn sharp(&self) -> bool {
         self.sharp && !self.pinching && self.zoom_changed.is_none()
     }
@@ -315,10 +315,10 @@ impl Viewer {
     }
 
     // ------------------------------------------------------------------
-    // Texto: coordenadas, búsqueda y selección
+    // Texto: coordenadas, bÃºsqueda y selecciÃ³n
     // ------------------------------------------------------------------
 
-    /// Página y punto (coordenadas PDF) bajo un punto de la pantalla.
+    /// PÃ¡gina y punto (coordenadas PDF) bajo un punto de la pantalla.
     pub fn page_point(&self, sx: f64, sy: f64) -> Option<(usize, Pt)> {
         if self.layout.is_empty() {
             return None;
@@ -336,7 +336,7 @@ impl Viewer {
         Some((i, Pt::new(x as f32, y as f32)))
     }
 
-    /// Caja en pantalla de un cuadrilátero de la página `i`.
+    /// Caja en pantalla de un cuadrilÃ¡tero de la pÃ¡gina `i`.
     fn screen_box(&self, i: usize, q: &[Pt; 4]) -> Option<(f64, f64, f64, f64)> {
         let z = self.zoom;
         let (px, py, _, _) = self.layout.rect(i);
@@ -354,7 +354,7 @@ impl Viewer {
         Some((x0, y0, x1, y1))
     }
 
-    /// Empieza a buscar (vacío = quitar la búsqueda).
+    /// Empieza a buscar (vacÃ­o = quitar la bÃºsqueda).
     pub fn search(&mut self, query: &str) {
         if query.trim().is_empty() {
             self.search = None;
@@ -375,7 +375,7 @@ impl Viewer {
         self.search = None;
     }
 
-    /// (resultados, número del actual, ¿terminada?, páginas revisadas, total).
+    /// (resultados, nÃºmero del actual, Â¿terminada?, pÃ¡ginas revisadas, total).
     pub fn search_status(&self) -> Option<(usize, Option<usize>, bool, usize, usize)> {
         let s = self.search.as_ref()?;
         Some((
@@ -406,7 +406,7 @@ impl Viewer {
         }
     }
 
-    /// Desplaza la vista para que se vea un rectángulo de la página `i`.
+    /// Desplaza la vista para que se vea un rectÃ¡ngulo de la pÃ¡gina `i`.
     fn reveal(&mut self, i: usize, q: &[Pt; 4]) {
         self.touched = true;
         let Some((x0, y0, x1, y1)) = self.screen_box(i, q) else {
@@ -423,7 +423,7 @@ impl Viewer {
         self.clamp();
     }
 
-    /// ¿Hay texto bajo este punto de la pantalla? (para el cursor de texto)
+    /// Â¿Hay texto bajo este punto de la pantalla? (para el cursor de texto)
     pub fn over_text(&self, sx: f64, sy: f64) -> bool {
         let Some((i, p)) = self.page_point(sx, sy) else {
             return false;
@@ -434,8 +434,8 @@ impl Viewer {
         t.char_near(p, 0.5).is_some()
     }
 
-    /// Página y punto PDF bajo un punto de la pantalla, aunque caiga fuera
-    /// de la hoja (entre páginas): para arrastrar una selección.
+    /// PÃ¡gina y punto PDF bajo un punto de la pantalla, aunque caiga fuera
+    /// de la hoja (entre pÃ¡ginas): para arrastrar una selecciÃ³n.
     fn page_point_any(&self, sx: f64, sy: f64) -> Option<(usize, Pt)> {
         if self.layout.is_empty() {
             return None;
@@ -450,7 +450,7 @@ impl Viewer {
         Some((i, Pt::new(x as f32, y as f32)))
     }
 
-    /// Empieza una selección si el punto está sobre texto (true) o la quita.
+    /// Empieza una selecciÃ³n si el punto estÃ¡ sobre texto (true) o la quita.
     pub fn select_start(&mut self, sx: f64, sy: f64) -> bool {
         self.selection = None;
         let Some((i, p)) = self.page_point(sx, sy) else {
@@ -472,7 +472,7 @@ impl Viewer {
         true
     }
 
-    /// Extiende la selección hasta el punto (puede pasar a otras páginas).
+    /// Extiende la selecciÃ³n hasta el punto (puede pasar a otras pÃ¡ginas).
     pub fn select_to(&mut self, sx: f64, sy: f64) {
         let Some(sel) = self.selection else { return };
         let Some((i, p)) = self.page_point_any(sx, sy) else {
@@ -480,7 +480,7 @@ impl Viewer {
         };
         let Some(t) = self.texts.get(i) else { return };
         if t.chars.is_empty() {
-            // Página sin texto: la selección llega hasta su principio o su final.
+            // PÃ¡gina sin texto: la selecciÃ³n llega hasta su principio o su final.
             let c = if (i, 0) < sel.anchor { usize::MAX } else { 0 };
             self.selection = Some(Selection {
                 head: (i, c),
@@ -515,8 +515,8 @@ impl Viewer {
         }
     }
 
-    /// Copia en segundo plano: extrae el texto de todas las páginas
-    /// seleccionadas (en paralelo) y llama a `done(texto, páginas)`.
+    /// Copia en segundo plano: extrae el texto de todas las pÃ¡ginas
+    /// seleccionadas (en paralelo) y llama a `done(texto, pÃ¡ginas)`.
     /// Con un documento enorme la ventana sigue respondiendo.
     pub fn copy_selection(&self, done: Box<dyn FnOnce(String, usize) + Send>) {
         let Some(sel) = self.selection.filter(|s| !s.is_empty()) else {
@@ -544,7 +544,7 @@ impl Viewer {
                         }
                         let p = first + k;
                         let Some((a, b)) = sel.page_range(p) else { continue };
-                        // Lo guardado se reaprovecha; lo demás no se guarda.
+                        // Lo guardado se reaprovecha; lo demÃ¡s no se guarda.
                         let t = texts.get(p).or_else(|| {
                             let pg = shared.doc.page(p).ok()?;
                             motor::render::extract_text(&shared.doc, &pg).ok().map(Arc::new)
@@ -565,7 +565,7 @@ impl Viewer {
         });
     }
 
-    /// Pinta resaltados (búsqueda y selección) de las páginas visibles.
+    /// Pinta resaltados (bÃºsqueda y selecciÃ³n) de las pÃ¡ginas visibles.
     fn draw_text_overlays(&self, fb: &mut [u32], stride: usize, fw: usize, fh: usize, first: usize, last: usize) {
         if let Some(s) = &self.search {
             let h = s.hits.lk();
@@ -596,10 +596,10 @@ impl Viewer {
     }
 
     // ------------------------------------------------------------------
-    // Edición
+    // EdiciÃ³n
     // ------------------------------------------------------------------
 
-    /// Selecciona el resultado actual de la búsqueda (para cambiarlo).
+    /// Selecciona el resultado actual de la bÃºsqueda (para cambiarlo).
     pub fn select_search_hit(&mut self) -> bool {
         let Some(s) = &self.search else { return false };
         let Some((p, i)) = s.current else { return false };
@@ -611,7 +611,7 @@ impl Viewer {
                 .map(|m| (m.start, m.end))
         };
         let Some((a, b)) = range else { return false };
-        // El texto de esa página hace falta para editar.
+        // El texto de esa pÃ¡gina hace falta para editar.
         self.texts.load(&self.engine.shared.doc, p);
         self.selection = Some(Selection {
             anchor: (p, a),
@@ -620,7 +620,7 @@ impl Viewer {
         true
     }
 
-    /// El texto que sale al pintar cada página va directo a la caché de
+    /// El texto que sale al pintar cada pÃ¡gina va directo a la cachÃ© de
     /// texto (buscar, seleccionar, medir no tienen que volver a leerla).
     fn connect_texts(&self) {
         let texts = Arc::downgrade(&self.texts);
@@ -705,7 +705,7 @@ impl Viewer {
         }
     }
 
-    /// Caja en pantalla de la parte visible de la selección.
+    /// Caja en pantalla de la parte visible de la selecciÃ³n.
     pub fn selection_box(&self) -> Option<(f64, f64, f64, f64)> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
         if self.layout.is_empty() {
@@ -732,7 +732,7 @@ impl Viewer {
         (b.2 > 0.0 && b.3 > 0.0 && b.0 < self.w as f64 && b.1 < self.h as f64).then_some(b)
     }
 
-    /// Texto seleccionado (hasta 4 páginas) en el hilo actual: para buscarlo.
+    /// Texto seleccionado (hasta 4 pÃ¡ginas) en el hilo actual: para buscarlo.
     pub fn selection_text_now(&self) -> Option<String> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
         let (s, e) = sel.ordered();
@@ -746,12 +746,12 @@ impl Viewer {
         Some(out)
     }
 
-    /// Resalta en amarillo el texto seleccionado (anotación de resaltado).
+    /// Resalta en amarillo el texto seleccionado (anotaciÃ³n de resaltado).
     pub fn highlight_selection(&mut self) -> motor::Result<()> {
         self.markup_selection(Markup::Highlight)
     }
 
-    /// Texto seleccionado si está en una sola página (lo que se puede editar).
+    /// Texto seleccionado si estÃ¡ en una sola pÃ¡gina (lo que se puede editar).
     pub fn editable_selection(&self) -> Option<String> {
         let sel = self.selection.filter(|s| !s.is_empty())?;
         let (s, e) = sel.ordered();
@@ -771,7 +771,7 @@ impl Viewer {
         let (s, e) = sel.ordered();
         if s.0 != e.0 {
             return Err(motor::Error::Unsupported(
-                "editar texto de varias páginas a la vez".into(),
+                "editar texto de varias pÃ¡ginas a la vez".into(),
             ));
         }
         let page = s.0;
@@ -790,7 +790,7 @@ impl Viewer {
         !self.redo_history.is_empty()
     }
 
-    /// Deshace la última edición (guardando el delta ligero para poder rehacer).
+    /// Deshace la Ãºltima ediciÃ³n (guardando el delta ligero para poder rehacer).
     pub fn undo(&mut self) -> motor::Result<()> {
         let Some(prev) = self.history.pop() else {
             return Ok(());
@@ -825,7 +825,7 @@ impl Viewer {
         Ok(())
     }
 
-    /// Rehace la última edición deshecha.
+    /// Rehace la Ãºltima ediciÃ³n deshecha.
     pub fn redo(&mut self) -> motor::Result<()> {
         let Some(next) = self.redo_history.pop() else {
             return Ok(());
@@ -862,7 +862,7 @@ impl Viewer {
         Ok(())
     }
 
-    /// Páginas visibles que no se pudieron mostrar (el PDF tiene un error en
+    /// PÃ¡ginas visibles que no se pudieron mostrar (el PDF tiene un error en
     /// ellas) y su caja en pantalla.
     pub fn failed_pages(&self) -> Vec<(usize, (f64, f64, f64, f64))> {
         if self.layout.is_empty() {
@@ -886,34 +886,34 @@ impl Viewer {
         self.signed
     }
 
-    /// Qué preguntar antes de la primera edición de un PDF firmado (true =
+    /// QuÃ© preguntar antes de la primera ediciÃ³n de un PDF firmado (true =
     /// seguir editando).
     pub fn set_edit_confirm(&mut self, f: Box<dyn FnMut() -> bool>) {
         self.confirm_edit = Some(f);
     }
 
-    /// Dónde guardar las copias de seguridad al sobrescribir un PDF.
+    /// DÃ³nde guardar las copias de seguridad al sobrescribir un PDF.
     pub fn set_backup_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.backup_dir = dir;
     }
 
-    /// Copia de seguridad que dejó el último guardado (si la hubo).
+    /// Copia de seguridad que dejÃ³ el Ãºltimo guardado (si la hubo).
     pub fn last_backup(&self) -> Option<&Path> {
         self.last_backup.as_deref()
     }
 
-    /// Número de ediciones (para saber si hay algo nuevo que autoguardar).
+    /// NÃºmero de ediciones (para saber si hay algo nuevo que autoguardar).
     pub fn edit_count(&self) -> u64 {
         self.edits
     }
 
-    /// El documento tal como está ahora (para autoguardarlo).
+    /// El documento tal como estÃ¡ ahora (para autoguardarlo).
     pub fn document_data(&self) -> &[u8] {
         self.engine.shared.doc.data()
     }
 
-    /// Carga una versión recuperada del documento (trabajo sin guardar de
-    /// una sesión que se cerró de golpe). Queda como cambio sin guardar y se
+    /// Carga una versiÃ³n recuperada del documento (trabajo sin guardar de
+    /// una sesiÃ³n que se cerrÃ³ de golpe). Queda como cambio sin guardar y se
     /// puede deshacer para volver al fichero tal como estaba.
     pub fn load_recovered(&mut self, bytes: Vec<u8>) -> motor::Result<()> {
         self.apply_bytes(bytes, Scope::All)
@@ -931,7 +931,7 @@ impl Viewer {
             .sum()
     }
 
-    /// Tamaño del PDF tal como está ahora en memoria.
+    /// TamaÃ±o del PDF tal como estÃ¡ ahora en memoria.
     pub fn document_bytes(&self) -> usize {
         self.engine.shared.doc.data().len()
     }
@@ -940,12 +940,12 @@ impl Viewer {
         self.dirty
     }
 
-    /// Revisión actual del documento (cambia en cada edición, deshacer o rehacer).
+    /// RevisiÃ³n actual del documento (cambia en cada ediciÃ³n, deshacer o rehacer).
     pub fn rev(&self) -> u64 {
         self.rev
     }
 
-    /// Instantánea de los bytes actuales del PDF para guardarlo en segundo plano
+    /// InstantÃ¡nea de los bytes actuales del PDF para guardarlo en segundo plano
     /// sin bloquear el hilo de interfaz.
     pub fn save_snapshot(&self) -> (u64, Vec<u8>, Option<std::path::PathBuf>) {
         (
@@ -955,7 +955,7 @@ impl Viewer {
         )
     }
 
-    /// Registra que una revisión ya quedó escrita en disco desde un hilo en segundo plano.
+    /// Registra que una revisiÃ³n ya quedÃ³ escrita en disco desde un hilo en segundo plano.
     pub fn mark_saved_rev(&mut self, rev: u64, backup: Option<std::path::PathBuf>) {
         if backup.is_some() {
             self.last_backup = backup;
@@ -965,9 +965,9 @@ impl Viewer {
     }
 
     /// Guarda el documento (con sus cambios) en `path`, de forma segura:
-    /// primero en un fichero temporal y después se sustituye el original.
+    /// primero en un fichero temporal y despuÃ©s se sustituye el original.
     pub fn save_to(&mut self, path: &Path) -> std::io::Result<()> {
-        // Disco forzado, comprobación, copia de seguridad y sustitución de una
+        // Disco forzado, comprobaciÃ³n, copia de seguridad y sustituciÃ³n de una
         // vez (ver guardar.rs): pase lo que pase, no se pierde nada.
         let data = self.engine.shared.doc.data();
         let r = crate::guardar::guardar(path, data, self.backup_dir.as_deref())?;
@@ -981,20 +981,20 @@ impl Viewer {
         Ok(())
     }
 
-    /// Cambia el documento por otra versión (tras editar o deshacer) sin
-    /// mover la vista: mismas páginas, mismo zoom y posición, mismas capas.
+    /// Cambia el documento por otra versiÃ³n (tras editar o deshacer) sin
+    /// mover la vista: mismas pÃ¡ginas, mismo zoom y posiciÃ³n, mismas capas.
     fn replace_document(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
         let doc = Document::from_bytes(bytes)?;
-        // La visibilidad de las capas que el usuario cambió.
+        // La visibilidad de las capas que el usuario cambiÃ³.
         let old_layers = self.engine.shared.doc.layers();
         for l in &old_layers {
             if l.visible != l.default_visible {
                 doc.set_layer_visible(l.id, l.visible);
             }
         }
-        // Las anotaciones nunca cambian el número ni el tamaño de las páginas:
-        // evitar releer todas las páginas ahorra trabajo e impide disparar un
-        // relayout/Scope::All accidental si los tamaños en segundo plano aún no llegaron.
+        // Las anotaciones nunca cambian el nÃºmero ni el tamaÃ±o de las pÃ¡ginas:
+        // evitar releer todas las pÃ¡ginas ahorra trabajo e impide disparar un
+        // relayout/Scope::All accidental si los tamaÃ±os en segundo plano aÃºn no llegaron.
         let (relayout, sizes) = if matches!(scope, Scope::Annotations(_) | Scope::AllAnnotations)
             && doc.page_count() == self.layout.sizes.len()
         {
@@ -1009,7 +1009,7 @@ impl Viewer {
         let scope = if relayout { Scope::All } else { scope };
         let n2 = self.notify.clone();
         // Se conserva el mismo pool de hilos y todo lo ya interpretado y pintado
-        // que la edición no toca: al anotar en un plano no se vuelve a leer la hoja
+        // que la ediciÃ³n no toca: al anotar en un plano no se vuelve a leer la hoja
         // ni se crean hilos nuevos.
         self.engine.replace(doc, &scope, Box::new(move || n2()));
         if relayout {
@@ -1020,7 +1020,7 @@ impl Viewer {
                 self.goto_page(p.min(self.layout.len() - 1));
             }
         }
-        // El texto solo cambia si cambió el dibujo de alguna página.
+        // El texto solo cambia si cambiÃ³ el dibujo de alguna pÃ¡gina.
         if matches!(scope, Scope::Content(_) | Scope::All) {
             self.texts = Arc::new(TextCache::new());
         }
@@ -1037,8 +1037,8 @@ impl Viewer {
             }
             Scope::AllAnnotations | Scope::All => self.annots.lk().clear(),
         }
-        // El análisis para medir sigue valiendo si las hojas son las mismas
-        // (añadir una anotación nunca cambia el árbol de páginas); si se han
+        // El anÃ¡lisis para medir sigue valiendo si las hojas son las mismas
+        // (aÃ±adir una anotaciÃ³n nunca cambia el Ã¡rbol de pÃ¡ginas); si se han
         // reordenado, borrado o girado, se rehace.
         if !matches!(scope, Scope::Annotations(_) | Scope::AllAnnotations) || relayout {
             let ids: Vec<motor::ObjRef> =
@@ -1068,22 +1068,22 @@ impl Viewer {
     }
 
     // ------------------------------------------------------------------
-    // Organizar páginas
+    // Organizar pÃ¡ginas
     // ------------------------------------------------------------------
 
-    /// Sustituye el documento por una versión modificada (con deshacer).
-    /// `scope` = qué ha tocado la edición (para conservar lo demás).
+    /// Sustituye el documento por una versiÃ³n modificada (con deshacer).
+    /// `scope` = quÃ© ha tocado la ediciÃ³n (para conservar lo demÃ¡s).
     fn apply_bytes(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
-        // PDF firmado: la primera edición se confirma (puede invalidar la firma).
+        // PDF firmado: la primera ediciÃ³n se confirma (puede invalidar la firma).
         if self.signed && !self.edit_ok {
             let ok = self.confirm_edit.as_mut().map(|f| f()).unwrap_or(true);
             if !ok {
-                return Err(motor::Error::invalid("cancelado (el PDF está firmado digitalmente)"));
+                return Err(motor::Error::invalid("cancelado (el PDF estÃ¡ firmado digitalmente)"));
             }
             self.edit_ok = true;
         }
         let old = self.engine.shared.doc.data();
-        // Lo normal: la edición solo añadió al final; deshacer = recortar.
+        // Lo normal: la ediciÃ³n solo aÃ±adiÃ³ al final; deshacer = recortar.
         let data = if bytes.len() > old.len() && bytes[..old.len()] == *old {
             UndoData::Prefix(old.len())
         } else {
@@ -1103,12 +1103,12 @@ impl Viewer {
         Ok(())
     }
 
-    /// Escribe texto en la página `page` con la esquina superior izquierda en `at`.
+    /// Escribe texto en la pÃ¡gina `page` con la esquina superior izquierda en `at`.
     pub fn add_text(&mut self, page: usize, at: Pt, text: &str, size: f64) -> motor::Result<()> {
         self.add_text_colored(page, at, text, size, [0.0, 0.0, 0.0])
     }
 
-    /// Escribe una caja de texto con color y tamaño personalizados en `page`,
+    /// Escribe una caja de texto con color y tamaÃ±o personalizados en `page`,
     /// actualizando los mosaicos tocados al instante (sin parpadeos).
     pub fn add_text_colored(
         &mut self,
@@ -1167,7 +1167,7 @@ impl Viewer {
         Ok(())
     }
 
-    /// Caja de texto (`FreeText`) bajo un punto de la pantalla, con margen táctil cómodo.
+    /// Caja de texto (`FreeText`) bajo un punto de la pantalla, con margen tÃ¡ctil cÃ³modo.
     pub fn free_text_at(&self, sx: f64, sy: f64) -> Option<(usize, AnnotInfo)> {
         let (page, p) = self.page_point(sx, sy)?;
         let tol = 10.0 / self.zoom;
@@ -1186,7 +1186,7 @@ impl Viewer {
             .map(|a| (page, a.clone()))
     }
 
-    /// Añade trazos (una firma) en coordenadas de la página.
+    /// AÃ±ade trazos (una firma) en coordenadas de la pÃ¡gina.
     pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Pt>], width: f64) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, strokes, width, [0.06, 0.12, 0.35])?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
@@ -1196,7 +1196,7 @@ impl Viewer {
     // Anotaciones
     // ------------------------------------------------------------------
 
-    /// Anotaciones de una página (se guardan hasta el siguiente cambio).
+    /// Anotaciones de una pÃ¡gina (se guardan hasta el siguiente cambio).
     pub fn annotations(&self, page: usize) -> Arc<Vec<AnnotInfo>> {
         let mut c = self.annots.lk();
         c.entry(page)
@@ -1204,8 +1204,8 @@ impl Viewer {
             .clone()
     }
 
-    /// Anotación bajo un punto de la pantalla (la más pequeña si se solapan:
-    /// así se puede coger una nota dentro de un rectángulo grande).
+    /// AnotaciÃ³n bajo un punto de la pantalla (la mÃ¡s pequeÃ±a si se solapan:
+    /// asÃ­ se puede coger una nota dentro de un rectÃ¡ngulo grande).
     pub fn annot_at(&self, sx: f64, sy: f64) -> Option<(usize, AnnotInfo)> {
         let (page, p) = self.page_point(sx, sy)?;
         let tol = 4.0 / self.zoom;
@@ -1224,8 +1224,8 @@ impl Viewer {
             .map(|a| (page, a.clone()))
     }
 
-    /// Trazo de tinta (bolígrafo, subrayador, dibujo) cuya línea pasa a menos
-    /// de `radius` píxeles del punto de pantalla: para el borrador, que solo
+    /// Trazo de tinta (bolÃ­grafo, subrayador, dibujo) cuya lÃ­nea pasa a menos
+    /// de `radius` pÃ­xeles del punto de pantalla: para el borrador, que solo
     /// borra lo que toca (no todo lo que cae en la caja del trazo).
     pub fn ink_at(&self, sx: f64, sy: f64, radius: f64) -> Option<(usize, motor::ObjRef)> {
         let (page, p) = self.page_point(sx, sy)?;
@@ -1266,7 +1266,7 @@ impl Viewer {
         None
     }
 
-    /// Caja en pantalla de una caja de la página.
+    /// Caja en pantalla de una caja de la pÃ¡gina.
     pub fn page_rect_box(&self, page: usize, r: [f64; 4]) -> Option<(f64, f64, f64, f64)> {
         let q = [
             Pt::new(r[0] as f32, r[1] as f32),
@@ -1277,7 +1277,7 @@ impl Viewer {
         self.screen_box(page, &q)
     }
 
-    /// Punto de la página bajo la pantalla, aunque caiga fuera de ella.
+    /// Punto de la pÃ¡gina bajo la pantalla, aunque caiga fuera de ella.
     pub fn page_point_on(&self, page: usize, sx: f64, sy: f64) -> Option<Pt> {
         let z = self.zoom;
         let (px, py, _, _) = self.layout.rect(page);
@@ -1311,7 +1311,7 @@ impl Viewer {
             if quads.is_empty() {
                 continue;
             }
-            // Cada página se añade sobre el resultado de la anterior.
+            // Cada pÃ¡gina se aÃ±ade sobre el resultado de la anterior.
             let next = match &bytes {
                 Some(prev) => {
                     let d = Document::from_bytes(prev.clone())?;
@@ -1333,7 +1333,7 @@ impl Viewer {
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
-    /// Forma entre dos puntos de la página.
+    /// Forma entre dos puntos de la pÃ¡gina.
     pub fn add_shape(&mut self, page: usize, kind: Shape, a: Pt, b: Pt) -> motor::Result<()> {
         let b = motor::annot::add_shape(&self.engine.shared.doc, page, kind, a, b, 1.5, DRAW_COLOR, None)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
@@ -1345,8 +1345,8 @@ impl Viewer {
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
-    /// Trazo de lápiz: bolígrafo, o subrayador (ancho y mezclado con la
-    /// página). `width` en puntos de la página.
+    /// Trazo de lÃ¡piz: bolÃ­grafo, o subrayador (ancho y mezclado con la
+    /// pÃ¡gina). `width` en puntos de la pÃ¡gina.
     pub fn add_pen_stroke(&mut self, page: usize, stroke: &[Pt], width: f64, rgb: [f32; 3], highlighter: bool) -> motor::Result<()> {
         let old_av = self.engine.shared.annot_version(page);
         let was_plain = self.engine.shared.annots_empty(page) == Some(true);
@@ -1362,18 +1362,18 @@ impl Viewer {
         Ok(())
     }
 
-    /// Actualiza al instante los mosaicos visibles de `page` tras añadir un trazo:
+    /// Actualiza al instante los mosaicos visibles de `page` tras aÃ±adir un trazo:
     /// - Los mosaicos que no toca el trazo reutilizan sin copia el mosaico anterior.
-    /// - Los pocos mosaicos que sí toca (normalmente 1–5) se recomponen en el acto
-    ///   si ya tienen su mosaico base en caché.
-    /// Así el siguiente fotograma ya tiene todos los mosaicos listos sin parpadeos.
+    /// - Los pocos mosaicos que sÃ­ toca (normalmente 1â€“5) se recomponen en el acto
+    ///   si ya tienen su mosaico base en cachÃ©.
+    /// AsÃ­ el siguiente fotograma ya tiene todos los mosaicos listos sin parpadeos.
     fn refresh_stroke_tiles(&self, page: usize, stroke: &[Pt], width: f64, old_av: u32, was_plain: bool) {
         if stroke.is_empty() || page >= self.layout.len() || self.w == 0 || self.h == 0 {
             return;
         }
         let shared = &self.engine.shared;
         let new_av = shared.annot_version(page);
-        let gen = shared.gen();
+        let generation = shared.generation();
         let lz = self.settled;
         let z = self.zoom;
         let s = z / lz;
@@ -1414,7 +1414,7 @@ impl Viewer {
             for tx in tx0..tx1 {
                 let tile_x0 = (tx * TILE) as f64;
                 let tile_x1 = tile_x0 + TILE as f64;
-                let key = TileKey::new(page, gen, lz, tx, ty);
+                let key = TileKey::new(page, generation, lz, tx, ty);
                 if hit_y && tile_x1 >= min_x && tile_x0 <= max_x {
                     touched.push(key);
                 } else {
@@ -1439,28 +1439,28 @@ impl Viewer {
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
-    /// Rectángulo blanco para tapar algo (tapa a la vista; lo de debajo
+    /// RectÃ¡ngulo blanco para tapar algo (tapa a la vista; lo de debajo
     /// sigue en el PDF).
     pub fn add_cover(&mut self, page: usize, a: Pt, b: Pt) -> motor::Result<()> {
         let bytes = motor::annot::add_cover(&self.engine.shared.doc, page, a, b, [1.0, 1.0, 1.0])?;
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 
-    /// Cambia el tamaño de un rectángulo o una elipse (caja en puntos de la página).
+    /// Cambia el tamaÃ±o de un rectÃ¡ngulo o una elipse (caja en puntos de la pÃ¡gina).
     pub fn resize_annot(&mut self, page: usize, id: motor::ObjRef, rect: [f64; 4]) -> motor::Result<()> {
         let bytes = motor::annot::set_rect(&self.engine.shared.doc, id, rect)?;
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 
-    /// Mueve una anotación (dx, dy) puntos de la página.
+    /// Mueve una anotaciÃ³n (dx, dy) puntos de la pÃ¡gina.
     pub fn move_annot(&mut self, page: usize, id: motor::ObjRef, dx: f64, dy: f64) -> motor::Result<()> {
         let b = motor::annot::translate(&self.engine.shared.doc, id, dx, dy)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
     /// Selecciona todas las anotaciones editables (tinta, subrayados, cajas de
-    /// texto, formas...) de `page` que caen dentro del polígono de lazo `poly`
-    /// (en puntos de página). Devuelve `(id, rect)` de cada una.
+    /// texto, formas...) de `page` que caen dentro del polÃ­gono de lazo `poly`
+    /// (en puntos de pÃ¡gina). Devuelve `(id, rect)` de cada una.
     pub fn annots_in_polygon(&self, page: usize, poly: &[Pt]) -> Vec<(motor::ObjRef, [f64; 4])> {
         if poly.len() < 3 {
             return Vec::new();
@@ -1531,12 +1531,12 @@ impl Viewer {
         out
     }
 
-    /// Captura anotaciones en memoria para pegarlas más tarde en cualquier página.
+    /// Captura anotaciones en memoria para pegarlas mÃ¡s tarde en cualquier pÃ¡gina.
     pub fn snapshot_annots(&self, ids: &[motor::ObjRef]) -> motor::Result<Vec<motor::annot::AnnotClip>> {
         motor::annot::snapshot(&self.engine.shared.doc, ids)
     }
 
-    /// Mueve un grupo de anotaciones `(dx, dy)` puntos de página (un solo Deshacer).
+    /// Mueve un grupo de anotaciones `(dx, dy)` puntos de pÃ¡gina (un solo Deshacer).
     pub fn move_annots(&mut self, page: usize, ids: &[motor::ObjRef], dx: f64, dy: f64) -> motor::Result<()> {
         let b = motor::annot::translate_many(&self.engine.shared.doc, ids, dx, dy)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
@@ -1562,7 +1562,7 @@ impl Viewer {
         Ok(ids)
     }
 
-    /// Caja de la página `page` en puntos (`[x0, y0, x1, y1]`).
+    /// Caja de la pÃ¡gina `page` en puntos (`[x0, y0, x1, y1]`).
     pub fn page_media_box(&self, page: usize) -> Option<[f64; 4]> {
         let pg = self.engine.shared.doc.page(page).ok()?;
         let r = pg.media_box;
@@ -1578,10 +1578,10 @@ impl Viewer {
     // Medir
     // ------------------------------------------------------------------
 
-    /// Escala para medir en el punto `p` de la página. Por orden: la
+    /// Escala para medir en el punto `p` de la pÃ¡gina. Por orden: la
     /// calibrada por el usuario en esa hoja; la que declara el PDF con su
     /// unidad; la detectada en el dibujo para esa zona (barra de escala
-    /// gráfica o rótulo); la del PDF con unidad supuesta; mm de papel.
+    /// grÃ¡fica o rÃ³tulo); la del PDF con unidad supuesta; mm de papel.
     pub fn measure_scale(&self, page: usize, p: Pt) -> Scale {
         let doc = &self.engine.shared.doc;
         let pm = self.page_measure(page);
@@ -1628,7 +1628,7 @@ impl Viewer {
         let m = self.page_measure(page)?;
         let mine = motor::measure::pick(&m.scales, p)?.clone();
         // Recuadro aproximado de la zona (para otros programas): las partes
-        // de la hoja más cerca de esta escala que de las demás.
+        // de la hoja mÃ¡s cerca de esta escala que de las demÃ¡s.
         let n = 48;
         let (dx, dy) = ((mb.x1 - mb.x0) / n as f64, (mb.y1 - mb.y0) / n as f64);
         let mut b: Option<[f64; 4]> = None;
@@ -1648,13 +1648,13 @@ impl Viewer {
     }
 
     /// Pone la escala `s` en la zona de `at` (o en toda la hoja) y recalcula
-    /// las medidas de esa zona, en una sola edición.
+    /// las medidas de esa zona, en una sola ediciÃ³n.
     fn set_scale_at(&mut self, page: usize, at: Pt, s: Scale) -> motor::Result<Scale> {
         let zone = self.scale_zone(page, at);
         let bytes = motor::measure::set_zone_scale(&self.engine.shared.doc, page, zone, &s)?;
         let doc = Document::from_bytes(bytes)?;
         // Las medidas ya hechas en esa zona se recalculan con la nueva escala
-        // (en la misma edición: un solo deshacer lo devuelve todo).
+        // (en la misma ediciÃ³n: un solo deshacer lo devuelve todo).
         let scales = self.page_measure(page).map(|m| m.scales.clone()).unwrap_or_default();
         let in_zone = |m: &motor::medidas::Measure| match zone {
             None => true,
@@ -1676,12 +1676,12 @@ impl Viewer {
         Ok(s)
     }
 
-    /// «Es correcta»: la escala detectada en `p` pasa a verificada (se guarda
+    /// Â«Es correctaÂ»: la escala detectada en `p` pasa a verificada (se guarda
     /// en el PDF, solo para esa zona si la hoja tiene varias).
     pub fn confirm_scale(&mut self, page: usize, p: Pt) -> motor::Result<Scale> {
         let s = self.measure_scale(page, p);
         if s.trust() == Trust::None {
-            return Err(motor::Error::invalid("esta hoja no tiene escala que confirmar: calíbrala"));
+            return Err(motor::Error::invalid("esta hoja no tiene escala que confirmar: calÃ­brala"));
         }
         if s.trust() == Trust::Verified {
             return Ok(s);
@@ -1689,13 +1689,13 @@ impl Viewer {
         self.set_scale_at(page, p, s.confirmed())
     }
 
-    /// La hoja ya está analizada (escalas detectadas y geometría para el imán).
+    /// La hoja ya estÃ¡ analizada (escalas detectadas y geometrÃ­a para el imÃ¡n).
     pub fn page_measure(&self, page: usize) -> Option<Arc<PageMeasure>> {
         self.measures.lk().get(&page).cloned()
     }
 
-    /// Pide analizar la hoja en segundo plano (si no lo está ya): primero las
-    /// escalas y luego el índice para el imán.
+    /// Pide analizar la hoja en segundo plano (si no lo estÃ¡ ya): primero las
+    /// escalas y luego el Ã­ndice para el imÃ¡n.
     pub fn want_measure(&self, page: usize) {
         let have = self.measures.lk().get(&page).cloned();
         if have.as_ref().is_some_and(|m| m.geom.get().is_some()) || !self.measuring.lk().insert(page) {
@@ -1707,7 +1707,7 @@ impl Viewer {
         let measuring = self.measuring.clone();
         let notify = self.notify.clone();
         std::thread::spawn(move || {
-            // Si otro hilo está construyendo la display list, se espera.
+            // Si otro hilo estÃ¡ construyendo la display list, se espera.
             let t0 = Instant::now();
             let list = loop {
                 if let Some(l) = shared.display_list(page) {
@@ -1729,8 +1729,8 @@ impl Viewer {
                         measuring.lk().remove(&page);
                         return;
                     };
-                    // 1. La escala: solo hacen falta las líneas junto a los
-                    //    números de las posibles barras de escala (milisegundos).
+                    // 1. La escala: solo hacen falta las lÃ­neas junto a los
+                    //    nÃºmeros de las posibles barras de escala (milisegundos).
                     let long = shared.doc.page(page).map(|p| {
                         let (w, h) = p.size();
                         w.max(h)
@@ -1744,14 +1744,14 @@ impl Viewer {
                 }
             };
             notify();
-            // 2. El imán: índice de todas las líneas (en un plano enorme,
-            //    unas décimas de segundo; para entonces el ratón aún va de camino).
+            // 2. El imÃ¡n: Ã­ndice de todas las lÃ­neas (en un plano enorme,
+            //    unas dÃ©cimas de segundo; para entonces el ratÃ³n aÃºn va de camino).
             if m.geom.get().is_none() {
                 match motor::sync::guard(|| motor::snap::Geometry::from_display_list(&list)) {
                     Some(g) => {
                         let _ = m.geom.set(g);
                     }
-                    // Si falla, la hoja se queda sin imán (no se reintenta).
+                    // Si falla, la hoja se queda sin imÃ¡n (no se reintenta).
                     None => return,
                 }
             }
@@ -1761,13 +1761,13 @@ impl Viewer {
     }
 
     /// Repasa en segundo plano las escalas de todas las hojas (una a una, sin
-    /// tocar la caché del dibujo), para el resumen del documento.
+    /// tocar la cachÃ© del dibujo), para el resumen del documento.
     pub fn scan_scales(&self) {
         let n = self.page_count();
         if self.measures.lk().len() >= n || self.scan_running.swap(true, Ordering::SeqCst) {
             return;
         }
-        let gen = self.scan_gen.load(Ordering::SeqCst);
+        let generation = self.scan_gen.load(Ordering::SeqCst);
         let shared = self.engine.shared.clone();
         let measures = self.measures.clone();
         let measuring = self.measuring.clone();
@@ -1777,7 +1777,7 @@ impl Viewer {
         std::thread::spawn(move || {
             let mut last = Instant::now();
             for page in 0..n {
-                if scan_gen.load(Ordering::SeqCst) != gen {
+                if scan_gen.load(Ordering::SeqCst) != generation {
                     break;
                 }
                 if measures.lk().contains_key(&page) || measuring.lk().contains(&page) {
@@ -1791,7 +1791,7 @@ impl Viewer {
                 })
                 .flatten()
                 .unwrap_or_default();
-                if scan_gen.load(Ordering::SeqCst) != gen {
+                if scan_gen.load(Ordering::SeqCst) != generation {
                     break;
                 }
                 measures
@@ -1808,7 +1808,7 @@ impl Viewer {
         });
     }
 
-    /// Centro de una hoja, en puntos de la página.
+    /// Centro de una hoja, en puntos de la pÃ¡gina.
     pub fn page_center(&self, page: usize) -> Pt {
         match self.engine.shared.doc.page(page) {
             Ok(p) => Pt::new(((p.media_box.x0 + p.media_box.x1) / 2.0) as f32, ((p.media_box.y0 + p.media_box.y1) / 2.0) as f32),
@@ -1822,7 +1822,7 @@ impl Viewer {
         (self.measures.lk().keys().filter(|&&p| p < n).count(), n)
     }
 
-    /// La hoja tiene dibujos a distinta escala (según lo detectado).
+    /// La hoja tiene dibujos a distinta escala (segÃºn lo detectado).
     pub fn has_zones(&self, page: usize) -> bool {
         self.page_measure(page).is_some_and(|m| {
             let Some(f) = m.scales.first() else { return false };
@@ -1830,8 +1830,8 @@ impl Viewer {
         })
     }
 
-    /// Fiabilidad de la escala de una hoja: la peor de sus zonas (None si aún
-    /// no está analizada).
+    /// Fiabilidad de la escala de una hoja: la peor de sus zonas (None si aÃºn
+    /// no estÃ¡ analizada).
     pub fn page_trust(&self, page: usize) -> Option<Trust> {
         let m = self.page_measure(page)?;
         let pg = self.engine.shared.doc.page(page).ok()?;
@@ -1842,7 +1842,7 @@ impl Viewer {
     }
 
     /// Resumen de las escalas del documento (de lo analizado hasta ahora).
-    /// Se calcula una vez por versión del documento y hojas analizadas.
+    /// Se calcula una vez por versiÃ³n del documento y hojas analizadas.
     pub fn scale_summary(&self) -> ScaleSummary {
         let key = (self.edits, self.scan_progress().0);
         if let Some((k, s)) = self.summary_cache.lk().as_ref() {
@@ -1880,10 +1880,10 @@ impl Viewer {
         }
     }
 
-    /// Calibra la escala de la hoja: `pts` puntos de la página miden lo
+    /// Calibra la escala de la hoja: `pts` puntos de la pÃ¡gina miden lo
     /// escrito (una longitud o una escala 1:n). Se guarda en el propio PDF
     /// (con deshacer) para que al reabrirlo ya mida bien.
-    /// `at` es un punto de la línea trazada: en un plano con dibujos a
+    /// `at` es un punto de la lÃ­nea trazada: en un plano con dibujos a
     /// distinta escala, solo se calibra la zona de ese dibujo.
     pub fn calibrate(&mut self, page: usize, at: Pt, pts: f64, c: Calibration) -> motor::Result<Scale> {
         let s = match c {
@@ -1893,7 +1893,7 @@ impl Viewer {
         self.set_scale_at(page, at, s)
     }
 
-    /// Punto de la pantalla de un punto de la página.
+    /// Punto de la pantalla de un punto de la pÃ¡gina.
     pub fn page_to_screen(&self, page: usize, p: Pt) -> Option<(f64, f64)> {
         let z = self.zoom;
         let (px, py, _, _) = self.layout.rect(page);
@@ -1903,17 +1903,17 @@ impl Viewer {
         Some((x + (px - self.x) * z, y + (py - self.y) * z))
     }
 
-    /// Cota entre dos puntos de la página. `px` = puntos por píxel de pantalla.
+    /// Cota entre dos puntos de la pÃ¡gina. `px` = puntos por pÃ­xel de pantalla.
     pub fn add_distance(&mut self, page: usize, a: Pt, b: Pt, px: f64) -> motor::Result<String> {
         self.add_measure(page, motor::medidas::Kind::Distance, &[a, b], px)
     }
 
-    /// Área de un polígono de la página.
+    /// Ãrea de un polÃ­gono de la pÃ¡gina.
     pub fn add_area(&mut self, page: usize, pts: &[Pt], px: f64) -> motor::Result<String> {
         self.add_measure(page, motor::medidas::Kind::Area, pts, px)
     }
 
-    /// Añade una medida del tipo `kind` en el grupo actual, con la escala de
+    /// AÃ±ade una medida del tipo `kind` en el grupo actual, con la escala de
     /// la zona. Devuelve el texto de la medida ("3,45 m", "Puertas: 4"...).
     pub fn add_measure(&mut self, page: usize, kind: motor::medidas::Kind, pts: &[Pt], px: f64) -> motor::Result<String> {
         use motor::medidas::{Kind, NewMeasure};
@@ -1943,7 +1943,7 @@ impl Viewer {
     }
 
     /// Todas las medidas del documento (hoja, medida). Se calcula una vez por
-    /// versión del documento.
+    /// versiÃ³n del documento.
     pub fn all_measures(&self) -> Arc<Vec<(usize, motor::medidas::Measure)>> {
         let mut c = self.measure_cache.lk();
         if let Some((v, list)) = c.as_ref() {
@@ -1969,12 +1969,12 @@ impl Viewer {
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 
-    /// CSV de todas las medidas (para Excel en español).
+    /// CSV de todas las medidas (para Excel en espaÃ±ol).
     pub fn measures_csv(&self) -> String {
         motor::medidas::csv(&self.all_measures())
     }
 
-    /// Lleva la vista a una caja de una página (para ir a una medida de la lista).
+    /// Lleva la vista a una caja de una pÃ¡gina (para ir a una medida de la lista).
     pub fn show_rect(&mut self, page: usize, r: [f64; 4]) {
         self.goto_page(page);
         if let Some(b) = self.page_rect_box(page, r) {
@@ -1983,7 +1983,7 @@ impl Viewer {
         }
     }
 
-    /// Aplica una nueva lista de páginas (con deshacer) y va a `focus`.
+    /// Aplica una nueva lista de pÃ¡ginas (con deshacer) y va a `focus`.
     fn apply_pages(&mut self, bytes: Vec<u8>, focus: usize) -> motor::Result<()> {
         self.apply_bytes(bytes, Scope::All)?;
         if !self.layout.is_empty() {
@@ -1992,7 +1992,7 @@ impl Viewer {
         Ok(())
     }
 
-    /// Gira unas páginas `deg` grados (90 = a la derecha).
+    /// Gira unas pÃ¡ginas `deg` grados (90 = a la derecha).
     pub fn rotate_pages(&mut self, pages: &[usize], deg: i32) -> motor::Result<()> {
         let doc = &self.engine.shared.doc;
         let mut specs = motor::pages::all_pages(doc);
@@ -2006,7 +2006,7 @@ impl Viewer {
         self.apply_pages(bytes, focus)
     }
 
-    /// Borra unas páginas (no todas: un PDF necesita al menos una).
+    /// Borra unas pÃ¡ginas (no todas: un PDF necesita al menos una).
     pub fn delete_pages(&mut self, pages: &[usize]) -> motor::Result<()> {
         let doc = &self.engine.shared.doc;
         let gone: std::collections::HashSet<usize> = pages.iter().copied().collect();
@@ -2017,14 +2017,14 @@ impl Viewer {
             .map(|(_, s)| s)
             .collect();
         if specs.is_empty() {
-            return Err(motor::Error::invalid("no se pueden borrar todas las páginas"));
+            return Err(motor::Error::invalid("no se pueden borrar todas las pÃ¡ginas"));
         }
         let bytes = motor::pages::rebuild(doc, None, &specs)?;
         let focus = pages.iter().min().copied().unwrap_or(0);
         self.apply_pages(bytes, focus)
     }
 
-    /// Mueve unas páginas al hueco `to` (0..=n). Devuelve sus nuevas posiciones.
+    /// Mueve unas pÃ¡ginas al hueco `to` (0..=n). Devuelve sus nuevas posiciones.
     pub fn move_pages(&mut self, pages: &[usize], to: usize) -> motor::Result<Vec<usize>> {
         let doc = &self.engine.shared.doc;
         let n = doc.page_count();
@@ -2043,7 +2043,7 @@ impl Viewer {
         Ok((pos..pos + moving.len()).collect())
     }
 
-    /// Inserta todas las páginas de otro PDF en el hueco `at`. Devuelve cuántas.
+    /// Inserta todas las pÃ¡ginas de otro PDF en el hueco `at`. Devuelve cuÃ¡ntas.
     pub fn insert_pdf(&mut self, path: &Path, at: usize) -> motor::Result<usize> {
         let other = Document::open(path)?;
         let doc = &self.engine.shared.doc;
@@ -2061,8 +2061,8 @@ impl Viewer {
         Ok(count)
     }
 
-    /// Inserta una página en blanco (del mismo tamaño que `after`) justo después
-    /// de `after`, salta a ella y devuelve su índice.
+    /// Inserta una pÃ¡gina en blanco (del mismo tamaÃ±o que `after`) justo despuÃ©s
+    /// de `after`, salta a ella y devuelve su Ã­ndice.
     pub fn insert_blank_page_after(&mut self, after: usize) -> motor::Result<usize> {
         let doc = &self.engine.shared.doc;
         let n = doc.page_count();
@@ -2077,12 +2077,12 @@ impl Viewer {
     }
 
     /// Duplica `page` (con copias independientes de sus anotaciones) justo a
-    /// continuación, salta a la copia y devuelve su índice.
+    /// continuaciÃ³n, salta a la copia y devuelve su Ã­ndice.
     pub fn duplicate_page(&mut self, page: usize) -> motor::Result<usize> {
         let doc = &self.engine.shared.doc;
         let n = doc.page_count();
         if n == 0 {
-            return Err(motor::Error::invalid("el documento no tiene páginas"));
+            return Err(motor::Error::invalid("el documento no tiene pÃ¡ginas"));
         }
         let page = page.min(n - 1);
         let at = page + 1;
@@ -2093,7 +2093,7 @@ impl Viewer {
         Ok(at)
     }
 
-    /// PDF nuevo con solo estas páginas.
+    /// PDF nuevo con solo estas pÃ¡ginas.
     pub fn extract_pages(&self, pages: &[usize]) -> motor::Result<Vec<u8>> {
         motor::pages::extract(&self.engine.shared.doc, pages)
     }
@@ -2102,17 +2102,17 @@ impl Viewer {
     // Barras de desplazamiento
     // ------------------------------------------------------------------
 
-    /// Desplazamiento vertical: (posición, alto visible, alto total), en puntos.
+    /// Desplazamiento vertical: (posiciÃ³n, alto visible, alto total), en puntos.
     pub fn scroll_v(&self) -> (f64, f64, f64) {
         (self.y, self.h as f64 / self.zoom, self.layout.total_h)
     }
 
-    /// Desplazamiento horizontal: (posición, ancho visible, ancho total).
+    /// Desplazamiento horizontal: (posiciÃ³n, ancho visible, ancho total).
     pub fn scroll_h(&self) -> (f64, f64, f64) {
         (self.x, self.w as f64 / self.zoom, self.layout.width())
     }
 
-    /// Lleva la vista a la posición vertical `y` (en puntos).
+    /// Lleva la vista a la posiciÃ³n vertical `y` (en puntos).
     pub fn set_scroll_y(&mut self, y: f64) {
         self.touched = true;
         self.y = y;
@@ -2125,7 +2125,7 @@ impl Viewer {
         self.clamp();
     }
 
-    /// Página que se vería con la vista en la posición vertical `y`.
+    /// PÃ¡gina que se verÃ­a con la vista en la posiciÃ³n vertical `y`.
     pub fn page_at_scroll(&self, y: f64) -> usize {
         let center = y + self.h as f64 / self.zoom / 2.0;
         self.layout.page_at(center)
@@ -2135,21 +2135,21 @@ impl Viewer {
     // Miniaturas
     // ------------------------------------------------------------------
 
-    /// Vista previa de una página para su miniatura (si ya está calculada).
+    /// Vista previa de una pÃ¡gina para su miniatura (si ya estÃ¡ calculada).
     pub fn thumbnail(&self, i: usize) -> Option<Arc<Bitmap>> {
         let sh = &self.engine.shared;
         let v = sh.annot_version(i);
-        let gen = sh.gen();
-        sh.tile(&Job::Preview(i, gen, v))
-            .or_else(|| sh.best_preview_fallback(i, gen, v, self.old_gen))
+        let generation = sh.generation();
+        sh.tile(&Job::Preview(i, generation, v))
+            .or_else(|| sh.best_preview_fallback(i, generation, v, self.old_gen))
     }
 
-    /// Las miniaturas de [a, b] se están viendo: se piden con poca prioridad.
+    /// Las miniaturas de [a, b] se estÃ¡n viendo: se piden con poca prioridad.
     pub fn want_thumbnails(&mut self, a: usize, b: usize) {
         self.thumbs_wanted = Some((a, b));
     }
 
-    /// Alto / ancho de la página `i` (para dibujar su miniatura).
+    /// Alto / ancho de la pÃ¡gina `i` (para dibujar su miniatura).
     pub fn page_aspect(&self, i: usize) -> f32 {
         let (_, _, w, h) = self.layout.rect(i);
         if w > 0.0 {
@@ -2159,12 +2159,12 @@ impl Viewer {
         }
     }
 
-    /// ¿Tiene el documento capas?
+    /// Â¿Tiene el documento capas?
     pub fn has_layers(&self) -> bool {
         !self.engine.shared.doc.layers().is_empty()
     }
 
-    /// ¿Usa capas la página que se está viendo? (en muchos planos solo
+    /// Â¿Usa capas la pÃ¡gina que se estÃ¡ viendo? (en muchos planos solo
     /// algunas hojas conservan las capas de AutoCAD).
     pub fn current_page_uses_layers(&mut self) -> bool {
         let p = self.current_page();
@@ -2191,7 +2191,7 @@ impl Viewer {
         }
         // Si lo visible no estaba completo, el mejor respaldo sigue siendo el viejo.
         if self.old_gen.is_none() || self.sharp {
-            self.old_gen = Some(shared.gen());
+            self.old_gen = Some(shared.generation());
         }
         shared.bump_gen();
         self.sharp = false;
@@ -2214,7 +2214,7 @@ impl Viewer {
         self.zoom
     }
 
-    /// Página que ocupa el centro de la pantalla.
+    /// PÃ¡gina que ocupa el centro de la pantalla.
     pub fn current_page(&self) -> usize {
         let center = self.y + self.h as f64 / self.zoom / 2.0;
         self.layout.page_at(center)
@@ -2230,7 +2230,7 @@ impl Viewer {
         self.clamp();
     }
 
-    /// Ajusta para ver la página actual entera.
+    /// Ajusta para ver la pÃ¡gina actual entera.
     pub fn fit_page(&mut self) {
         let p = self.current_page();
         self.fit_page_index(p);
@@ -2249,7 +2249,7 @@ impl Viewer {
         self.center_x_on(p);
     }
 
-    /// Ajusta al ancho de la página actual.
+    /// Ajusta al ancho de la pÃ¡gina actual.
     pub fn fit_width(&mut self) {
         let p = self.current_page();
         let (_, top, pw, _) = self.layout.rect(p);
@@ -2259,7 +2259,7 @@ impl Viewer {
         self.center_x_on(p);
     }
 
-    /// Centra horizontalmente la página `p` (útil con páginas de tamaños distintos).
+    /// Centra horizontalmente la pÃ¡gina `p` (Ãºtil con pÃ¡ginas de tamaÃ±os distintos).
     fn center_x_on(&mut self, p: usize) {
         let (px, _, pw, _) = self.layout.rect(p);
         self.x = px + pw / 2.0 - self.w as f64 / self.zoom / 2.0;
@@ -2289,8 +2289,8 @@ impl Viewer {
         self.after_pinch = false;
     }
 
-    /// Indica si hay un gesto táctil de pellizco en curso (2+ dedos apoyados):
-    /// mientras dure, se escalan los mosaicos en caché sin re-teselar a mitad.
+    /// Indica si hay un gesto tÃ¡ctil de pellizco en curso (2+ dedos apoyados):
+    /// mientras dure, se escalan los mosaicos en cachÃ© sin re-teselar a mitad.
     pub fn set_pinching(&mut self, active: bool) {
         if self.pinching == active {
             return;
@@ -2307,7 +2307,7 @@ impl Viewer {
         }
     }
 
-    /// Desplaza la vista en píxeles de pantalla.
+    /// Desplaza la vista en pÃ­xeles de pantalla.
     pub fn scroll_by(&mut self, dx: f64, dy: f64) {
         self.touched = true;
         self.x += dx / self.zoom;
@@ -2358,7 +2358,7 @@ impl Viewer {
         }
     }
 
-    /// Recibe los tamaños reales de página manteniendo la página actual en su sitio.
+    /// Recibe los tamaÃ±os reales de pÃ¡gina manteniendo la pÃ¡gina actual en su sitio.
     fn poll_sizes(&mut self) {
         let Some(rx) = &self.sizes_rx else { return };
         let Ok(sizes) = rx.try_recv() else { return };
@@ -2376,20 +2376,20 @@ impl Viewer {
         }
     }
 
-    /// Compone el fotograma en `fb` (0RGB, `w`×`h`). Devuelve cuándo hay que
+    /// Compone el fotograma en `fb` (0RGB, `w`Ã—`h`). Devuelve cuÃ¡ndo hay que
     /// volver a pintar aunque no pase nada (para asentar el zoom), si hace falta.
     pub fn render(&mut self, fb: &mut [u32], w: u32, h: u32) -> Option<Instant> {
         self.render_strided(fb, w as usize, w, h)
     }
 
-    /// Compone el fotograma directamente en un búfer con paso entre filas `stride`
-    /// (permite pintar directo en una subregión de la ventana sin copiar un búfer intermedio).
+    /// Compone el fotograma directamente en un bÃºfer con paso entre filas `stride`
+    /// (permite pintar directo en una subregiÃ³n de la ventana sin copiar un bÃºfer intermedio).
     pub fn render_strided(&mut self, fb: &mut [u32], stride: usize, w: u32, h: u32) -> Option<Instant> {
         if w != self.w || h != self.h {
             self.resize(w, h);
         }
         self.poll_sizes();
-        // Al llegar el primer resultado de una búsqueda, se va a él.
+        // Al llegar el primer resultado de una bÃºsqueda, se va a Ã©l.
         if self
             .search
             .as_ref()
@@ -2402,7 +2402,7 @@ impl Viewer {
             .frame
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        // ¿Se ha quedado quieto el zoom?
+        // Â¿Se ha quedado quieto el zoom?
         let mut wake = None;
         if self.pinching {
             // Mientras los dedos pellizcan no asentamos: escalamos lo que ya hay sin parones.
@@ -2422,7 +2422,7 @@ impl Viewer {
         }
         let zooming = self.pinching || self.zoom_changed.is_some();
 
-        let gen = shared.gen();
+        let generation = shared.generation();
         let old = self.old_gen;
         let (fw, fh) = (w as usize, h as usize);
         let z = self.zoom;
@@ -2430,7 +2430,7 @@ impl Viewer {
         let mut want_tiles: Vec<(f64, Job)> = Vec::new();
         let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
 
-        // Si una única hoja cubre el 100 % de la vista (muy común con zoom),
+        // Si una Ãºnica hoja cubre el 100 % de la vista (muy comÃºn con zoom),
         // ahorramos rellenar el fondo gris entero.
         let mut bg_filled = false;
         let fill_bg = |fb: &mut [u32], filled: &mut bool| {
@@ -2464,8 +2464,8 @@ impl Viewer {
                 fill_bg(fb, &mut bg_filled);
             }
 
-            // Niveles de zoom recientes ordenados del más lejano al más cercano a `z`
-            // (los más parecidos al zoom actual se pintan encima de los más lejanos).
+            // Niveles de zoom recientes ordenados del mÃ¡s lejano al mÃ¡s cercano a `z`
+            // (los mÃ¡s parecidos al zoom actual se pintan encima de los mÃ¡s lejanos).
             let mut fallback_zooms: Vec<f64> = self
                 .recent_zooms
                 .iter()
@@ -2487,7 +2487,7 @@ impl Viewer {
                 if sy > h as f64 || sy + sh < 0.0 {
                     continue;
                 }
-                // Página que falló: no se vuelve a pedir (la interfaz pone el aviso).
+                // PÃ¡gina que fallÃ³: no se vuelve a pedir (la interfaz pone el aviso).
                 if shared.is_failed(i) {
                     fill_rect(fb, stride, fw, fh, sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0, PAGE_BORDER);
                     fill_rect(fb, stride, fw, fh, sx, sy, sw, sh, 0xFFFFFF);
@@ -2496,9 +2496,9 @@ impl Viewer {
 
                 let av = shared.annot_version(i);
                 let plain = shared.annots_empty(i) == Some(true);
-                let pj = Job::Preview(i, gen, av);
+                let pj = Job::Preview(i, generation, av);
 
-                // Comprobamos primero qué mosaicos nítidos del zoom asentado ya están listos.
+                // Comprobamos primero quÃ© mosaicos nÃ­tidos del zoom asentado ya estÃ¡n listos.
                 let lz = self.settled;
                 let s = z / lz;
                 let (tw, th) = (((pw * lz).ceil() as u32).max(1), ((ph * lz).ceil() as u32).max(1));
@@ -2516,7 +2516,7 @@ impl Viewer {
                     let oy = sy + ty as f64 * step;
                     let oy_end = if ty + 1 < tiles_y { sy + (ty + 1) as f64 * step } else { sy + sh };
                     for tx in tx0..tx1 {
-                        let key = TileKey::new(i, gen, lz, tx, ty);
+                        let key = TileKey::new(i, generation, lz, tx, ty);
                         let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
                         let ox = sx + tx as f64 * step;
                         let ox_end = if tx + 1 < tiles_x { sx + (tx + 1) as f64 * step } else { sx + sw };
@@ -2528,12 +2528,12 @@ impl Viewer {
                     }
                 }
 
-                // Si todos los mosaicos visibles están listos, evitamos sobrepintar
+                // Si todos los mosaicos visibles estÃ¡n listos, evitamos sobrepintar
                 // la hoja blanca, la vista previa escalada y los zooms anteriores.
                 if all_sharp {
                     if !single_full_cover {
                         // Borde de 1 px alrededor de la hoja + margen de 1 px blanco
-                        // por si sx/sy cae en posición fraccionaria.
+                        // por si sx/sy cae en posiciÃ³n fraccionaria.
                         draw_page_frame(fb, stride, fw, fh, sx, sy, sw, sh);
                     }
                     for (ox, oy, ox_end, oy_end, bmp, _, _) in cur_tiles.drain(..) {
@@ -2548,7 +2548,7 @@ impl Viewer {
                     continue;
                 }
 
-                // 1. Hoja con borde (solo si falta algún mosaico).
+                // 1. Hoja con borde (solo si falta algÃºn mosaico).
                 if !single_full_cover {
                     fill_rect(fb, stride, fw, fh, sx - 1.0, sy - 1.0, sw + 2.0, sh + 2.0, PAGE_BORDER);
                 }
@@ -2558,7 +2558,7 @@ impl Viewer {
                 match shared.tile(&pj) {
                     Some(b) => blit_span(fb, stride, fw, fh, &b, sx, sy, sx + sw, sy + sh, z / b.zoom),
                     None => {
-                        if let Some(b) = shared.best_preview_fallback(i, gen, av, old) {
+                        if let Some(b) = shared.best_preview_fallback(i, generation, av, old) {
                             blit_span(fb, stride, fw, fh, &b, sx, sy, sx + sw, sy + sh, z / b.zoom);
                         }
                         want_preview.push(pj);
@@ -2566,10 +2566,10 @@ impl Viewer {
                 }
 
                 // 3. Capas de respaldo en orden estricto de frescura:
-                //    3a) Mosaicos con versión de anotaciones anterior (red de seguridad).
-                //    3b) Mosaicos de zooms recientes que YA tienen la versión actual `av`
-                //        (encima de los desfasados para que ningún subrayado desaparezca
-                //        al volver a un zoom antiguo que aún conservaba la versión previa).
+                //    3a) Mosaicos con versiÃ³n de anotaciones anterior (red de seguridad).
+                //    3b) Mosaicos de zooms recientes que YA tienen la versiÃ³n actual `av`
+                //        (encima de los desfasados para que ningÃºn subrayado desaparezca
+                //        al volver a un zoom antiguo que aÃºn conservaba la versiÃ³n previa).
                 let mut any_current_fallback = false;
                 if !plain {
                     // 3a: respaldo con anotaciones previas (zooms recientes + zoom actual desfasado).
@@ -2587,7 +2587,7 @@ impl Viewer {
                             let oy = sy + ty as f64 * pstep;
                             let oy_end = if ty + 1 < ptiles_y { sy + (ty + 1) as f64 * pstep } else { sy + sh };
                             for tx in ptx0..ptx1 {
-                                let key = TileKey::new(i, gen, p, tx, ty);
+                                let key = TileKey::new(i, generation, p, tx, ty);
                                 if let Some(b) = shared.best_composite_fallback(key, av, old) {
                                     let ox = sx + tx as f64 * pstep;
                                     let ox_end = if tx + 1 < ptiles_x { sx + (tx + 1) as f64 * pstep } else { sx + sw };
@@ -2605,7 +2605,7 @@ impl Viewer {
                     }
                 }
 
-                // 3b: mosaicos de zooms recientes con la versión EXACTA `av` (o `Tile` si `plain`).
+                // 3b: mosaicos de zooms recientes con la versiÃ³n EXACTA `av` (o `Tile` si `plain`).
                 for &p in &fallback_zooms {
                     let ps = z / p;
                     let (ptw, pth) = (((pw * p).ceil() as u32).max(1), ((ph * p).ceil() as u32).max(1));
@@ -2620,7 +2620,7 @@ impl Viewer {
                         let oy = sy + ty as f64 * pstep;
                         let oy_end = if ty + 1 < ptiles_y { sy + (ty + 1) as f64 * pstep } else { sy + sh };
                         for tx in ptx0..ptx1 {
-                            let key = TileKey::new(i, gen, p, tx, ty);
+                            let key = TileKey::new(i, generation, p, tx, ty);
                             let job = if plain { Job::Tile(key) } else { Job::Composite(key, av) };
                             let bmp = shared.tile(&job).or_else(|| {
                                 if plain {
@@ -2640,7 +2640,7 @@ impl Viewer {
                 }
                 let _ = any_current_fallback;
 
-                // 4. Mosaicos nítidos del zoom actual (solo exactos; si faltan, se piden al terminar el zoom).
+                // 4. Mosaicos nÃ­tidos del zoom actual (solo exactos; si faltan, se piden al terminar el zoom).
                 for (ox, oy, ox_end, oy_end, bmp, job, key) in cur_tiles.drain(..) {
                     match bmp {
                         Some(b) => blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s),
@@ -2659,7 +2659,7 @@ impl Viewer {
                 }
             }
 
-            // Texto de las páginas visibles (para seleccionar), en segundo plano.
+            // Texto de las pÃ¡ginas visibles (para seleccionar), en segundo plano.
             if !zooming {
                 for i in first..=last.min(first + 3) {
                     self.texts.prefetch(&shared, i, self.notify.clone());
@@ -2668,8 +2668,8 @@ impl Viewer {
             self.draw_fields(fb, stride, fw, fh, first, last);
             self.draw_text_overlays(fb, stride, fw, fh, first, last);
 
-            // Cola: vistas previas visibles, mosaicos por cercanía al centro y,
-            // con menos prioridad, interpretar las páginas vecinas.
+            // Cola: vistas previas visibles, mosaicos por cercanÃ­a al centro y,
+            // con menos prioridad, interpretar las pÃ¡ginas vecinas.
             want_tiles.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let visible_done = !zooming && want_preview.is_empty() && want_tiles.is_empty();
             self.sharp = visible_done;
@@ -2679,8 +2679,8 @@ impl Viewer {
             let mut jobs = want_preview;
             jobs.extend(want_tiles.into_iter().map(|(_, j)| j));
             let n = self.layout.len();
-            // Precarga de vecinas solo cuando lo visible ya está nítido: así no
-            // compite con lo que el usuario está mirando.
+            // Precarga de vecinas solo cuando lo visible ya estÃ¡ nÃ­tido: asÃ­ no
+            // compite con lo que el usuario estÃ¡ mirando.
             let prefetch: &[usize] = if visible_done {
                 &[last + 1, first.wrapping_sub(1), last + 2]
             } else {
@@ -2693,16 +2693,16 @@ impl Viewer {
             }
             for &i in prefetch.iter().take(2) {
                 if i < n {
-                    let pj = Job::Preview(i, gen, shared.annot_version(i));
+                    let pj = Job::Preview(i, generation, shared.annot_version(i));
                     if !shared.has_tile(&pj) {
                         jobs.push(pj);
                     }
                 }
             }
-            // Miniaturas visibles, después de lo que se ve en grande.
+            // Miniaturas visibles, despuÃ©s de lo que se ve en grande.
             if let Some((a, b)) = self.thumbs_wanted {
                 for i in a..=b.min(n.saturating_sub(1)) {
-                    let pj = Job::Preview(i, gen, shared.annot_version(i));
+                    let pj = Job::Preview(i, generation, shared.annot_version(i));
                     if !shared.has_tile(&pj) {
                         jobs.push(pj);
                     }
@@ -2715,7 +2715,7 @@ impl Viewer {
 }
 
 /// Borde exterior de la hoja (1 px) + anillo interior de 1 px blanco (evita
-/// rellenar toda la hoja cuando todos los mosaicos nítidos ya la cubren).
+/// rellenar toda la hoja cuando todos los mosaicos nÃ­tidos ya la cubren).
 #[allow(clippy::too_many_arguments)]
 fn draw_page_frame(fb: &mut [u32], stride: usize, fw: usize, fh: usize, sx: f64, sy: f64, sw: f64, sh: f64) {
     let bx0 = (sx - 1.0).floor().max(0.0) as usize;
@@ -2764,7 +2764,7 @@ fn div255(t: u32) -> u32 {
     ((t + 128) * 257) >> 16
 }
 
-/// Tiñe un rectángulo de pantalla con un color semitransparente.
+/// TiÃ±e un rectÃ¡ngulo de pantalla con un color semitransparente.
 fn tint(fb: &mut [u32], stride: usize, fw: usize, fh: usize, b: (f64, f64, f64, f64), c: u32, a: u32) {
     let x0 = b.0.floor().max(0.0) as usize;
     let y0 = b.1.floor().max(0.0) as usize;
@@ -2807,7 +2807,7 @@ fn fill_rect(fb: &mut [u32], stride: usize, fw: usize, fh: usize, x: f64, y: f64
     }
 }
 
-/// Vuelca `b` en (ox, oy) escalado por `s` (vecino más cercano; copia directa a escala 1).
+/// Vuelca `b` en (ox, oy) escalado por `s` (vecino mÃ¡s cercano; copia directa a escala 1).
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn blit(fb: &mut [u32], stride: usize, fw: usize, fh: usize, b: &Arc<Bitmap>, ox: f64, oy: f64, s: f64) {
@@ -2842,7 +2842,7 @@ fn blit_span(
     s: f64,
 ) {
     let (bw, bh) = (b.w as usize, b.h as usize);
-    // Solo los píxeles cuyo centro cae dentro del mosaico: al usar los mismos
+    // Solo los pÃ­xeles cuyo centro cae dentro del mosaico: al usar los mismos
     // `ox_end`/`oy_end` que el inicio del vecino, `x1 == x0_next` siempre.
     let x0 = (ox - 0.5).ceil().max(0.0) as usize;
     let y0 = (oy - 0.5).ceil().max(0.0) as usize;
@@ -2852,7 +2852,7 @@ fn blit_span(
         return;
     }
     // A escala 1:1 (desplazamiento normal, incluso con ox/oy fraccionarios),
-    // cada píxel avanza exactamente 1 columna y 1 fila → copy_from_slice directo.
+    // cada pÃ­xel avanza exactamente 1 columna y 1 fila â†’ copy_from_slice directo.
     if (s - 1.0).abs() < 1e-9 {
         let sx0 = ((x0 as f64 + 0.5 - ox).floor().max(0.0) as usize).min(bw);
         let n = (x1 - x0).min(bw - sx0);
@@ -2903,7 +2903,7 @@ fn blit_span(
 mod tests {
     use super::*;
 
-    /// PDF mínimo de una página.
+    /// PDF mÃ­nimo de una pÃ¡gina.
     fn pdf_minimo() -> Vec<u8> {
         let objs = [
             "<< /Type /Catalog /Pages 2 0 R >>",
@@ -2950,7 +2950,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Dos mosaicos contiguos colocados en posición fraccionaria: cada columna
+    /// Dos mosaicos contiguos colocados en posiciÃ³n fraccionaria: cada columna
     /// de pantalla debe mostrar la columna correcta, sin repetir ni saltar.
     #[test]
     fn mosaicos_contiguos_sin_costuras() {
@@ -2968,7 +2968,7 @@ mod tests {
             let mut fb = vec![999u32; fw * fh];
             blit(&mut fb, fw, fw, fh, &mk(0), ox, 0.0, 1.0);
             blit(&mut fb, fw, fw, fh, &mk(bw as u32), ox + bw as f64, 0.0, 1.0);
-            // La columna x muestra el píxel lógico floor(x + 0.5 - ox).
+            // La columna x muestra el pÃ­xel lÃ³gico floor(x + 0.5 - ox).
             for x in (ox.ceil() as usize)..(ox + 2.0 * bw as f64).floor() as usize {
                 let want = (x as f64 + 0.5 - ox).floor() as u32;
                 assert_eq!(fb[x], want, "ox={ox} x={x}: {:?}", &fb[8..30]);

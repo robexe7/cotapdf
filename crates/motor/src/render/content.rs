@@ -1200,7 +1200,7 @@ impl<'d> Interpreter<'d> {
                 .get(b"Matrix")
                 .and_then(|o| o.as_array())
                 .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
-                .and_then(|v| Matrix::from_slice(&v))
+                .and_then(|v: Vec<f64>| Matrix::from_slice(&v))
                 .unwrap_or(Matrix::IDENTITY);
             let tb = BBox {
                 x0: bb[0].min(bb[2]) as f32,

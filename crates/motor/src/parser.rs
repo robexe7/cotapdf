@@ -116,7 +116,7 @@ impl<'a> Parser<'a> {
             Some(Token::Int(n)) if (0..=u32::MAX as i64).contains(&n) => n as u32,
             _ => return Err(Error::syntax("se esperaba número de objeto")),
         };
-        let gen = match self.lex.next()? {
+        let generation = match self.lex.next()? {
             Some(Token::Int(g)) if (0..=u16::MAX as i64).contains(&g) => g as u16,
             _ => return Err(Error::syntax("se esperaba generación de objeto")),
         };
@@ -124,7 +124,7 @@ impl<'a> Parser<'a> {
             Some(Token::Keyword(k)) if k == b"obj" => {}
             _ => return Err(Error::syntax("se esperaba 'obj'")),
         }
-        let id = ObjRef::new(num, gen);
+        let id = ObjRef::new(num, generation);
 
         let tok = self
             .lex

@@ -46,7 +46,7 @@ pub fn write_object(o: &Object, out: &mut Vec<u8>) {
             // Solo el diccionario: los datos los escribe quien sabe de dónde salen.
             write_dict(&s.dict, out);
         }
-        Object::Ref(r) => out.extend_from_slice(format!("{} {} R", r.num, r.gen).as_bytes()),
+        Object::Ref(r) => out.extend_from_slice(format!("{} {} R", r.num, r.generation).as_bytes()),
     }
 }
 
@@ -190,12 +190,12 @@ impl Update {
         // BTreeMap garantiza que `written` quede estrictamente ordenado por número de objeto.
         let mut written: Vec<(u32, u64, u16)> = Vec::with_capacity(self.objects.len() + 1);
         for (&num, o) in &self.objects {
-            let gen = match doc.xref_entry(num) {
-                Some(XrefEntry::Offset { gen, .. }) => gen,
+            let generation = match doc.xref_entry(num) {
+                Some(XrefEntry::Offset { generation, .. }) => generation,
                 _ => 0,
             };
             let off = base_len + out.len() as u64;
-            out.extend_from_slice(format!("{num} {gen} obj\n").as_bytes());
+            out.extend_from_slice(format!("{num} {generation} obj\n").as_bytes());
             match o {
                 Object::Stream(s) => {
                     let raw = s.raw(base)?;
@@ -209,7 +209,7 @@ impl Update {
                 other => write_object(other, &mut out),
             }
             out.extend_from_slice(b"\nendobj\n");
-            written.push((num, off, gen));
+            written.push((num, off, generation));
         }
 
         let max_written = written
@@ -239,7 +239,7 @@ impl Update {
                 let index = contiguous_runs(&written);
                 let rows: Vec<(u8, u64, u16)> = written
                     .iter()
-                    .map(|&(_, off, gen)| (1, off, gen))
+                    .map(|&(_, off, generation)| (1, off, generation))
                     .collect();
                 write_xref_stream(
                     &mut out,
@@ -257,8 +257,8 @@ impl Update {
                     let mut pos = 0;
                     for (first, count) in contiguous_runs(&written) {
                         out.extend_from_slice(format!("{first} {count}\n").as_bytes());
-                        for &(_, off, gen) in &written[pos..pos + count] {
-                            out.extend_from_slice(format!("{off:010} {gen:05} n\r\n").as_bytes());
+                        for &(_, off, generation) in &written[pos..pos + count] {
+                            out.extend_from_slice(format!("{off:010} {generation:05} n\r\n").as_bytes());
                         }
                         pos += count;
                     }
@@ -273,8 +273,8 @@ impl Update {
             // autosuficiente para dejar el PDF saneado.
             let mut entries: Vec<Option<XrefEntry>> = doc.xref_entries();
             entries.resize(size, None);
-            for &(num, off, gen) in &written {
-                entries[num as usize] = Some(XrefEntry::Offset { offset: off, gen });
+            for &(num, off, generation) in &written {
+                entries[num as usize] = Some(XrefEntry::Offset { offset: off, generation });
             }
             let compressed = entries
                 .iter()
@@ -283,12 +283,12 @@ impl Update {
                 let xnum = size as u32;
                 entries.push(Some(XrefEntry::Offset {
                     offset: xref_off,
-                    gen: 0,
+                    generation: 0,
                 }));
                 let rows: Vec<(u8, u64, u16)> = entries
                     .iter()
                     .map(|e| match e {
-                        Some(XrefEntry::Offset { offset, gen }) => (1, *offset, *gen),
+                        Some(XrefEntry::Offset { offset, generation }) => (1, *offset, *generation),
                         Some(XrefEntry::Compressed { stream, index }) => {
                             (2, *stream as u64, *index as u16)
                         }
@@ -300,8 +300,8 @@ impl Update {
                 out.extend_from_slice(format!("xref\n0 {}\n", entries.len()).as_bytes());
                 for (i, e) in entries.iter().enumerate() {
                     let line = match e {
-                        Some(XrefEntry::Offset { offset, gen }) => {
-                            format!("{offset:010} {gen:05} n\r\n")
+                        Some(XrefEntry::Offset { offset, generation }) => {
+                            format!("{offset:010} {generation:05} n\r\n")
                         }
                         _ if i == 0 => "0000000000 65535 f\r\n".to_string(),
                         _ => "0000000000 00000 f\r\n".to_string(),

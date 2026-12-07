@@ -384,7 +384,7 @@ impl Crypt {
             return self.key.clone();
         }
         let n = id.num.to_le_bytes();
-        let g = id.gen.to_le_bytes();
+        let g = id.generation.to_le_bytes();
         let mut h = Md5::new();
         h.update(&self.key);
         h.update(&n[..3]);

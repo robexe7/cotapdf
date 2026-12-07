@@ -24,7 +24,7 @@ pub enum XrefEntry {
     /// Objeto en el fichero, en ese desplazamiento.
     Offset {
         offset: u64,
-        gen: u16,
+        generation: u16,
     },
     /// Objeto dentro de un object stream.
     Compressed {
@@ -132,17 +132,17 @@ fn fast_entry(data: &[u8], pos: usize) -> Option<(u64, u16, u8)> {
     if d[10] != b' ' {
         return None;
     }
-    let mut gen = 0u32;
+    let mut generation = 0u32;
     for &c in &d[11..16] {
         if !c.is_ascii_digit() {
             return None;
         }
-        gen = gen * 10 + (c - b'0') as u32;
+        generation = generation * 10 + (c - b'0') as u32;
     }
     if d[16] != b' ' || !(d[17] == b'n' || d[17] == b'f') {
         return None;
     }
-    Some((off, gen.min(u16::MAX as u32) as u16, d[17]))
+    Some((off, generation.min(u16::MAX as u32) as u16, d[17]))
 }
 
 fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Result<Dict> {
@@ -158,7 +158,7 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
                 let start = start.max(0) as usize;
                 for i in 0..count {
                     lex.skip_ws();
-                    let (off, gen, kind) = match fast_entry(data, lex.pos()) {
+                    let (off, generation, kind) = match fast_entry(data, lex.pos()) {
                         Some(e) => {
                             lex.set_pos(lex.pos() + 18);
                             e
@@ -181,7 +181,7 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
                         }
                     };
                     let e = if kind == b'n' {
-                        XrefEntry::Offset { offset: off, gen }
+                        XrefEntry::Offset { offset: off, generation }
                     } else {
                         XrefEntry::Free
                     };
@@ -257,7 +257,7 @@ fn read_xref_stream(data: &[u8], off: usize, entries: &mut Vec<Option<XrefEntry>
                 0 => XrefEntry::Free,
                 1 => XrefEntry::Offset {
                     offset: a,
-                    gen: b.min(u16::MAX as u64) as u16,
+                    generation: b.min(u16::MAX as u64) as u16,
                 },
                 2 => XrefEntry::Compressed {
                     stream: a as u32,
@@ -333,7 +333,7 @@ pub fn reconstruct_entries(data: &[u8]) -> Vec<Option<XrefEntry>> {
         if data.get(p + 3).is_some_and(|&c| is_regular(c)) {
             continue;
         }
-        let Some((num, gen, start)) = parse_back_num_gen(data, p) else {
+        let Some((num, generation, start)) = parse_back_num_gen(data, p) else {
             continue;
         };
         let num = num as usize;
@@ -346,7 +346,7 @@ pub fn reconstruct_entries(data: &[u8]) -> Vec<Option<XrefEntry>> {
         // Las apariciones posteriores (actualizaciones incrementales) ganan.
         entries[num] = Some(XrefEntry::Offset {
             offset: start as u64,
-            gen,
+            generation,
         });
         let head = &data[p..(p + 512).min(data.len())];
         if memmem::find(head, b"/ObjStm").is_some() {
@@ -413,7 +413,7 @@ fn parse_back_num_gen(data: &[u8], p: usize) -> Option<(u32, u16, usize)> {
     if skip_ws_back(&mut i) == 0 {
         return None;
     }
-    let gen = digits_back(&mut i)?;
+    let generation = digits_back(&mut i)?;
     if skip_ws_back(&mut i) == 0 {
         return None;
     }
@@ -421,8 +421,8 @@ fn parse_back_num_gen(data: &[u8], p: usize) -> Option<(u32, u16, usize)> {
     if i > 0 && is_regular(data[i - 1]) {
         return None;
     }
-    if num > u32::MAX as u64 || gen > u16::MAX as u64 {
+    if num > u32::MAX as u64 || generation > u16::MAX as u64 {
         return None;
     }
-    Some((num as u32, gen as u16, i))
+    Some((num as u32, generation as u16, i))
 }

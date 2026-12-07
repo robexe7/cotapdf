@@ -448,7 +448,7 @@ mod tests {
 
     fn m(kind: Kind, group: &str, name: &str, value: f64, unit: &str, label: &str) -> Measure {
         Measure {
-            id: ObjRef { num: 1, gen: 0 },
+            id: ObjRef { num: 1, generation: 0 },
             kind,
             points: vec![],
             value,

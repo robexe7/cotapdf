@@ -37,7 +37,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "error de E/S: {e}"),
             Error::Syntax(m) => write!(f, "error de sintaxis PDF: {m}"),
-            Error::MissingObject(r) => write!(f, "objeto {} {} no encontrado", r.num, r.gen),
+            Error::MissingObject(r) => write!(f, "objeto {} {} no encontrado", r.num, r.generation),
             Error::Invalid(m) => write!(f, "PDF inválido: {m}"),
             Error::Unsupported(m) => write!(f, "no soportado todavía: {m}"),
             Error::Password => write!(f, "el PDF está protegido con contraseña"),

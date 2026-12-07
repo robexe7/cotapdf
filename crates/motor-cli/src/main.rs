@@ -642,7 +642,7 @@ fn page(path: &str, n: &str) -> Result<(), String> {
     let t_page = t.elapsed();
     let (w, h) = p.size();
     println!("Página {} de {}", n, doc.page_count());
-    println!("Objeto:   {} {} R", p.id.num, p.id.gen);
+    println!("Objeto:   {} {} R", p.id.num, p.id.generation);
     println!(
         "Tamaño:   {:.1} x {:.1} pt ({:.0} x {:.0} mm)",
         w,

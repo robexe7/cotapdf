@@ -4,7 +4,7 @@ members = ["crates/motor", "crates/motor-cli", "crates/visor-core", "crates/viso
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 authors = ["Robexe (@Robexe_)"]
 repository = "https://github.com/robexe7/cotapdf"

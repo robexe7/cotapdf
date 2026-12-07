@@ -7,12 +7,12 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjRef {
     pub num: u32,
-    pub gen: u16,
+    pub generation: u16,
 }
 
 impl ObjRef {
-    pub fn new(num: u32, gen: u16) -> Self {
-        ObjRef { num, gen }
+    pub fn new(num: u32, generation: u16) -> Self {
+        ObjRef { num, generation }
     }
 }
 
@@ -236,7 +236,7 @@ impl fmt::Display for Object {
                 };
                 write!(f, "{} stream[{len} bytes]", s.dict)
             }
-            Object::Ref(r) => write!(f, "{} {} R", r.num, r.gen),
+            Object::Ref(r) => write!(f, "{} {} R", r.num, r.generation),
         }
     }
 }

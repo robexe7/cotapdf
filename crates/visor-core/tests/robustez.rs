@@ -43,8 +43,8 @@ fn pdf() -> Vec<u8> {
 
 #[test]
 fn una_pagina_que_falla_no_tumba_el_visor() {
-    // SAFETY (edición 2021: set_var es seguro): se fija antes de interpretar nada.
-    std::env::set_var("MOTOR_PRUEBA_FALLOS", "1");
+    // SAFETY: test aislado en su propio binario; se fija antes de arrancar hilos del visor.
+    unsafe { std::env::set_var("MOTOR_PRUEBA_FALLOS", "1"); }
     std::panic::set_hook(Box::new(|_| {}));
     let dir = std::env::temp_dir().join(format!("motorpdf-robustez-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

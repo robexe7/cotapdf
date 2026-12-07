@@ -1,9 +1,9 @@
 //! Trabajo en segundo plano: display lists, vistas previas y mosaicos.
 //!
-//! - La interfaz decide en cada fotograma qué necesita (lo visible primero, lo
-//!   más cercano al centro antes) y sustituye la cola entera: lo que ya no se
-//!   ve deja de calcularse al instante (cancelación gratis).
-//! - Cachés con presupuesto de memoria y expulsión LRU: en una tablet con poca
+//! - La interfaz decide en cada fotograma quÃ© necesita (lo visible primero, lo
+//!   mÃ¡s cercano al centro antes) y sustituye la cola entera: lo que ya no se
+//!   ve deja de calcularse al instante (cancelaciÃ³n gratis).
+//! - CachÃ©s con presupuesto de memoria y expulsiÃ³n LRU: en una tablet con poca
 //!   RAM basta con bajar los presupuestos.
 
 use motor::sync::LockExt;
@@ -15,27 +15,27 @@ use std::thread::JoinHandle;
 use motor::render::{self, DisplayList};
 use motor::Document;
 
-/// Lado de un mosaico en píxeles.
+/// Lado de un mosaico en pÃ­xeles.
 pub const TILE: u32 = 256;
-/// Lado mayor de la vista previa de cada página, en píxeles.
+/// Lado mayor de la vista previa de cada pÃ¡gina, en pÃ­xeles.
 pub const PREVIEW_PX: f64 = 640.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TileKey {
     pub page: u32,
-    /// Versión de la visibilidad de capas con que se pinta.
-    pub gen: u32,
-    /// Bits del zoom (f64) al que se pintó.
+    /// VersiÃ³n de la visibilidad de capas con que se pinta.
+    pub generation: u32,
+    /// Bits del zoom (f64) al que se pintÃ³.
     pub zoom: u64,
     pub tx: u32,
     pub ty: u32,
 }
 
 impl TileKey {
-    pub fn new(page: usize, gen: u32, zoom: f64, tx: u32, ty: u32) -> TileKey {
+    pub fn new(page: usize, generation: u32, zoom: f64, tx: u32, ty: u32) -> TileKey {
         TileKey {
             page: page as u32,
-            gen,
+            generation,
             zoom: zoom.to_bits(),
             tx,
             ty,
@@ -45,33 +45,33 @@ impl TileKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Job {
-    /// Interpretar la página (display list).
+    /// Interpretar la pÃ¡gina (display list).
     List(usize),
-    /// Vista previa de la página entera a baja resolución, con anotaciones
-    /// (página, versión de capas, versión de anotaciones).
+    /// Vista previa de la pÃ¡gina entera a baja resoluciÃ³n, con anotaciones
+    /// (pÃ¡gina, versiÃ³n de capas, versiÃ³n de anotaciones).
     Preview(usize, u32, u32),
-    /// Vista previa solo del dibujo (página, versión de capas): base de la
+    /// Vista previa solo del dibujo (pÃ¡gina, versiÃ³n de capas): base de la
     /// anterior, que se conserva al anotar.
     PreviewBase(usize, u32),
-    /// Mosaico solo del dibujo de la página (sin anotaciones): no cambia al
-    /// anotar, así que se conserva entre ediciones.
+    /// Mosaico solo del dibujo de la pÃ¡gina (sin anotaciones): no cambia al
+    /// anotar, asÃ­ que se conserva entre ediciones.
     Tile(TileKey),
-    /// Mosaico con las anotaciones pintadas encima del dibujo (versión de
-    /// anotaciones de la página). Rehacerlo cuesta solo pintar las anotaciones.
+    /// Mosaico con las anotaciones pintadas encima del dibujo (versiÃ³n de
+    /// anotaciones de la pÃ¡gina). Rehacerlo cuesta solo pintar las anotaciones.
     Composite(TileKey, u32),
 }
 
-/// Qué ha cambiado al editar el documento: decide qué se puede conservar de
+/// QuÃ© ha cambiado al editar el documento: decide quÃ© se puede conservar de
 /// lo ya interpretado y pintado.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scope {
-    /// Solo anotaciones de estas páginas (notas, medidas, formas, firmas...).
+    /// Solo anotaciones de estas pÃ¡ginas (notas, medidas, formas, firmas...).
     Annotations(Vec<usize>),
-    /// Anotaciones de cualquier página (p. ej. rellenar un formulario).
+    /// Anotaciones de cualquier pÃ¡gina (p. ej. rellenar un formulario).
     AllAnnotations,
-    /// El dibujo de estas páginas (editar texto).
+    /// El dibujo de estas pÃ¡ginas (editar texto).
     Content(Vec<usize>),
-    /// Todo (organizar páginas, deshacer algo así...).
+    /// Todo (organizar pÃ¡ginas, deshacer algo asÃ­...).
     All,
 }
 
@@ -80,7 +80,7 @@ pub struct Bitmap {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u32>,
-    /// Zoom al que se pintó (píxeles por punto).
+    /// Zoom al que se pintÃ³ (pÃ­xeles por punto).
     pub zoom: f64,
 }
 
@@ -90,7 +90,7 @@ struct Entry<T> {
     used: u64,
 }
 
-/// Caché LRU con presupuesto en bytes.
+/// CachÃ© LRU con presupuesto en bytes.
 struct Lru<K, T> {
     map: HashMap<K, Entry<T>>,
     bytes: usize,
@@ -98,7 +98,7 @@ struct Lru<K, T> {
 }
 
 impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
-    /// Pasa a `to` las entradas que cumplan `keep` (vacía esta).
+    /// Pasa a `to` las entradas que cumplan `keep` (vacÃ­a esta).
     fn transfer(&mut self, to: &mut Lru<K, T>, keep: impl Fn(&K) -> bool) {
         for (k, e) in self.map.drain() {
             if keep(&k) {
@@ -153,7 +153,7 @@ impl<K: std::hash::Hash + Eq + Copy, T> Lru<K, T> {
         }
         self.bytes += bytes;
         if self.bytes > self.budget {
-            // Expulsa primero lo menos usado que no esté protegido (p. ej. mosaicos viejos
+            // Expulsa primero lo menos usado que no estÃ© protegido (p. ej. mosaicos viejos
             // antes que vistas previas), sin tocar nunca lo usado en el fotograma actual.
             let mut v: Vec<(bool, u64, K)> = self
                 .map
@@ -192,7 +192,7 @@ impl Default for Budgets {
     fn default() -> Self {
         #[cfg(target_os = "android")]
         {
-            // En Android/tablets evitamos disparar presión de memoria o zRAM.
+            // En Android/tablets evitamos disparar presiÃ³n de memoria o zRAM.
             Budgets {
                 lists: 160 << 20,
                 tiles: 96 << 20,
@@ -209,7 +209,7 @@ impl Default for Budgets {
 }
 
 struct PoolState {
-    /// Versión activa del documento que atienden los hilos del pool.
+    /// VersiÃ³n activa del documento que atienden los hilos del pool.
     active: Arc<Shared>,
     stop: bool,
 }
@@ -223,42 +223,42 @@ struct Pool {
 
 pub struct Shared {
     pub doc: Document,
-    /// Display lists por (página, versión de capas).
+    /// Display lists por (pÃ¡gina, versiÃ³n de capas).
     lists: Mutex<Lru<(usize, u32), DisplayList>>,
     building: Mutex<HashSet<(usize, u32)>>,
-    /// Versión de la visibilidad de capas: cambia cada vez que el usuario
+    /// VersiÃ³n de la visibilidad de capas: cambia cada vez que el usuario
     /// enciende o apaga una. Lo pintado con versiones anteriores sigue en la
-    /// caché y sirve de respaldo mientras llega lo nuevo.
-    gen: AtomicU32,
+    /// cachÃ© y sirve de respaldo mientras llega lo nuevo.
+    generation: AtomicU32,
     tiles: Mutex<Lru<Job, Bitmap>>,
     queue: Mutex<Queue>,
-    /// Referencia débil al pool persistente para despertar hilos al cambiar la cola.
+    /// Referencia dÃ©bil al pool persistente para despertar hilos al cambiar la cola.
     pool: OnceLock<Weak<Pool>>,
-    /// Marcado cuando este `Shared` queda sustituido por una edición más nueva o se cierra el motor.
+    /// Marcado cuando este `Shared` queda sustituido por una ediciÃ³n mÃ¡s nueva o se cierra el motor.
     cancelled: AtomicBool,
     /// Fotograma actual (para la LRU).
     pub frame: AtomicU64,
     notify: Box<dyn Fn() + Send + Sync>,
-    /// A quién dar el texto que sale al interpretar cada página (se saca en
+    /// A quiÃ©n dar el texto que sale al interpretar cada pÃ¡gina (se saca en
     /// la misma pasada que el dibujo: en un plano, leerlo dos veces cuesta
     /// segundos).
     text_sink: Mutex<Option<TextSink>>,
-    /// Páginas que fallaron al interpretarse o pintarse: no se reintentan
+    /// PÃ¡ginas que fallaron al interpretarse o pintarse: no se reintentan
     /// (el visor muestra un aviso en su lugar).
     failed: Mutex<HashSet<usize>>,
-    /// Anotaciones de cada página ya interpretadas: (página, versión de
-    /// capas) → (versión de anotaciones, lista).
+    /// Anotaciones de cada pÃ¡gina ya interpretadas: (pÃ¡gina, versiÃ³n de
+    /// capas) â†’ (versiÃ³n de anotaciones, lista).
     annots: Mutex<HashMap<(usize, u32), (u32, Arc<DisplayList>)>>,
-    /// Versión de las anotaciones de cada página: sube al editarlas (y con
+    /// VersiÃ³n de las anotaciones de cada pÃ¡gina: sube al editarlas (y con
     /// ella cambian las claves de sus mosaicos compuestos).
     aver: Mutex<HashMap<usize, u32>>,
     aver_base: AtomicU32,
 }
 
-/// Recibe el texto de cada página interpretada.
+/// Recibe el texto de cada pÃ¡gina interpretada.
 pub type TextSink = Box<dyn Fn(usize, Arc<motor::render::text::TextPage>) + Send + Sync>;
 
-/// Mosaico pintado → imagen para la pantalla (0RGB).
+/// Mosaico pintado â†’ imagen para la pantalla (0RGB).
 fn to_bitmap(pix: &render::pixmap::Pixmap, zoom: f64) -> Bitmap {
     let n = pix.width as usize * pix.height as usize;
     let mut px = Vec::with_capacity(n);
@@ -268,7 +268,7 @@ fn to_bitmap(pix: &render::pixmap::Pixmap, zoom: f64) -> Bitmap {
     Bitmap { w: pix.width, h: pix.height, px, zoom }
 }
 
-/// Imagen de un mosaico → lienzo para pintar encima (opaco).
+/// Imagen de un mosaico â†’ lienzo para pintar encima (opaco).
 fn to_pixmap(b: &Bitmap) -> render::pixmap::Pixmap {
     let mut data = vec![0u8; b.px.len() * 4];
     for (dst, &c) in data.chunks_exact_mut(4).zip(&b.px) {
@@ -281,21 +281,21 @@ fn to_pixmap(b: &Bitmap) -> render::pixmap::Pixmap {
 }
 
 impl Shared {
-    /// Versión actual de las anotaciones de una página.
+    /// VersiÃ³n actual de las anotaciones de una pÃ¡gina.
     pub fn annot_version(&self, page: usize) -> u32 {
         self.aver_base.load(Ordering::Acquire).wrapping_add(self.aver.lk().get(&page).copied().unwrap_or(0))
     }
 
-    /// La página no tiene anotaciones (si ya se sabe).
+    /// La pÃ¡gina no tiene anotaciones (si ya se sabe).
     pub fn annots_empty(&self, page: usize) -> Option<bool> {
         let v = self.annot_version(page);
-        self.annots.lk().get(&(page, self.gen())).filter(|e| e.0 == v).map(|e| e.1.items.is_empty())
+        self.annots.lk().get(&(page, self.generation())).filter(|e| e.0 == v).map(|e| e.1.items.is_empty())
     }
 
-    /// Anotaciones de la página (las interpreta si hace falta; son pocas y rápidas).
-    fn annot_list(&self, page: usize, gen: u32) -> Option<Arc<DisplayList>> {
+    /// Anotaciones de la pÃ¡gina (las interpreta si hace falta; son pocas y rÃ¡pidas).
+    fn annot_list(&self, page: usize, generation: u32) -> Option<Arc<DisplayList>> {
         let v = self.annot_version(page);
-        if let Some(e) = self.annots.lk().get(&(page, gen)).filter(|e| e.0 == v) {
+        if let Some(e) = self.annots.lk().get(&(page, generation)).filter(|e| e.0 == v) {
             return Some(e.1.clone());
         }
         let list = motor::sync::guard(|| {
@@ -304,18 +304,18 @@ impl Shared {
         .flatten()
         .unwrap_or_default();
         let list = Arc::new(list);
-        if self.gen() == gen && self.annot_version(page) == v {
-            self.annots.lk().insert((page, gen), (v, list.clone()));
+        if self.generation() == generation && self.annot_version(page) == v {
+            self.annots.lk().insert((page, generation), (v, list.clone()));
         }
         Some(list)
     }
 
-    /// La página falló y no se puede mostrar.
+    /// La pÃ¡gina fallÃ³ y no se puede mostrar.
     pub fn is_failed(&self, page: usize) -> bool {
         self.failed.lk().contains(&page)
     }
 
-    /// Quién recibe el texto de las páginas que se van interpretando.
+    /// QuiÃ©n recibe el texto de las pÃ¡ginas que se van interpretando.
     pub fn set_text_sink(&self, sink: TextSink) {
         *self.text_sink.lk() = Some(sink);
     }
@@ -326,7 +326,7 @@ impl Shared {
         let res = tiles.get(j, now);
         if res.is_some() {
             // Mantener caliente el mosaico base evita que la LRU lo expulse
-            // mientras se consulta la versión compuesta con anotaciones.
+            // mientras se consulta la versiÃ³n compuesta con anotaciones.
             match *j {
                 Job::Composite(k, _) => tiles.touch(&Job::Tile(k), now),
                 Job::Preview(p, g, _) => tiles.touch(&Job::PreviewBase(p, g), now),
@@ -337,9 +337,9 @@ impl Shared {
     }
 
     /// Mejor mosaico compuesto (con anotaciones) de respaldo disponible cuando
-    /// aún se está componiendo `av`. Nunca devuelve el `Job::Tile` desnudo sin
+    /// aÃºn se estÃ¡ componiendo `av`. Nunca devuelve el `Job::Tile` desnudo sin
     /// anotaciones para evitar que los subrayados desaparezcan y parpadeen al
-    /// hacer zoom sobre capas de respaldo que sí los tienen.
+    /// hacer zoom sobre capas de respaldo que sÃ­ los tienen.
     pub fn best_composite_fallback(&self, key: TileKey, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
         let mut tiles = self.tiles.lk();
@@ -358,17 +358,17 @@ impl Shared {
         None
     }
 
-    /// Mejor vista previa de respaldo disponible cuando aún se está componiendo `av`.
-    pub fn best_preview_fallback(&self, page: usize, gen: u32, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
+    /// Mejor vista previa de respaldo disponible cuando aÃºn se estÃ¡ componiendo `av`.
+    pub fn best_preview_fallback(&self, page: usize, generation: u32, av: u32, old_gen: Option<u32>) -> Option<Arc<Bitmap>> {
         let now = self.frame.load(Ordering::Relaxed);
         let mut tiles = self.tiles.lk();
         for delta in 1..=16u32 {
-            if let Some(b) = tiles.get(&Job::Preview(page, gen, av.wrapping_sub(delta)), now) {
-                tiles.touch(&Job::PreviewBase(page, gen), now);
+            if let Some(b) = tiles.get(&Job::Preview(page, generation, av.wrapping_sub(delta)), now) {
+                tiles.touch(&Job::PreviewBase(page, generation), now);
                 return Some(b);
             }
         }
-        if let Some(b) = tiles.get(&Job::PreviewBase(page, gen), now) {
+        if let Some(b) = tiles.get(&Job::PreviewBase(page, generation), now) {
             return Some(b);
         }
         if let Some(g) = old_gen {
@@ -382,17 +382,17 @@ impl Shared {
         None
     }
 
-    /// Inserta un mosaico en la caché protegiendo las vistas previas (`Preview` /
-    /// `PreviewBase`) frente a la expulsión por mosaicos de alto zoom.
+    /// Inserta un mosaico en la cachÃ© protegiendo las vistas previas (`Preview` /
+    /// `PreviewBase`) frente a la expulsiÃ³n por mosaicos de alto zoom.
     fn insert_tile(&self, j: Job, bmp: Arc<Bitmap>, bytes: usize, now: u64) {
         self.tiles.lk().insert_with_priority(j, bmp, bytes, now, |k| {
             matches!(k, Job::Preview(..) | Job::PreviewBase(..))
         });
     }
 
-    /// Inserta atómicamente el mosaico base y su versión compuesta con anotaciones
+    /// Inserta atÃ³micamente el mosaico base y su versiÃ³n compuesta con anotaciones
     /// bajo el mismo bloqueo, de modo que la UI nunca observe un mosaico base sin
-    /// subrayados antes de que esté lista su versión compuesta.
+    /// subrayados antes de que estÃ© lista su versiÃ³n compuesta.
     fn insert_tile_pair(
         &self,
         base_job: Option<(Job, Arc<Bitmap>, usize)>,
@@ -409,14 +409,14 @@ impl Shared {
         tiles.insert_with_priority(comp_job, comp_bmp, comp_bytes, now, keep);
     }
 
-    /// Reutiliza en `j` un mosaico inalterado sin copiar píxeles ni consumir cuota extra.
+    /// Reutiliza en `j` un mosaico inalterado sin copiar pÃ­xeles ni consumir cuota extra.
     pub fn alias_tile(&self, j: Job, bmp: Arc<Bitmap>) {
         let now = self.frame.load(Ordering::Relaxed);
         self.insert_tile(j, bmp, 0, now);
     }
 
-    /// Compone un único mosaico con las anotaciones actuales de forma síncrona
-    /// solo si su base `Job::Tile(k)` ya está en caché (evita parpadeos tras subrayar).
+    /// Compone un Ãºnico mosaico con las anotaciones actuales de forma sÃ­ncrona
+    /// solo si su base `Job::Tile(k)` ya estÃ¡ en cachÃ© (evita parpadeos tras subrayar).
     pub fn composite_tile_now(&self, page_idx: usize, k: TileKey, av: u32) -> bool {
         let now = self.frame.load(Ordering::Relaxed);
         let Some(base) = self.tiles.lk().get(&Job::Tile(k), now) else {
@@ -428,7 +428,7 @@ impl Shared {
         let Some((z, x, y, _w, _h)) = Self::tile_rect(&page, &k) else {
             return false;
         };
-        let Some(annots) = self.annot_list(page_idx, k.gen) else {
+        let Some(annots) = self.annot_list(page_idx, k.generation) else {
             return false;
         };
         let job = Job::Composite(k, av);
@@ -453,7 +453,7 @@ impl Shared {
         self.tiles.lk().contains(j)
     }
 
-    /// Comprueba si `j` está en caché y lo marca como usado en este fotograma
+    /// Comprueba si `j` estÃ¡ en cachÃ© y lo marca como usado en este fotograma
     /// (junto a su base si es una vista previa o mosaico compuesto).
     pub fn touch_tile(&self, j: &Job) -> bool {
         let now = self.frame.load(Ordering::Relaxed);
@@ -471,16 +471,16 @@ impl Shared {
     }
 
     pub fn has_list(&self, page: usize) -> bool {
-        self.lists.lk().contains(&(page, self.gen()))
+        self.lists.lk().contains(&(page, self.generation()))
     }
 
-    pub fn gen(&self) -> u32 {
-        self.gen.load(Ordering::Acquire)
+    pub fn generation(&self) -> u32 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// Las capas han cambiado: todo se vuelve a interpretar y pintar.
     pub fn bump_gen(&self) -> u32 {
-        self.gen.fetch_add(1, Ordering::AcqRel) + 1
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Sustituye la cola de trabajo (por orden de prioridad).
@@ -507,23 +507,23 @@ impl Shared {
         q.jobs.is_empty() && q.running.is_empty()
     }
 
-    /// Display list de una página con las capas actuales (la construye si
-    /// hace falta; `None` si otro hilo la está construyendo ahora mismo).
+    /// Display list de una pÃ¡gina con las capas actuales (la construye si
+    /// hace falta; `None` si otro hilo la estÃ¡ construyendo ahora mismo).
     pub fn display_list(&self, page: usize) -> Option<Arc<DisplayList>> {
-        self.list(page, self.gen())
+        self.list(page, self.generation())
     }
 
-    fn list(&self, page: usize, gen: u32) -> Option<Arc<DisplayList>> {
+    fn list(&self, page: usize, generation: u32) -> Option<Arc<DisplayList>> {
         let now = self.frame.load(Ordering::Relaxed);
-        let key = (page, gen);
+        let key = (page, generation);
         if let Some(l) = self.lists.lk().get(&key, now) {
             return Some(l);
         }
-        // Si otro hilo ya la está construyendo, no duplicamos el trabajo.
+        // Si otro hilo ya la estÃ¡ construyendo, no duplicamos el trabajo.
         if !self.building.lk().insert(key) {
             return None;
         }
-        // Si interpretar la página falla por dentro, la página queda marcada
+        // Si interpretar la pÃ¡gina falla por dentro, la pÃ¡gina queda marcada
         // y el resto del documento sigue funcionando.
         let built = motor::sync::guard(|| {
             self.doc.page(page).ok().and_then(|p| render::build_content_and_text(&self.doc, &p).ok())
@@ -539,15 +539,15 @@ impl Shared {
                 Arc::new(l)
             });
         // Si las capas cambiaron mientras tanto, el resultado ya no vale.
-        if let Some(l) = built.as_ref().filter(|_| self.gen() == gen) {
+        if let Some(l) = built.as_ref().filter(|_| self.generation() == generation) {
             let bytes = l.memory_bytes();
             self.lists.lk().insert(key, l.clone(), bytes, now);
         }
         self.building.lk().remove(&key);
-        built.filter(|_| self.gen() == gen)
+        built.filter(|_| self.generation() == generation)
     }
 
-    /// Zoom y rectángulo (x, y, ancho, alto) de un mosaico de la página.
+    /// Zoom y rectÃ¡ngulo (x, y, ancho, alto) de un mosaico de la pÃ¡gina.
     fn tile_rect(page: &motor::Page, k: &TileKey) -> Option<(f64, u32, u32, u32, u32)> {
         let z = f64::from_bits(k.zoom);
         let (_, pw, ph) = render::page_matrix(page, z);
@@ -563,13 +563,13 @@ impl Shared {
         if !matches!(job, Job::List(_)) && self.has_tile(&job) {
             return;
         }
-        let (page_idx, gen) = match job {
-            Job::List(p) => (p, self.gen()),
+        let (page_idx, generation) = match job {
+            Job::List(p) => (p, self.generation()),
             Job::Preview(p, g, _) | Job::PreviewBase(p, g) => (p, g),
-            Job::Tile(k) | Job::Composite(k, _) => (k.page as usize, k.gen),
+            Job::Tile(k) | Job::Composite(k, _) => (k.page as usize, k.generation),
         };
-        // Trabajo de una versión de capas o de anotaciones anterior: ya no se necesita.
-        if gen != self.gen() || self.is_failed(page_idx) {
+        // Trabajo de una versiÃ³n de capas o de anotaciones anterior: ya no se necesita.
+        if generation != self.generation() || self.is_failed(page_idx) {
             return;
         }
         if let Job::Preview(_, _, v) | Job::Composite(_, v) = job {
@@ -577,7 +577,7 @@ impl Shared {
                 return;
             }
         }
-        let Some(list) = self.list(page_idx, gen) else {
+        let Some(list) = self.list(page_idx, generation) else {
             return;
         };
         let Ok(page) = self.doc.page(page_idx) else {
@@ -592,8 +592,8 @@ impl Shared {
                 let (pw, ph) = page.size();
                 let z = PREVIEW_PX / pw.max(ph).max(1.0);
                 let (_, w, h) = render::page_matrix(&page, z);
-                // El dibujo de la hoja a baja resolución: de antes o se pinta ahora.
-                let base_job = Job::PreviewBase(page_idx, gen);
+                // El dibujo de la hoja a baja resoluciÃ³n: de antes o se pinta ahora.
+                let base_job = Job::PreviewBase(page_idx, generation);
                 let (base, fresh_pix, pending_base) = match self.tile(&base_job) {
                     Some(b) => (b, None, None),
                     None => {
@@ -611,7 +611,7 @@ impl Shared {
                     }
                     return;
                 }
-                let annots = self.annot_list(page_idx, gen).filter(|a| !a.items.is_empty());
+                let annots = self.annot_list(page_idx, generation).filter(|a| !a.items.is_empty());
                 let Some(annots) = annots else {
                     self.insert_tile_pair(pending_base, job, base, 0, now);
                     return;
@@ -639,8 +639,8 @@ impl Shared {
             Job::Composite(k, _) => {
                 let Some((z, x, y, w, h)) = Self::tile_rect(&page, &k) else { return };
                 // El dibujo de la hoja: guardado de antes (lo normal al anotar)
-                // o se pinta ahora (guardándose atómicamente junto al compuesto
-                // para no exponer jamás el mosaico sin subrayados).
+                // o se pinta ahora (guardÃ¡ndose atÃ³micamente junto al compuesto
+                // para no exponer jamÃ¡s el mosaico sin subrayados).
                 let (base, fresh_pix, pending_base) = match self.tile(&Job::Tile(k)) {
                     Some(b) => (b, None, None),
                     None => {
@@ -652,9 +652,9 @@ impl Shared {
                         (bmp.clone(), Some(pix), Some((Job::Tile(k), bmp, bytes)))
                     }
                 };
-                let Some(annots) = self.annot_list(page_idx, gen) else { return };
+                let Some(annots) = self.annot_list(page_idx, generation) else { return };
                 if annots.items.is_empty() {
-                    // Sin anotaciones: el mismo mosaico (no ocupa más memoria).
+                    // Sin anotaciones: el mismo mosaico (no ocupa mÃ¡s memoria).
                     self.insert_tile_pair(pending_base, job, base, 0, now);
                     return;
                 }
@@ -686,7 +686,7 @@ impl Engine {
             doc,
             lists: Mutex::new(Lru::new(budgets.lists)),
             building: Mutex::new(HashSet::new()),
-            gen: AtomicU32::new(0),
+            generation: AtomicU32::new(0),
             tiles: Mutex::new(Lru::new(budgets.tiles)),
             queue: Mutex::new(Queue {
                 jobs: Vec::new(),
@@ -714,8 +714,8 @@ impl Engine {
             cv: Condvar::new(),
         });
         let _ = shared.pool.set(Arc::downgrade(&pool));
-        // Dejamos un núcleo libre para la interfaz y acotamos para evitar
-        // saturación térmica en móviles/tablets big.LITTLE.
+        // Dejamos un nÃºcleo libre para la interfaz y acotamos para evitar
+        // saturaciÃ³n tÃ©rmica en mÃ³viles/tablets big.LITTLE.
         let max_workers = if cfg!(target_os = "android") { 4 } else { 12 };
         let n = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -731,17 +731,17 @@ impl Engine {
         Engine { shared, budgets, pool, workers }
     }
 
-    /// Sustituye el documento por una versión editada **reutilizando el mismo
+    /// Sustituye el documento por una versiÃ³n editada **reutilizando el mismo
     /// pool de hilos** (sin crear ni destruir hilos del SO en cada trazo) y
-    /// conservando en caché todo lo que la edición no ha tocado.
+    /// conservando en cachÃ© todo lo que la ediciÃ³n no ha tocado.
     pub fn replace(&mut self, doc: Document, scope: &Scope, notify: Box<dyn Fn() + Send + Sync>) {
         let new = Self::make_shared(doc, self.budgets, notify);
         let _ = new.pool.set(Arc::downgrade(&self.pool));
         let old = &self.shared;
         if *scope != Scope::All {
-            new.gen.store(old.gen(), Ordering::Release);
+            new.generation.store(old.generation(), Ordering::Release);
             // Preservar el reloj de fotogramas para que la LRU no trate los mosaicos
-            // nuevos (used pequeño) como más viejos que los heredados (used alto).
+            // nuevos (used pequeÃ±o) como mÃ¡s viejos que los heredados (used alto).
             new.frame.store(old.frame.load(Ordering::Acquire), Ordering::Release);
             let content: HashSet<usize> = match scope {
                 Scope::Content(p) => p.iter().copied().collect(),
@@ -753,7 +753,7 @@ impl Engine {
                 Scope::Annotations(p) | Scope::Content(p) => p.iter().copied().collect(),
                 _ => HashSet::new(),
             };
-            // Lo interpretado y pintado del dibujo, salvo las páginas cuyo dibujo cambió.
+            // Lo interpretado y pintado del dibujo, salvo las pÃ¡ginas cuyo dibujo cambiÃ³.
             old.lists.lk().transfer(&mut new.lists.lk(), |k| !content.contains(&k.0));
             old.tiles.lk().transfer(&mut new.tiles.lk(), |j| {
                 let p = match j {
@@ -763,9 +763,9 @@ impl Engine {
                 if content.contains(&p) {
                     return false;
                 }
-                // Para páginas cuyas anotaciones cambian, conservamos siempre la base
-                // (`Tile`/`PreviewBase`) y como mucho las 2 últimas versiones compuestas
-                // para evitar llenar la caché LRU con decenas de copias viejas al subrayar.
+                // Para pÃ¡ginas cuyas anotaciones cambian, conservamos siempre la base
+                // (`Tile`/`PreviewBase`) y como mucho las 2 Ãºltimas versiones compuestas
+                // para evitar llenar la cachÃ© LRU con decenas de copias viejas al subrayar.
                 if annot_touched.contains(&p) {
                     let cur_av = old_base.wrapping_add(old_aver.get(&p).copied().unwrap_or(0));
                     if let Job::Composite(_, v) | Job::Preview(_, _, v) = *j {
@@ -776,7 +776,7 @@ impl Engine {
                 }
                 true
             });
-            // Anotaciones: las páginas tocadas suben de versión (sus mosaicos
+            // Anotaciones: las pÃ¡ginas tocadas suben de versiÃ³n (sus mosaicos
             // compuestos viejos quedan de respaldo hasta que lleguen los nuevos).
             let mut aver = old_aver;
             let mut base = old_base;
@@ -813,8 +813,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // No se espera a los hilos: si están a mitad de una página pesada,
-        // esperar congelaría la interfaz. Terminan solos tras su trabajo.
+        // No se espera a los hilos: si estÃ¡n a mitad de una pÃ¡gina pesada,
+        // esperar congelarÃ­a la interfaz. Terminan solos tras su trabajo.
         self.shared.cancelled.store(true, Ordering::Release);
         {
             let mut st = self.pool.state.lk();
@@ -853,7 +853,7 @@ fn worker(pool: Arc<Pool>) {
                 st = pool.cv.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         };
-        // Último seguro: un fallo no debe matar el hilo de trabajo.
+        // Ãšltimo seguro: un fallo no debe matar el hilo de trabajo.
         if !s.cancelled.load(Ordering::Acquire) {
             let _ = motor::sync::guard(|| s.run(job));
         }
@@ -885,15 +885,15 @@ mod tests {
         let ids_iniciales: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
         assert!(!ids_iniciales.is_empty());
 
-        // Pedir una vista previa en la primera versión.
+        // Pedir una vista previa en la primera versiÃ³n.
         eng.shared.set_jobs(vec![Job::Preview(0, 0, 0)]);
         let t0 = Instant::now();
         while !eng.shared.has_tile(&Job::Preview(0, 0, 0)) {
-            assert!(t0.elapsed() < Duration::from_secs(5), "el pool no procesó el trabajo inicial");
+            assert!(t0.elapsed() < Duration::from_secs(5), "el pool no procesÃ³ el trabajo inicial");
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // Reemplazar por anotación: mismos hilos exactos + base conservada.
+        // Reemplazar por anotaciÃ³n: mismos hilos exactos + base conservada.
         let doc2 = Document::from_bytes(pdf_simple()).unwrap();
         eng.replace(doc2, &Scope::Annotations(vec![0]), Box::new(|| {}));
         let ids_tras_annot: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
@@ -905,11 +905,11 @@ mod tests {
         eng.shared.set_jobs(vec![Job::Preview(0, 0, av)]);
         let t1 = Instant::now();
         while !eng.shared.has_tile(&Job::Preview(0, 0, av)) {
-            assert!(t1.elapsed() < Duration::from_secs(5), "el pool reutilizado no procesó la nueva versión");
+            assert!(t1.elapsed() < Duration::from_secs(5), "el pool reutilizado no procesÃ³ la nueva versiÃ³n");
             std::thread::sleep(Duration::from_millis(5));
         }
 
-        // También con Scope::All conserva exactamente los mismos hilos.
+        // TambiÃ©n con Scope::All conserva exactamente los mismos hilos.
         let doc3 = Document::from_bytes(pdf_simple()).unwrap();
         eng.replace(doc3, &Scope::All, Box::new(|| {}));
         let ids_tras_all: Vec<_> = eng.workers.iter().map(|h| h.thread().id()).collect();
