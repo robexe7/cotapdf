@@ -5,7 +5,7 @@
 [![Website](https://img.shields.io/badge/Website-cotapdf.com-09090b.svg)](https://cotapdf.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/robexe7/cotapdf?label=Downloads)](https://github.com/robexe7/cotapdf/releases)
-[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Android-2ea44f)](#downloads)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2ea44f)](#downloads)
 
 A blazing-fast, all-in-one **PDF reader, editor, tablet note-taking app, and CAD measurement tool** built on a custom PDF engine written from scratch in **Rust** — zero Electron, zero heavy runtime, zero lag.
 
@@ -32,6 +32,7 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 | **Windows 10 / 11 Installer** (x64 & ARM64) | `CotaPDF-*-instalador.exe` | Single installer that picks x64 or ARM64 automatically. No admin rights required. |
 | **Windows 10 / 11 Portable** (x64 & ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Standalone single-file executable (zero DLLs, no installation; stores `cota-settings.txt` alongside the `.exe`). |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
+| **Linux** (x86_64 AppImage) | `CotaPDF-*-x86_64.AppImage` | Built on Ubuntu 22.04 (glibc 2.35+), Wayland/X11, XDG Desktop Portal, bundled fallback fonts (`chmod +x` and run). |
 | **Android** (arm64 tablets & phones) | `CotaPDF.apk` | **Zero permissions** (not even `INTERNET`). Consistently signed in CI — works with **Obtainium** and updates in place without touching your library or notes. |
 
 **Languages (6 built-in):** English (default), Español, Deutsch, Français, Português, Italiano — auto-detected from your OS on first launch.
@@ -136,6 +137,7 @@ Tagging a version (`git tag v0.1.2 && git push origin v0.1.2`) triggers GitHub A
 - **Windows installer** (`x64` + `ARM64` via Inno Setup)
 - **Windows portable executables** (`CotaPDF-*-portable-x64.exe` and `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` via `lipo` + `hdiutil`)
+- **Linux AppImage** (`x86_64` built on Ubuntu 22.04 with bundled fallback fonts)
 - **Signed Android APK** (`arm64-v8a` via `cargo-ndk` + Gradle)
 
 ---

@@ -5,7 +5,7 @@
 [![Web](https://img.shields.io/badge/Web-cotapdf.com-09090b.svg)](https://cotapdf.com)
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/robexe7/cotapdf?label=Descargas)](https://github.com/robexe7/cotapdf/releases)
-[![Plataformas](https://img.shields.io/badge/Plataformas-Windows%20%7C%20macOS%20%7C%20Android-2ea44f)](#descargas)
+[![Plataformas](https://img.shields.io/badge/Plataformas-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android-2ea44f)](#descargas)
 
 **Visor, editor de PDF, cuaderno de apuntes para tablet y herramienta de medición de planos**, todo en uno, impulsado por un motor PDF propio escrito desde cero en **Rust** — sin Electron, sin sobrecarga y sin tirones.
 
@@ -32,6 +32,7 @@ Los instaladores oficiales se publican en **[GitHub Releases](https://github.com
 | **Windows 10 / 11 Instalador** (x64 y ARM64) | `CotaPDF-*-instalador.exe` | Un solo instalador que elige automáticamente x64 o ARM64. Sin permisos de administrador. |
 | **Windows 10 / 11 Portable** (x64 y ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Ejecutable autónomo en un único archivo (cero DLLs, sin instalar; guarda `cota-settings.txt` junto al `.exe`). |
 | **macOS** (Apple Silicon e Intel) | `CotaPDF-*-macOS-universal.dmg` | Binario universal. Al no llevar firma de pago de Apple, la primera vez ábrelo con **clic derecho → Abrir**. |
+| **Linux** (x86_64 AppImage) | `CotaPDF-*-x86_64.AppImage` | Compilado en Ubuntu 22.04 (glibc 2.35+), Wayland/X11, XDG Desktop Portal y fuentes de respaldo incluidas (`chmod +x` y ejecutar). |
 | **Android** (tablets y móviles arm64) | `CotaPDF.apk` | **Cero permisos** (ni siquiera `INTERNET`). Firmado de forma estable en CI: compatible con **Obtainium** y actualiza encima sin tocar tus carpetas ni apuntes. |
 
 **Idiomas (6 incluidos):** inglés (predeterminado), español, alemán, francés, portugués e italiano — detectados automáticamente según el idioma del sistema al abrir por primera vez.
@@ -136,6 +137,7 @@ Al subir una etiqueta (`git tag v0.1.2 && git push origin v0.1.2`), GitHub Actio
 - **Instalador de Windows** (`x64` + `ARM64` con Inno Setup)
 - **Ejecutables portables de Windows** (`CotaPDF-*-portable-x64.exe` y `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` con `lipo` + `hdiutil`)
+- **Linux AppImage** (`x86_64` compilado en Ubuntu 22.04 con fuentes de respaldo incluidas)
 - **APK firmado de Android** (`arm64-v8a` con `cargo-ndk` + Gradle)
 
 ---
