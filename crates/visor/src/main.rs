@@ -1970,9 +1970,7 @@ impl App {
         let proxy = self.proxy.clone();
         v.copy_selection(Box::new(move |text, pages| {
             let chars = text.chars().count();
-            let ok = arboard::Clipboard::new()
-                .and_then(|mut cb| cb.set_text(text))
-                .is_ok();
+            let ok = set_clipboard_text(text);
             *status.lk() = Some(if ok {
                 format!(
                     "Copiado: {chars} caracteres de {pages} página{}",
@@ -3734,24 +3732,20 @@ fn edit_key(te: &mut TextEdit, key: Key<&str>, ctrl: bool, shift: bool, multilin
         Key::Character("c" | "C") if ctrl => {
             let t = te.selected_text().to_string();
             if !t.is_empty() {
-                if let Ok(mut c) = arboard::Clipboard::new() {
-                    let _ = c.set_text(t);
-                }
+                let _ = set_clipboard_text(t);
             }
         }
         Key::Character("x" | "X") if ctrl => {
             let t = te.cut();
             if !t.is_empty() {
-                if let Ok(mut c) = arboard::Clipboard::new() {
-                    let _ = c.set_text(t);
-                }
+                let _ = set_clipboard_text(t);
             }
         }
         Key::Named(NamedKey::Backspace) => te.backspace(ctrl),
         Key::Named(NamedKey::Delete) => te.delete(ctrl),
         Key::Named(NamedKey::Space) if !ctrl => te.insert(" "),
         Key::Character("v" | "V") if ctrl => {
-            if let Some(t) = arboard::Clipboard::new().ok().and_then(|mut c| c.get_text().ok()) {
+            if let Some(t) = get_clipboard_text() {
                 let t = t.replace("\r\n", "\n");
                 let t = if multiline { t } else { t.replace(['\r', '\n'], " ") };
                 te.insert(&t);
@@ -3761,6 +3755,28 @@ fn edit_key(te: &mut TextEdit, key: Key<&str>, ctrl: bool, shift: bool, multilin
         _ => return false,
     }
     true
+}
+
+/// Persistent system clipboard handle kept alive for the process lifetime so
+/// Linux X11 clipboard ownership is not dropped immediately after copying.
+fn with_clipboard<R>(f: impl FnOnce(&mut arboard::Clipboard) -> Option<R>) -> Option<R> {
+    static CLIP: std::sync::OnceLock<std::sync::Mutex<Option<arboard::Clipboard>>> =
+        std::sync::OnceLock::new();
+    let mu = CLIP.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = mu.lk();
+    if guard.is_none() {
+        *guard = arboard::Clipboard::new().ok();
+    }
+    let cb = guard.as_mut()?;
+    f(cb)
+}
+
+fn set_clipboard_text(text: String) -> bool {
+    with_clipboard(|cb| cb.set_text(text).ok()).is_some()
+}
+
+fn get_clipboard_text() -> Option<String> {
+    with_clipboard(|cb| cb.get_text().ok())
 }
 
 /// Combinaciones con Ctrl que son de edición (y no atajos del programa).

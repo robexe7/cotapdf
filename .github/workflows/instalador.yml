@@ -326,8 +326,8 @@ jobs:
             xdotool key --window "$WIN_ID" ctrl+a
             sleep 0.3
             xdotool key --window "$WIN_ID" ctrl+c
-            sleep 0.4
-            CLIP=$(xclip -o -selection clipboard || true)
+            sleep 0.5
+            CLIP=$(xclip -o -selection clipboard -target UTF8_STRING 2>/dev/null || xclip -o -selection clipboard || true)
             echo "Clipboard contents: [$CLIP]"
             echo "$CLIP" | grep -q "Cota PDF on Linux AppImage"
 
