@@ -75,7 +75,7 @@
       "r3.desc": "Open 100,000-page archives without waiting. Make quick edits or full document revisions with crash-safe atomic saves that never corrupt your source file.",
       "r3.b1": "<strong>In-place text editing & search:</strong> select text across pages, press <kbd>Enter</kbd> or <kbd>F2</kbd> to edit directly, or search large files in the background.",
       "r3.b2": "<strong>Interactive forms & signatures:</strong> fill text fields, checkboxes, radios, and dropdowns; draw and stamp reusable signatures.",
-      "r3.b3": "<strong>Full annotations & pages:</strong> highlights, sticky notes, arrows, shapes, redaction whiteout, and drag-and-drop page reordering/extraction.",
+      "r3.b3": "<strong>Full annotations & pages:</strong> highlights, sticky notes, arrows, shapes, visual whiteout boxes (cover only), and drag-and-drop page reordering/extraction.",
       "r3.b4": "<strong>O(1) Undo & crash safety:</strong> incremental saves verify byte-for-byte against the original with automatic recovery backups.",
       "eng.e1t": "Lazy Memory-Mapped I/O",
       "eng.e1d": "Never parses pages you haven't opened. Binary-search /Count page-tree jumps & automatic broken-xref repair.",
