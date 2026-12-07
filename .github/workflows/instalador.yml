@@ -388,7 +388,8 @@ jobs:
           python3 - <<'PY'
           data = open("dist-linux/smoke.pdf", "rb").read()
           assert b"/FreeText" in data, "Saved PDF missing /FreeText annotation!"
-          assert b"Hello Linux OK" in data, "Saved PDF missing edited FreeText content!"
+          utf16 = "Hello Linux OK".encode("utf-16-be")
+          assert (b"Hello Linux OK" in data) or (utf16 in data), "Saved PDF missing edited FreeText content!"
           print("Verified saved PDF contains edited FreeText annotation: Hello Linux OK")
           PY
 
