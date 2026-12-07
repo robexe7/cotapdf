@@ -71,17 +71,26 @@ impl ColorSpace {
                 let idx = (c.first().copied().unwrap_or(0.0).round().max(0.0) as u32).min(*hival)
                     as usize;
                 let n = base.ncomps();
-                let mut comps = [0.0f32; 4];
-                for (i, v) in comps.iter_mut().take(n).enumerate() {
-                    *v = lookup.get(idx * n + i).copied().unwrap_or(0) as f32 / 255.0;
+                let fill = |comps: &mut [f32]| {
+                    for (i, v) in comps.iter_mut().enumerate() {
+                        *v = lookup.get(idx * n + i).copied().unwrap_or(0) as f32 / 255.0;
+                    }
+                    if matches!(**base, ColorSpace::Lab) && comps.len() >= 3 {
+                        // Indexed Lab: scale from [0..1] to real Lab range.
+                        comps[0] *= 100.0;
+                        comps[1] = comps[1] * 255.0 - 128.0;
+                        comps[2] = comps[2] * 255.0 - 128.0;
+                    }
+                };
+                if n <= 4 {
+                    let mut comps = [0.0f32; 4];
+                    fill(&mut comps[..n]);
+                    base.to_rgb(&comps[..n])
+                } else {
+                    let mut comps = vec![0.0f32; n];
+                    fill(&mut comps);
+                    base.to_rgb(&comps)
                 }
-                if matches!(**base, ColorSpace::Lab) {
-                    // Lab indexado: escalar al rango real.
-                    comps[0] *= 100.0;
-                    comps[1] = comps[1] * 255.0 - 128.0;
-                    comps[2] = comps[2] * 255.0 - 128.0;
-                }
-                base.to_rgb(&comps[..n])
             }
             ColorSpace::Tint { n, alt, func } => match func {
                 Some(f) => {

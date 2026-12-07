@@ -11,7 +11,7 @@ use super::color::ColorSpace;
 use super::display::PathRef;
 use super::display::{DisplayList, Item, StrokeStyle};
 use super::font::Font;
-use super::geom::{BBox, Matrix, Path, Pt};
+use super::geom::{BBox, Matrix, Path, Pt, Seg};
 use super::image;
 use super::text::{GlyphSrc, RawGlyph, TextPage};
 use crate::object::ObjRef;
@@ -150,6 +150,12 @@ pub struct Interpreter<'d> {
     depth: u32,
     forms: Vec<u32>,
     fonts: HashMap<usize, Arc<Font>>,
+    /// Cached fallback Helvetica font used when /Resources or a /Font entry is missing/invalid.
+    fallback_font: Option<Arc<Font>>,
+    /// Accumulated glyph outlines for text clipping modes (Tr 4..=7) inside BT..ET.
+    text_clip: Vec<Seg>,
+    /// True if any glyph was shown under a clipping text rendering mode (Tr 4..=7) in current BT..ET.
+    has_text_clip: bool,
     last_style: Option<Arc<StrokeStyle>>,
     pending: Vec<PendingImage>,
     /// Pila de contenido marcado: true si ese nivel está en una capa apagada.
@@ -159,8 +165,8 @@ pub struct Interpreter<'d> {
     base_ctm: Matrix,
     patterns: HashMap<usize, Option<PatDef>>,
     shadings: HashMap<usize, Option<Arc<Shading>>>,
-    /// Máscaras suaves ya interpretadas: por objeto, con la CTM con que se fijaron.
-    smasks: HashMap<usize, (Matrix, Arc<SoftMask>)>,
+    /// Cached soft masks keyed by (G obj num, luminosity, backdrop, has_transfer) with their CTM.
+    smasks: HashMap<(usize, bool, [u8; 3], Option<Vec<u8>>), (Matrix, Arc<SoftMask>)>,
     /// Letras con su posición (solo al extraer texto).
     text: Option<Vec<RawGlyph>>,
     /// Extraer texto sin pintar nada (ni trazados, ni imágenes, ni degradados).
@@ -372,6 +378,9 @@ impl<'d> Interpreter<'d> {
             depth: 0,
             forms: Vec::new(),
             fonts: HashMap::new(),
+            fallback_font: None,
+            text_clip: Vec::new(),
+            has_text_clip: false,
             last_style: None,
             pending: Vec::new(),
             marked: Vec::new(),
@@ -734,8 +743,27 @@ impl<'d> Interpreter<'d> {
             b"BT" => {
                 self.tm = Matrix::IDENTITY;
                 self.tlm = Matrix::IDENTITY;
+                self.text_clip.clear();
+                self.has_text_clip = false;
             }
-            b"ET" => {}
+            b"ET" => {
+                if self.has_text_clip {
+                    let segs = std::mem::take(&mut self.text_clip);
+                    self.has_text_clip = false;
+                    let path = self.list.push_path(&segs);
+                    let bbox = if segs.is_empty() {
+                        BBox::EMPTY
+                    } else {
+                        self.list.path(path).bbox()
+                    };
+                    self.list.items.push(Item::PushClip {
+                        path,
+                        even_odd: false,
+                        bbox,
+                    });
+                    self.gs.clips += 1;
+                }
+            }
             b"Tc" => self.gs.text.char_spacing = n(0),
             b"Tw" => self.gs.text.word_spacing = n(0),
             b"Tz" => self.gs.text.hscale = n(0) / 100.0,
@@ -747,6 +775,9 @@ impl<'d> Interpreter<'d> {
                 if let Some(name) = a[0].as_name() {
                     self.gs.text.font = self.load_font(name, res);
                     self.gs.text.font_name = name.to_vec();
+                } else {
+                    self.gs.text.font = Some(self.fallback_font());
+                    self.gs.text.font_name.clear();
                 }
             }
             b"Td" => self.td(n(0), n(1)),
@@ -1393,13 +1424,6 @@ impl<'d> Interpreter<'d> {
             Object::Ref(r) => (Some(r.num as usize), self.doc.get(*r).ok()?),
             o => (None, Arc::new(o.clone())),
         };
-        if let Some(n) = num {
-            if let Some((m, sm)) = self.smasks.get(&n) {
-                if *m == self.gs.ctm {
-                    return Some(sm.clone());
-                }
-            }
-        }
         let gs = g.as_stream()?;
         if self.depth >= MAX_FORM_DEPTH {
             return None;
@@ -1436,6 +1460,14 @@ impl<'d> Interpreter<'d> {
             }
             _ => None,
         };
+        let cache_key = num.map(|n| (n, luminosity, backdrop, transfer.clone()));
+        if let Some(ref k) = cache_key {
+            if let Some((m, sm)) = self.smasks.get(k) {
+                if *m == self.gs.ctm {
+                    return Some(sm.clone());
+                }
+            }
+        }
         let mut sub = Interpreter::new(self.doc);
         sub.gs.ctm = self.gs.ctm;
         sub.base_ctm = self.gs.ctm;
@@ -1458,8 +1490,8 @@ impl<'d> Interpreter<'d> {
             backdrop,
             transfer,
         });
-        if let Some(n) = num {
-            self.smasks.insert(n, (self.gs.ctm, sm.clone()));
+        if let Some(k) = cache_key {
+            self.smasks.insert(k, (self.gs.ctm, sm.clone()));
         }
         Some(sm)
     }
@@ -1742,8 +1774,24 @@ impl<'d> Interpreter<'d> {
         self.tm = self.tlm;
     }
 
+    fn fallback_font(&mut self) -> Arc<Font> {
+        if let Some(f) = &self.fallback_font {
+            return f.clone();
+        }
+        let mut d = Dict::new();
+        d.insert(b"Type".to_vec(), Object::Name(b"Font".to_vec()));
+        d.insert(b"Subtype".to_vec(), Object::Name(b"Type1".to_vec()));
+        d.insert(b"BaseFont".to_vec(), Object::Name(b"Helvetica".to_vec()));
+        d.insert(b"Encoding".to_vec(), Object::Name(b"WinAnsiEncoding".to_vec()));
+        let f = Arc::new(Font::load(self.doc, &Object::Dict(d)));
+        self.fallback_font = Some(f.clone());
+        f
+    }
+
     fn load_font(&mut self, name: &[u8], res: &Dict) -> Option<Arc<Font>> {
-        let (num, obj) = self.lookup(res, b"Font", name)?;
+        let Some((num, obj)) = self.lookup(res, b"Font", name) else {
+            return Some(self.fallback_font());
+        };
         if let Some(n) = num {
             if let Some(f) = self.fonts.get(&n) {
                 return Some(f.clone());
@@ -1829,8 +1877,16 @@ impl<'d> Interpreter<'d> {
     }
 
     fn show(&mut self, s: &[u8]) {
-        let Some(font) = self.gs.text.font.clone() else {
-            return;
+        let font = match self.gs.text.font.clone() {
+            Some(f) => f,
+            None => {
+                let f = self.fallback_font();
+                self.gs.text.font = Some(f.clone());
+                if self.gs.text.size == 0.0 {
+                    self.gs.text.size = 12.0;
+                }
+                f
+            }
         };
         let size = self.gs.text.size;
         let char_spacing = self.gs.text.char_spacing;
@@ -1841,6 +1897,7 @@ impl<'d> Interpreter<'d> {
         let base_m = Matrix::new(size * hscale, 0.0, 0.0, size, 0.0, rise);
         let ctm = self.gs.ctm;
         let visible = mode != 3 && mode != 7 && !self.text_only;
+        let do_clip = matches!(mode, 4 | 5 | 6 | 7) && !self.text_only;
         let do_fill = matches!(mode, 0 | 2 | 4 | 6);
         let do_stroke = matches!(mode, 1 | 2 | 5 | 6);
         let mut pos = 0;
@@ -1854,20 +1911,38 @@ impl<'d> Interpreter<'d> {
                 let src = self.glyph_src(&font, code, (pos - len, pos), &trm);
                 self.record_glyph(&font, code, w0, &trm, src);
             }
-            if visible {
+            if do_clip {
+                self.has_text_clip = true;
+            }
+            if visible || do_clip {
                 if let Some(glyph) = font.glyph(code) {
                     if !glyph.is_empty() {
-                        let path = self.list.push_path_transformed(&glyph.segs, &trm);
-                        let bbox = self.list.path(path).bbox();
-                        if do_fill {
-                            self.emit_fill(path, false, bbox);
+                        if do_clip {
+                            for seg in &glyph.segs {
+                                let transformed = match *seg {
+                                    Seg::Move(p) => Seg::Move(trm.apply_f32(p)),
+                                    Seg::Line(p) => Seg::Line(trm.apply_f32(p)),
+                                    Seg::Cubic(a, b, c) => {
+                                        Seg::Cubic(trm.apply_f32(a), trm.apply_f32(b), trm.apply_f32(c))
+                                    }
+                                    Seg::Close => Seg::Close,
+                                };
+                                self.text_clip.push(transformed);
+                            }
                         }
-                        if do_stroke {
-                            // El grosor de línea del texto vive en espacio de texto.
-                            let saved = self.gs.ctm;
-                            self.gs.ctm = self.tm.then(&saved);
-                            self.emit_stroke(path, bbox);
-                            self.gs.ctm = saved;
+                        if visible {
+                            let path = self.list.push_path_transformed(&glyph.segs, &trm);
+                            let bbox = self.list.path(path).bbox();
+                            if do_fill {
+                                self.emit_fill(path, false, bbox);
+                            }
+                            if do_stroke {
+                                // El grosor de línea del texto vive en espacio de texto.
+                                let saved = self.gs.ctm;
+                                self.gs.ctm = self.tm.then(&saved);
+                                self.emit_stroke(path, bbox);
+                                self.gs.ctm = saved;
+                            }
                         }
                     }
                 }

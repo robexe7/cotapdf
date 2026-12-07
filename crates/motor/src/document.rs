@@ -922,6 +922,31 @@ impl Document {
                     }
                 }
             }
+            // Fallback for malformed PDFs whose /Pages root has no /Kids: scan xref objects for /Type /Page.
+            if out.is_empty() {
+                let mut root_inh = Inherited::default();
+                if let Ok(root_obj) = self.get(self.pages_root) {
+                    if let Some(rd) = root_obj.as_dict() {
+                        root_inh.absorb(rd);
+                    }
+                }
+                for (num, entry) in self.xref_entries().iter().enumerate() {
+                    if num == 0 {
+                        continue;
+                    }
+                    let generation = match entry {
+                        Some(XrefEntry::Offset { generation, .. }) => *generation,
+                        Some(XrefEntry::Compressed { .. }) => 0,
+                        _ => continue,
+                    };
+                    let id = ObjRef::new(num as u32, generation);
+                    let Ok(obj) = self.get(id) else { continue };
+                    let Some(d) = obj.as_dict() else { continue };
+                    if d.get_name(b"Type") == Some(b"Page") {
+                        out.push((id, root_inh.clone()));
+                    }
+                }
+            }
             out
         })
     }

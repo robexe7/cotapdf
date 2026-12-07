@@ -150,41 +150,41 @@ impl Image {
     }
 }
 
-fn last_filter(d: &Dict) -> Option<Vec<u8>> {
-    match d.get(b"Filter") {
-        Some(Object::Name(n)) => Some(n.clone()),
-        Some(Object::Array(a)) => a.last().and_then(|o| o.as_name()).map(|n| n.to_vec()),
+fn last_filter(doc: &Document, d: &Dict) -> Option<Vec<u8>> {
+    let f = doc.resolve(d.get(b"Filter")?).ok()?;
+    match &*f {
+        Object::Name(n) => Some(n.clone()),
+        Object::Array(a) => a
+            .last()
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_name().map(|n| n.to_vec())),
         _ => None,
     }
 }
 
-fn bit_sample(row: &[u8], idx: usize, bpc: u32) -> u32 {
-    match bpc {
-        8 => row.get(idx).copied().unwrap_or(0) as u32,
-        16 => row.get(idx * 2).copied().unwrap_or(0) as u32,
-        1 | 2 | 4 => {
-            let bit = idx * bpc as usize;
-            let byte = row.get(bit / 8).copied().unwrap_or(0);
-            let shift = 8 - bpc as usize - (bit % 8);
-            ((byte >> shift) & ((1 << bpc) - 1)) as u32
-        }
-        _ => 0,
-    }
+/// Extra metadata returned by codec decoders that override dictionary dimensions/channels.
+struct DecodedMeta {
+    w: usize,
+    h: usize,
+    n: usize,
+    /// True when an Adobe APP14 CMYK/YCCK JPEG carries inverted CMYK samples.
+    adobe_cmyk: bool,
+    /// Optional embedded alpha channel (e.g. JPXDecode with /SMaskInData).
+    embedded_alpha: Option<Vec<u8>>,
 }
 
-/// Muestras decodificadas. Si venían de un JPEG, también (ancho, alto, componentes)
-/// reales del JPEG, que mandan sobre lo que diga el diccionario.
-fn samples(doc: &Document, s: &Stream) -> Result<(Vec<u8>, Option<(usize, usize, usize)>)> {
-    match last_filter(&s.dict) {
+/// Decoded image samples plus optional codec-derived dimensions/channels.
+fn samples(doc: &Document, s: &Stream) -> Result<(Vec<u8>, Option<DecodedMeta>)> {
+    match last_filter(doc, &s.dict) {
         Some(f) if f == b"DCTDecode" || f == b"DCT" => {
             let raw = doc.decode_stream(s)?;
-            let (data, w, h, n) = decode_jpeg(&raw)?;
-            Ok((data, Some((w, h, n))))
+            let (data, meta) = decode_jpeg(&raw)?;
+            Ok((data, Some(meta)))
         }
         Some(f) if f == b"JPXDecode" => {
             let raw = doc.decode_stream(s)?;
-            let (data, w, h, n) = decode_jpx(&raw)?;
-            Ok((data, Some((w, h, n))))
+            let (data, meta) = decode_jpx(&raw)?;
+            Ok((data, Some(meta)))
         }
         Some(f) if f == b"CCITTFaxDecode" || f == b"CCF" => {
             let raw = doc.decode_stream(s)?;
@@ -264,6 +264,20 @@ fn repack(data: Vec<u8>, from: usize, to: usize) -> Vec<u8> {
     out
 }
 
+fn bit_sample(row: &[u8], idx: usize, bpc: u32) -> u32 {
+    match bpc {
+        8 => row.get(idx).copied().unwrap_or(0) as u32,
+        16 => row.get(idx * 2).copied().unwrap_or(0) as u32,
+        1 | 2 | 4 => {
+            let bit = idx * bpc as usize;
+            let byte = row.get(bit / 8).copied().unwrap_or(0);
+            let shift = 8 - bpc as usize - (bit % 8);
+            ((byte >> shift) & ((1 << bpc) - 1)) as u32
+        }
+        _ => 0,
+    }
+}
+
 /// ¿Lleva el JPEG la marca APP14 de Adobe? (sus CMYK van invertidos)
 fn has_adobe_marker(raw: &[u8]) -> bool {
     raw.windows(9)
@@ -271,8 +285,8 @@ fn has_adobe_marker(raw: &[u8]) -> bool {
         .any(|w| w[0] == 0xFF && w[1] == 0xEE && &w[4..9] == b"Adobe")
 }
 
-/// Decodifica un JPEG a muestras de 8 bits: (datos, ancho, alto, componentes).
-fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
+/// Decodes a JPEG stream into interleaved 8-bit samples plus color-space metadata.
+fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, DecodedMeta)> {
     use zune_jpeg::zune_core::colorspace::ColorSpace as ZCs;
     use zune_jpeg::zune_core::options::DecoderOptions;
     use zune_jpeg::JpegDecoder;
@@ -281,10 +295,11 @@ fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
     let mut probe = JpegDecoder::new(raw);
     probe.decode_headers().map_err(err)?;
     let input = probe.get_input_colorspace().unwrap_or(ZCs::YCbCr);
+    let is_ycck = matches!(input, ZCs::YCCK);
     let (out, n) = match input {
         ZCs::Luma => (ZCs::Luma, 1),
         ZCs::CMYK => (ZCs::CMYK, 4),
-        // YCCK (CMYK de Adobe con transformada): zune lo convierte bien a RGB.
+        ZCs::YCCK => (ZCs::YCCK, 4),
         _ => (ZCs::RGB, 3),
     };
     let opts = DecoderOptions::default()
@@ -297,24 +312,40 @@ fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
     let info = dec
         .info()
         .ok_or_else(|| Error::invalid("JPEG sin cabecera"))?;
-    if n == 4 && has_adobe_marker(raw) {
-        for v in data.iter_mut() {
-            *v = 255 - *v;
+    if is_ycck {
+        // Convert raw YCCK (Y, Cb, Cr, K) to 4-channel CMYK samples (keeping Adobe's inverted
+        // convention intact so PDF /Decode [1 0 1 0 1 0 1 0] or the adobe_cmyk fallback inverts
+        // exactly once).
+        for px in data.chunks_exact_mut(4) {
+            let y = px[0] as f32;
+            let cb = px[1] as f32 - 128.0;
+            let cr = px[2] as f32 - 128.0;
+            px[0] = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            px[1] = (y - 0.344136 * cb - 0.714136 * cr)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            px[2] = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
         }
     }
-    Ok((data, info.width as usize, info.height as usize, n))
+    let adobe_cmyk = n == 4 && has_adobe_marker(raw);
+    Ok((
+        data,
+        DecodedMeta {
+            w: info.width as usize,
+            h: info.height as usize,
+            n,
+            adobe_cmyk,
+            embedded_alpha: None,
+        },
+    ))
 }
 
-/// JPEG 2000 (JPXDecode): muestras de 8 bits intercaladas, ancho, alto y
-/// número de componentes de color (el canal alfa, si lo trae, se descarta:
-/// la transparencia de la imagen la da su /SMask).
-fn decode_jpx(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
+/// JPEG 2000 (JPXDecode): interleaved 8-bit color samples plus optional embedded alpha channel.
+fn decode_jpx(raw: &[u8]) -> Result<(Vec<u8>, DecodedMeta)> {
     use hayro_jpeg2000::{DecodeSettings, DecoderContext, Image as Jpx};
     let img = Jpx::new(raw, &DecodeSettings::default())
         .map_err(|e| Error::invalid(format!("JPEG 2000: {e:?}")))?;
     let (w, h) = (img.width() as usize, img.height() as usize);
-    // Tamaño razonable antes de decodificar (un fichero dañado puede pedir
-    // una imagen gigantesca).
     if w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 || w * h > MAX_PIXELS * 4 {
         return Err(Error::invalid("JPEG 2000 con tamaño inválido"));
     }
@@ -324,12 +355,27 @@ fn decode_jpx(raw: &[u8]) -> Result<(Vec<u8>, usize, usize, usize)> {
     let data = decoded.data_u8();
     let total = (data.len() / (w * h)).max(1);
     let n = if has_alpha && total > 1 { total - 1 } else { total };
-    let data = if n == total {
-        data
+    let (color_data, embedded_alpha) = if n == total {
+        (data, None)
     } else {
-        data.chunks_exact(total).flat_map(|px| px[..n].iter().copied()).collect()
+        let mut color = Vec::with_capacity(w * h * n);
+        let mut alpha = Vec::with_capacity(w * h);
+        for px in data.chunks_exact(total) {
+            color.extend_from_slice(&px[..n]);
+            alpha.push(px[n]);
+        }
+        (color, Some(alpha))
     };
-    Ok((data, w, h, n))
+    Ok((
+        color_data,
+        DecodedMeta {
+            w,
+            h,
+            n,
+            adobe_cmyk: false,
+            embedded_alpha,
+        },
+    ))
 }
 
 /// Decodifica una imagen. `fill` es el color actual (para máscaras /ImageMask).
@@ -356,10 +402,10 @@ pub fn decode(
     } else {
         int(b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32
     };
-    let (data, jpeg) = samples(doc, s)?;
-    if let Some((jw, jh, _)) = jpeg {
-        w = jw;
-        h = jh;
+    let (data, meta) = samples(doc, s)?;
+    if let Some(m) = &meta {
+        w = m.w;
+        h = m.h;
         bpc = 8;
     }
     if w == 0 || h == 0 || w > 1 << 16 || h > 1 << 16 {
@@ -406,11 +452,12 @@ pub fn decode(
         Some(o) => ColorSpace::parse(doc, o, resources).unwrap_or(ColorSpace::Gray),
         None => ColorSpace::Gray,
     };
-    // Un JPEG manda sobre el espacio de color declarado si no coinciden
-    // (p. ej. YCCK ya convertido a RGB).
-    if let Some((_, _, jn)) = jpeg {
-        if cs.ncomps() != jn {
-            cs = match jn {
+    // Codec channel count wins if it differs (e.g. JPXDecode omitting /ColorSpace).
+    let mut adobe_cmyk = false;
+    if let Some(m) = &meta {
+        adobe_cmyk = m.adobe_cmyk;
+        if cs.ncomps() != m.n {
+            cs = match m.n {
                 1 => ColorSpace::Gray,
                 4 => ColorSpace::Cmyk,
                 _ => ColorSpace::Rgb,
@@ -418,8 +465,12 @@ pub fn decode(
         }
     }
     let n = cs.ncomps();
+    // Apply PDF /Decode when its channel count matches the decoded samples. For Adobe APP14
+    // CMYK/YCCK JPEGs without an explicit /Decode array, default to inverted [1 0 1 0 1 0 1 0]
+    // so we invert once (never twice).
     let ranges: Vec<(f32, f32)> = match &decode_arr {
-        Some(v) if v.len() >= 2 * n => v.chunks(2).map(|c| (c[0], c[1])).collect(),
+        Some(v) if v.len() >= 2 * n => v.chunks(2).take(n).map(|c| (c[0], c[1])).collect(),
+        _ if adobe_cmyk && n == 4 => vec![(1.0, 0.0); 4],
         _ => cs.default_decode(bpc),
     };
     let max = ((1u32 << bpc) - 1) as f32;
@@ -465,7 +516,44 @@ pub fn decode(
     if let Some(sm) = d.get(b"SMask").and_then(|o| doc.resolve(o).ok()) {
         if let Some(ss) = sm.as_stream() {
             if let Ok(alpha) = decode_gray(doc, ss) {
+                // ISO 32000-1 §11.6.5.3: un-premultiply /Matte color if specified on the /SMask stream.
+                let matte_rgb: Option<[u8; 3]> = ss
+                    .dict
+                    .get(b"Matte")
+                    .and_then(|o| doc.resolve(o).ok())
+                    .and_then(|o| {
+                        let a = o.as_array()?;
+                        let vals: Vec<f32> = a
+                            .iter()
+                            .filter_map(|v| doc.resolve(v).ok().and_then(|x| x.as_f64()))
+                            .map(|f| f as f32)
+                            .collect();
+                        if vals.is_empty() {
+                            None
+                        } else {
+                            let m_cs = if vals.len() == cs.ncomps() {
+                                &cs
+                            } else {
+                                match vals.len() {
+                                    1 => &ColorSpace::Gray,
+                                    4 => &ColorSpace::Cmyk,
+                                    _ => &ColorSpace::Rgb,
+                                }
+                            };
+                            Some(m_cs.to_rgb8(&vals))
+                        }
+                    });
                 (rgba, ow, oh) = match_mask(rgba, ow, oh, &alpha);
+                if let Some(mrgb) = matte_rgb {
+                    unmatte_with_alpha(&mut rgba, ow, oh, &alpha, mrgb);
+                }
+                apply_alpha(&mut rgba, ow, oh, &alpha);
+            }
+        }
+    } else if int(b"SMaskInData").unwrap_or(0) > 0 {
+        if let Some(m) = meta {
+            if let Some(ea) = m.embedded_alpha {
+                let alpha = (m.w, m.h, ea);
                 apply_alpha(&mut rgba, ow, oh, &alpha);
             }
         }
@@ -509,23 +597,29 @@ pub fn decode(
 /// Decodifica una imagen de un canal (máscaras) como (ancho, alto, valores 0..255).
 fn decode_gray(doc: &Document, s: &Stream) -> Result<(usize, usize, Vec<u8>)> {
     let d = &s.dict;
-    let mut w = d.get_int(b"Width").unwrap_or(0).max(0) as usize;
-    let mut h = d.get_int(b"Height").unwrap_or(0).max(0) as usize;
+    let int = |k: &[u8]| {
+        d.get(k)
+            .and_then(|o| doc.resolve(o).ok())
+            .and_then(|o| o.as_int())
+    };
+    let mut w = int(b"Width").unwrap_or(0).max(0) as usize;
+    let mut h = int(b"Height").unwrap_or(0).max(0) as usize;
     let is_mask = d
         .get(b"ImageMask")
+        .and_then(|o| doc.resolve(o).ok())
         .and_then(|o| o.as_bool())
         .unwrap_or(false);
     let mut bpc = if is_mask {
         1
     } else {
-        d.get_int(b"BitsPerComponent").unwrap_or(1).clamp(1, 16) as u32
+        int(b"BitsPerComponent").unwrap_or(8).clamp(1, 16) as u32
     };
-    let (mut data, jpeg) = samples(doc, s)?;
-    if let Some((jw, jh, n)) = jpeg {
-        (w, h, bpc) = (jw, jh, 8);
-        if n > 1 {
+    let (mut data, meta) = samples(doc, s)?;
+    if let Some(m) = meta {
+        (w, h, bpc) = (m.w, m.h, 8);
+        if m.n > 1 {
             // Máscara JPEG en color (raro): nos quedamos con el primer canal.
-            data = data.chunks(n).map(|c| c[0]).collect();
+            data = data.chunks(m.n).map(|c| c[0]).collect();
         }
     }
     if w == 0 || h == 0 || w * h > MAX_PIXELS * 4 {
@@ -533,9 +627,8 @@ fn decode_gray(doc: &Document, s: &Stream) -> Result<(usize, usize, Vec<u8>)> {
     }
     let invert = d
         .get(b"Decode")
-        .and_then(|o| o.as_array())
-        .and_then(|a| a.first())
-        .and_then(|v| v.as_f64())
+        .and_then(|o| doc.resolve(o).ok())
+        .and_then(|o| o.as_array().and_then(|a| a.first()).and_then(|v| v.as_f64()))
         == Some(1.0);
     let max = (1u32 << bpc) - 1;
     let stride = (w * bpc as usize).div_ceil(8);
@@ -579,6 +672,34 @@ fn match_mask(rgba: Vec<u8>, w: usize, h: usize, alpha: &(usize, usize, Vec<u8>)
         }
     }
     (out, nw, nh)
+}
+
+fn unmatte_with_alpha(
+    rgba: &mut [u8],
+    w: usize,
+    h: usize,
+    alpha: &(usize, usize, Vec<u8>),
+    matte: [u8; 3],
+) {
+    let (aw, ah, a) = alpha;
+    for y in 0..h {
+        let sy = y * ah / h;
+        for x in 0..w {
+            let sx = x * aw / w;
+            let av = a[sy * aw + sx];
+            if av == 0 || av == 255 {
+                continue;
+            }
+            let af = av as f32 / 255.0;
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                let m = matte[c] as f32;
+                let cp = rgba[o + c] as f32;
+                let orig = (m + (cp - m) / af).clamp(0.0, 255.0);
+                rgba[o + c] = (orig + 0.5) as u8;
+            }
+        }
+    }
 }
 
 fn apply_alpha(rgba: &mut [u8], w: usize, h: usize, alpha: &(usize, usize, Vec<u8>)) {
