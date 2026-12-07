@@ -2,6 +2,7 @@
 
 [English](README.md) · **Español**
 
+[![Web](https://img.shields.io/badge/Web-cotapdf.com-09090b.svg)](https://cotapdf.com)
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-blue.svg)](LICENSE)
 [![Releases](https://img.shields.io/github/v/release/robexe7/cotapdf?label=Descargas)](https://github.com/robexe7/cotapdf/releases)
 [![Plataformas](https://img.shields.io/badge/Plataformas-Windows%20%7C%20macOS%20%7C%20Android-2ea44f)](#descargas)
