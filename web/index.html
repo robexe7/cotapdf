@@ -4,21 +4,21 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Cota PDF — Native Rust PDF Viewer, Editor, Tablet Notes &amp; CAD Measurements</title>
-  <meta name="description" content="A 3.5 MB cross-platform PDF viewer, editor, Android S Pen note-taking app, and CAD blueprint measurement tool built from scratch in pure Rust. Zero Electron. MIT License." />
-  <meta name="theme-color" content="#0A0C10" />
+  <meta name="description" content="A 3.5 MB cross-platform PDF reader, editor, Android S Pen note-taking app, and CAD blueprint measurement tool built from scratch in pure Rust. Zero Electron. MIT License." />
+  <meta name="theme-color" content="#09090B" />
 
   <!-- Open Graph / Social -->
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://cotapdf.com/" />
-  <meta property="og:title" content="Cota PDF — PDFs at Native Rust Speed" />
-  <meta property="og:description" content="3.5 MB PDF viewer, editor, Android tablet note-taking app &amp; CAD blueprint measurement tool written from scratch in pure Rust. Zero Electron, MIT License." />
+  <meta property="og:title" content="Cota PDF — PDFs without the weight." />
+  <meta property="og:description" content="3.5 MB PDF viewer, editor, Android S Pen notebook &amp; CAD blueprint measurement tool written from scratch in pure Rust. Zero Electron. MIT License." />
   <meta property="og:image" content="https://cotapdf.com/assets/og-image.png" />
 
   <!-- Twitter / X -->
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:creator" content="@Robexe_" />
-  <meta name="twitter:title" content="Cota PDF — PDFs at Native Rust Speed" />
-  <meta name="twitter:description" content="3.5 MB pure-Rust PDF viewer, editor, S Pen tablet notes &amp; CAD measurement app. Zero Electron. Open source (MIT)." />
+  <meta name="twitter:title" content="Cota PDF — PDFs without the weight." />
+  <meta name="twitter:description" content="3.5 MB pure-Rust PDF viewer, editor, S Pen tablet notebook &amp; CAD measurement app. Zero Electron. Open source (MIT)." />
   <meta name="twitter:image" content="https://cotapdf.com/assets/og-image.png" />
 
   <link rel="icon" href="favicon.ico" sizes="any" />
@@ -29,17 +29,18 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- Navigation -->
+  <!-- Sticky Minimal Navigation -->
   <header class="nav">
     <div class="container nav-inner">
-      <a href="#" class="brand" aria-label="Cota PDF Home">
-        <img src="assets/icon.png" alt="Cota PDF icon" width="28" height="28" />
+      <a href="#" class="brand" aria-label="Cota PDF">
+        <img src="assets/icon.png" alt="Cota PDF" width="24" height="24" />
         <span class="brand-name">Cota PDF</span>
-        <span class="version-pill" id="nav-version">v0.1.0</span>
+        <span class="version-pill mono" id="nav-version">v0.1.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
-        <a href="#features" data-i18n="nav.features">Features</a>
+        <a href="#difference" data-i18n="nav.difference">Why Cota</a>
+        <a href="#workflows" data-i18n="nav.workflows">Features</a>
         <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
         <a href="#download" data-i18n="nav.download">Download</a>
       </nav>
@@ -49,9 +50,9 @@
           <button type="button" class="lang-btn active" data-lang="en">EN</button>
           <button type="button" class="lang-btn" data-lang="es">ES</button>
         </div>
-        <a class="gh-btn" href="https://github.com/robexe7/cotapdf" target="_blank" rel="noopener noreferrer">
+        <a class="gh-link" href="https://github.com/robexe7/cotapdf" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-            <path d="M12 0.297C5.373 0.297 0 5.67 0 12.297c0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23A11.509 11.509 0 0 1 12 6.1c1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222 0 1.606-.015 2.896-.015 3.286 0 .319.216.694.825.576C20.565 22.092 24 17.592 24 12.297 24 5.67 18.627.297 12 .297z"/>
+            <path d="M12 .297C5.373.297 0 5.67 0 12.297c0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61-.546-1.387-1.333-1.756-1.333-1.756-1.089-.745.083-.729.083-.729 1.205.084 1.839 1.237 1.839 1.237 1.07 1.834 2.807 1.304 3.492.997.107-.775.418-1.305.762-1.604-2.665-.305-5.467-1.334-5.467-5.931 0-1.311.469-2.381 1.236-3.221-.124-.303-.535-1.524.117-3.176 0 0 1.008-.322 3.301 1.23A11.509 11.509 0 0 1 12 6.1c1.02.005 2.047.138 3.006.404 2.291-1.552 3.297-1.23 3.297-1.23.653 1.653.242 2.874.118 3.176.77.84 1.235 1.911 1.235 3.221 0 4.609-2.807 5.624-5.479 5.921.43.372.823 1.102.823 2.222 0 1.606-.015 2.896-.015 3.286 0 .319.216.694.825.576C20.565 22.092 24 17.592 24 12.297 24 5.67 18.627.297 12 .297z"/>
           </svg>
           <span>GitHub</span>
         </a>
@@ -62,153 +63,257 @@
   <main>
     <!-- Hero -->
     <section class="hero">
-      <div class="hero-grid-bg" aria-hidden="true"></div>
+      <div class="hero-grid" aria-hidden="true"></div>
       <div class="container hero-inner">
-        <div class="eyebrow mono" data-i18n="hero.eyebrow">
-          PURE RUST ENGINE · 3.5 MB BINARY · ZERO ELECTRON · MIT LICENSE
+        <div class="hero-pill mono" data-i18n="hero.pill">
+          Pure Rust PDF Engine · 3.5 MB · Zero Electron · MIT
         </div>
 
         <h1 class="hero-title" data-i18n="hero.title">
-          Read, edit, annotate, and measure PDFs at native speed.
+          PDFs without the weight.
         </h1>
 
         <p class="hero-sub" data-i18n="hero.sub">
-          A custom PDF engine written from scratch in Rust powering a desktop editor, CAD blueprint measurement suite, and Android S&nbsp;Pen note-taking app—offline, open source, and instant even on 100,000-page files.
+          A desktop PDF reader and editor, an Android S&nbsp;Pen notebook, and a CAD blueprint measurement tool—built on one custom Rust engine that opens 100,000-page files in milliseconds.
         </p>
 
         <div class="hero-cta">
           <a id="primary-dl-btn" class="btn btn-primary" href="#download">
-            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
               <polyline points="7 10 12 15 17 10"/>
               <line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
             <span id="primary-dl-label" data-i18n="hero.download">Download Cota PDF</span>
           </a>
-          <a class="btn btn-secondary" href="https://github.com/robexe7/cotapdf" target="_blank" rel="noopener noreferrer" data-i18n="hero.source">
-            Browse Source Code
+          <a class="btn btn-ghost" href="https://github.com/robexe7/cotapdf" target="_blank" rel="noopener noreferrer" data-i18n="hero.source">
+            View Source
           </a>
         </div>
 
-        <div class="hero-platforms mono">
-          <span>Windows (x64 &amp; ARM64)</span>
-          <span class="dot">·</span>
-          <span>macOS Universal</span>
-          <span class="dot">·</span>
-          <span>Android (arm64)</span>
-        </div>
+        <p class="hero-meta mono" data-i18n="hero.meta">
+          Windows (x64 &amp; ARM64) · macOS Universal · Android (arm64) · Free &amp; Offline
+        </p>
 
-        <!-- Interactive Real Screenshot Showcase -->
-        <div class="showcase">
-          <div class="showcase-tabs" role="tablist" aria-label="Application screenshots">
-            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-shot="cad" data-i18n="tabs.cad">
+        <!-- Primary Interactive Showcase -->
+        <div class="hero-stage">
+          <div class="stage-tabs" role="tablist" aria-label="Interface views">
+            <button type="button" class="stage-tab active" role="tab" aria-selected="true" data-shot="cad" data-i18n="tabs.cad">
               CAD &amp; Measurements
             </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="tablet" data-i18n="tabs.tablet">
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="tablet" data-i18n="tabs.tablet">
               Android Tablet &amp; S Pen
             </button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-shot="reader" data-i18n="tabs.reader">
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-shot="reader" data-i18n="tabs.reader">
               Desktop Reader &amp; Editor
             </button>
           </div>
 
-          <div class="showcase-frame">
-            <img id="showcase-img" src="assets/desktop-cad.png" alt="Cota PDF CAD blueprint measurement interface on desktop" loading="eager" />
+          <div class="stage-frame lightbox-trigger" id="hero-lightbox-btn" role="button" tabindex="0" aria-label="Enlarge showcase">
+            <video id="showcase-video-cad" src="assets/demo-cad.mp4?v=2" poster="assets/desktop-cad.png?v=2" preload="auto" autoplay muted loop playsinline></video>
+            <video id="showcase-video-tablet" src="assets/demo-tablet.mp4?v=2" poster="assets/tablet-showcase.png?v=2" preload="auto" autoplay muted loop playsinline hidden></video>
+            <img id="showcase-img" src="assets/desktop-reader.png?v=2" alt="Cota PDF desktop reader showing Attention Is All You Need" hidden />
           </div>
-          <p class="showcase-caption" id="showcase-caption" data-i18n="caption.cad">
+
+          <p class="stage-caption" id="showcase-caption" data-i18n="caption.cad">
             Desktop CAD mode — automatic scale detection, microsecond magnetic snapping, grouped takeoffs, and instant CSV export.
           </p>
         </div>
       </div>
     </section>
 
-    <!-- Key Metrics Strip -->
-    <section class="metrics-strip">
-      <div class="container metrics-grid">
-        <div class="metric">
-          <div class="metric-val mono">3.5–4.1 MB</div>
-          <div class="metric-lbl" data-i18n="metrics.size">Complete native GUI app across Windows, macOS &amp; Android</div>
+    <!-- Key Numbers -->
+    <section class="stats-band">
+      <div class="container stats-grid">
+        <div class="stat">
+          <div class="stat-num mono">3.5 MB</div>
+          <div class="stat-label" data-i18n="stats.size">Complete native app across desktop &amp; tablet—15× smaller than MuPDF alone</div>
         </div>
-        <div class="metric">
-          <div class="metric-val mono">8.6 ms</div>
-          <div class="metric-lbl" data-i18n="metrics.jump">Open &amp; jump to page 50,000 &amp; 100,000 in a 51 MB PDF</div>
+        <div class="stat">
+          <div class="stat-num mono">8.6 ms</div>
+          <div class="stat-label" data-i18n="stats.jump">Open &amp; jump to pages 50,000 and 100,000 in a 51 MB document</div>
         </div>
-        <div class="metric">
-          <div class="metric-val mono">372 ms</div>
-          <div class="metric-lbl" data-i18n="metrics.cad">Full 7021×4967 render of a 300,000-stroke A0 CAD blueprint</div>
+        <div class="stat">
+          <div class="stat-num mono">372 ms</div>
+          <div class="stat-label" data-i18n="stats.cad">Full 7021×4967 px render of a 300,000-stroke A0 CAD blueprint</div>
         </div>
-        <div class="metric">
-          <div class="metric-val mono">0 C/C++</div>
-          <div class="metric-lbl" data-i18n="metrics.rust">Pure Rust engine — no Poppler, no MuPDF, no PDFium, no Electron</div>
+        <div class="stat">
+          <div class="stat-num mono">100% MIT</div>
+          <div class="stat-label" data-i18n="stats.mit">Open source, strictly offline, zero accounts, zero telemetry</div>
         </div>
       </div>
     </section>
 
-    <!-- Features -->
-    <section id="features" class="section">
+    <!-- What Makes Cota Different -->
+    <section id="difference" class="section">
       <div class="container">
-        <div class="section-head">
-          <div class="eyebrow mono" data-i18n="features.eyebrow">ONE ENGINE, THREE WORKFLOWS</div>
-          <h2 class="section-title" data-i18n="features.title">Built for real documents, not bloated web views.</h2>
+        <div class="section-header">
+          <span class="kicker mono" data-i18n="diff.kicker">WHAT SETS COTA APART</span>
+          <h2 class="section-title" data-i18n="diff.title">Built from scratch so you don't compromise.</h2>
+          <p class="section-desc" data-i18n="diff.desc">
+            Most PDF apps wrap a 200 MB browser, lock your notes in proprietary formats, or choke on real engineering plans. Cota replaces three separate apps with a single 3.5 MB Rust engine.
+          </p>
         </div>
 
-        <div class="pillars-grid">
-          <!-- Pillar 1: Android Tablet -->
-          <article class="card">
-            <div class="card-tag mono" data-i18n="p1.tag">ANDROID · S PEN &amp; STYLUS</div>
-            <h3 class="card-title" data-i18n="p1.title">Tablet Note-Taking</h3>
-            <p class="card-desc" data-i18n="p1.desc">
-              Runs the exact same Rust rendering engine as the desktop app with a minimal native Android shell. Zero-flicker zoom, even across dense highlights.
-            </p>
-            <ul class="card-list">
-              <li data-i18n="p1.b1">Active stylus writing with real palm rejection and smooth inertial touch pan/zoom</li>
-              <li data-i18n="p1.b2">Dockable toolbar, custom HEX/HSV palette, smart straight-line highlighter &amp; text boxes</li>
-              <li data-i18n="p1.b3">Lasso select to move, copy, duplicate, delete, or paste annotations across pages</li>
-              <li data-i18n="p1.b4">Nested library folders, background incremental autosave &amp; standard PDF export</li>
-            </ul>
+        <div class="compare-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th data-i18n="cmp.aspect">Capability</th>
+                <th class="col-cota">Cota PDF</th>
+                <th data-i18n="cmp.acrobat">Legacy Suites (Acrobat, etc.)</th>
+                <th data-i18n="cmp.electron">Electron / Web Viewers</th>
+                <th data-i18n="cmp.notes">Closed Note Apps</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="row-label" data-i18n="cmp.r1">App Size &amp; Runtime</td>
+                <td class="col-cota"><strong class="mono">3.5–4.1 MB</strong> · <span data-i18n="cmp.r1c">Native Rust</span></td>
+                <td data-i18n="cmp.r1a">500 MB–1.5 GB installer</td>
+                <td data-i18n="cmp.r1e">150–300 MB (Chromium)</td>
+                <td data-i18n="cmp.r1n">100–400 MB</td>
+              </tr>
+              <tr>
+                <td class="row-label" data-i18n="cmp.r2">100k Pages &amp; 300k CAD Strokes</td>
+                <td class="col-cota"><strong data-i18n="cmp.r2c">Instant (8.6 ms / 372 ms)</strong></td>
+                <td data-i18n="cmp.r2a">Multi-second freezes</td>
+                <td data-i18n="cmp.r2e">High RAM &amp; stutter</td>
+                <td data-i18n="cmp.r2n">Not supported / crashes</td>
+              </tr>
+              <tr>
+                <td class="row-label" data-i18n="cmp.r3">Tablet Stylus + Desktop + CAD</td>
+                <td class="col-cota"><strong data-i18n="cmp.r3c">All three, one engine</strong></td>
+                <td data-i18n="cmp.r3a">Desktop-heavy, basic pen</td>
+                <td data-i18n="cmp.r3e">No CAD snap or S Pen</td>
+                <td data-i18n="cmp.r3n">Tablet only, no CAD/forms</td>
+              </tr>
+              <tr>
+                <td class="row-label" data-i18n="cmp.r4">File Ownership &amp; Format</td>
+                <td class="col-cota"><strong data-i18n="cmp.r4c">100% standard PDF</strong></td>
+                <td data-i18n="cmp.r4a">Standard PDF + cloud push</td>
+                <td data-i18n="cmp.r4e">Standard PDF</td>
+                <td data-i18n="cmp.r4n">Proprietary format lock-in</td>
+              </tr>
+              <tr>
+                <td class="row-label" data-i18n="cmp.r5">Pricing &amp; Privacy</td>
+                <td class="col-cota"><strong data-i18n="cmp.r5c">Free · MIT · Offline</strong></td>
+                <td data-i18n="cmp.r5a">Monthly subscription + login</td>
+                <td data-i18n="cmp.r5e">Often freemium / telemetry</td>
+                <td data-i18n="cmp.r5n">Paid tiers + cloud sync</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Editorial Feature Walkthrough (Alternating Rows) -->
+    <section id="workflows" class="section section-subtle">
+      <div class="container">
+        <div class="section-header">
+          <span class="kicker mono" data-i18n="wf.kicker">EVERYTHING COTA DOES</span>
+          <h2 class="section-title" data-i18n="wf.title">Three complete tools, zero clutter.</h2>
+        </div>
+
+        <div class="editorial-list">
+          <!-- Row 1: CAD & Blueprints -->
+          <article class="editorial-row">
+            <div class="editorial-copy">
+              <span class="row-index mono">01 / <span data-i18n="r1.tag">CAD &amp; BLUEPRINTS · DESKTOP</span></span>
+              <h3 data-i18n="r1.title">Measure architectural &amp; engineering plans with precision.</h3>
+              <p data-i18n="r1.desc">
+                Built to handle massive A0 drawings with hundreds of thousands of vector strokes and complex OCG layer trees without dropping a frame.
+              </p>
+              <ul class="clean-list">
+                <li data-i18n="r1.b1"><strong>Automatic scale detection</strong> from PDF /VP viewports, graphic scale bars, and title blocks—with reliability badges.</li>
+                <li data-i18n="r1.b2"><strong>Microsecond magnetic snapping</strong> to endpoints, intersections, midpoints, and edges (<kbd>Shift</kbd> locks 0°/45°/90°).</li>
+                <li data-i18n="r1.b3"><strong>Grouped takeoffs</strong> for distances, polylines, areas, perimeters, and element counts—exportable to Excel CSV in one click.</li>
+                <li data-i18n="r1.b4"><strong>Flicker-free OCG layers</strong> and 1200 DPI zoomed tiles in 7.7 ms for silky-smooth inspection.</li>
+              </ul>
+            </div>
+            <div class="editorial-media">
+              <div class="media-frame lightbox-trigger" data-src="assets/desktop-cad.png" role="button" tabindex="0" aria-label="Enlarge CAD blueprint screenshot">
+                <video src="assets/demo-cad.mp4" poster="assets/desktop-cad.png" autoplay muted loop playsinline></video>
+              </div>
+            </div>
           </article>
 
-          <!-- Pillar 2: Desktop Reader & Editor -->
-          <article class="card">
-            <div class="card-tag mono" data-i18n="p2.tag">WINDOWS &amp; MACOS</div>
-            <h3 class="card-title" data-i18n="p2.title">PDF Reader, Editor &amp; Forms</h3>
-            <p class="card-desc" data-i18n="p2.desc">
-              Memory-mapped lazy parsing opens massive documents instantaneously. Edit safely without rewriting the entire file or risking corruption.
-            </p>
-            <ul class="card-list">
-              <li data-i18n="p2.b1">Direct in-place text editing, cross-page selection &amp; background full-text search</li>
-              <li data-i18n="p2.b2">Interactive form filling (text, checkboxes, radios, dropdowns) &amp; saved signatures</li>
-              <li data-i18n="p2.b3">Highlights, sticky notes, ink, shapes, redaction boxes &amp; drag-and-drop page organizer</li>
-              <li data-i18n="p2.b4">Atomic crash-safe saves with byte-for-byte verification &amp; O(1) incremental undo</li>
-            </ul>
+          <!-- Row 2: Android Tablet & S Pen -->
+          <article class="editorial-row editorial-row-rev">
+            <div class="editorial-copy">
+              <span class="row-index mono">02 / <span data-i18n="r2.tag">TABLET NOTEBOOK · ANDROID &amp; S PEN</span></span>
+              <h3 data-i18n="r2.title">Study and annotate with S&nbsp;Pen. Export standard PDFs.</h3>
+              <p data-i18n="r2.desc">
+                Shares the exact same Rust rendering core as desktop inside a lightweight native Android shell. Your notes stay standard PDF annotations readable in Acrobat, Preview, or any viewer.
+              </p>
+              <ul class="clean-list">
+                <li data-i18n="r2.b1"><strong>Natural stylus feel:</strong> active S Pen writes while fingers smoothly pan &amp; pinch-zoom with real palm rejection and zero flicker.</li>
+                <li data-i18n="r2.b2"><strong>Dockable floating toolbar:</strong> pen, smart straight-line highlighter, 5 custom HEX/HSV color slots, stroke eraser, and text boxes.</li>
+                <li data-i18n="r2.b3"><strong>Lasso tool:</strong> circle any mix of ink, highlights, or text boxes to move, copy, duplicate, delete, or paste onto any other page.</li>
+                <li data-i18n="r2.b4"><strong>Organized library:</strong> nested folders, full-text search, page management, and non-blocking incremental background autosave.</li>
+              </ul>
+            </div>
+            <div class="editorial-media">
+              <div class="media-frame lightbox-trigger" data-src="assets/tablet-showcase.png" role="button" tabindex="0" aria-label="Enlarge Android tablet screenshot">
+                <video src="assets/demo-tablet.mp4" poster="assets/tablet-showcase.png" autoplay muted loop playsinline></video>
+              </div>
+            </div>
           </article>
 
-          <!-- Pillar 3: CAD & Blueprints -->
-          <article class="card">
-            <div class="card-tag mono" data-i18n="p3.tag">PLANS &amp; ENGINEERING</div>
-            <h3 class="card-title" data-i18n="p3.title">CAD Blueprint Measurements</h3>
-            <p class="card-desc" data-i18n="p3.desc">
-              Designed for heavy architectural and engineering sheets with hundreds of thousands of vector strokes and multiple drawing layers.
-            </p>
-            <ul class="card-list">
-              <li data-i18n="p3.b1">Automatic scale detection from PDF /VP viewports, graphic scale bars &amp; title blocks</li>
-              <li data-i18n="p3.b2">Microsecond geometric snapping to endpoints, intersections, midpoints &amp; edges</li>
-              <li data-i18n="p3.b3">Grouped distance, polyline length, area/perimeter &amp; element count takeoffs</li>
-              <li data-i18n="p3.b4">Flicker-free OCG layer toggling and one-click CSV export ready for Excel</li>
-            </ul>
+          <!-- Row 3: Desktop Reader, Editor & Forms -->
+          <article class="editorial-row">
+            <div class="editorial-copy">
+              <span class="row-index mono">03 / <span data-i18n="r3.tag">EVERYDAY PDF · WINDOWS &amp; MACOS</span></span>
+              <h3 data-i18n="r3.title">Edit text, fill forms, sign, and organize pages instantaneously.</h3>
+              <p data-i18n="r3.desc">
+                Open 100,000-page archives without waiting. Make quick edits or full document revisions with crash-safe atomic saves that never corrupt your source file.
+              </p>
+              <ul class="clean-list">
+                <li data-i18n="r3.b1"><strong>In-place text editing &amp; search:</strong> select text across pages, press <kbd>Enter</kbd> or <kbd>F2</kbd> to edit directly, or search large files in the background.</li>
+                <li data-i18n="r3.b2"><strong>Interactive forms &amp; signatures:</strong> fill text fields, checkboxes, radios, and dropdowns; draw and stamp reusable signatures.</li>
+                <li data-i18n="r3.b3"><strong>Full annotations &amp; pages:</strong> highlights, sticky notes, arrows, shapes, redaction whiteout, and drag-and-drop page reordering/extraction.</li>
+                <li data-i18n="r3.b4"><strong>O(1) Undo &amp; crash safety:</strong> incremental saves verify byte-for-byte against the original with automatic recovery backups.</li>
+              </ul>
+            </div>
+            <div class="editorial-media">
+              <button type="button" class="media-frame lightbox-trigger" data-src="assets/desktop-reader.png?v=2" aria-label="Enlarge desktop reader screenshot">
+                <img src="assets/desktop-reader.png?v=2" alt="Cota PDF desktop reader and editor interface" loading="lazy" />
+              </button>
+            </div>
           </article>
+        </div>
+
+        <!-- Engineering Under the Hood Strip -->
+        <div class="engine-strip">
+          <div class="engine-item">
+            <h4 data-i18n="eng.e1t">Lazy Memory-Mapped I/O</h4>
+            <p data-i18n="eng.e1d">Never parses pages you haven't opened. Binary-search /Count page-tree jumps &amp; automatic broken-xref repair.</p>
+          </div>
+          <div class="engine-item">
+            <h4 data-i18n="eng.e2t">Layered Tile Compositing</h4>
+            <p data-i18n="eng.e2d">Page artwork and annotations stay separate—editing re-composites only affected tiles (~25–40 ms even on 1.4M-stroke sheets).</p>
+          </div>
+          <div class="engine-item">
+            <h4 data-i18n="eng.e3t">Complete PDF Spec in Rust</h4>
+            <p data-i18n="eng.e3d">RC4/AES-256 decryption, TrueType/CFF/Type1 fonts from scratch, CCITT G3/G4, JBIG2, JPEG 2000, all 7 shadings &amp; 16 blend modes.</p>
+          </div>
+          <div class="engine-item">
+            <h4 data-i18n="eng.e4t">Fuzz-Hardened Safety</h4>
+            <p data-i18n="eng.e4d">Strict allocation and decompression caps, per-page fault isolation, and 30,000+ corrupted files fuzz-tested without crashing.</p>
+          </div>
         </div>
       </div>
     </section>
 
     <!-- Benchmarks -->
-    <section id="benchmarks" class="section section-alt">
+    <section id="benchmarks" class="section">
       <div class="container">
-        <div class="section-head">
-          <div class="eyebrow mono" data-i18n="bench.eyebrow">REPRODUCIBLE BENCHMARKS</div>
-          <h2 class="section-title" data-i18n="bench.title">Measured honestly against MuPDF &amp; Chrome PDFium.</h2>
-          <p class="section-lead" data-i18n="bench.lead">
-            In-process medians (warm OS cache, no process startup or PNG encoding) on a Snapdragon X Elite (12-core ARM64, Windows 11). To keep the comparison apples-to-apples, <strong>Cota (x64)</strong> ran under the exact same x86_64 ISA as <code>PyMuPDF 2.2</code> and <code>pypdfium2 5.15.2</code>. Lower is faster.
+        <div class="section-header">
+          <span class="kicker mono" data-i18n="bench.kicker">HONEST BENCHMARKS</span>
+          <h2 class="section-title" data-i18n="bench.title">Tested head-to-head against MuPDF &amp; Chrome PDFium.</h2>
+          <p class="section-desc" data-i18n="bench.desc">
+            In-process medians (warm OS cache, no process startup or PNG encoding) on a Snapdragon X Elite (12-core ARM64, Windows 11). For strict apples-to-apples fairness, <strong>Cota (x64)</strong> ran under the exact same x86_64 ISA as <code>PyMuPDF 2.2</code> and <code>pypdfium2 5.15.2</code>. Lower is faster.
           </p>
         </div>
 
@@ -220,14 +325,13 @@
         </div>
 
         <div class="bench-grid">
-          <!-- Bench 1 -->
           <div class="bench-card">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b1.title">Open + Jump (100k Pages)</h3>
                 <p class="bench-sub mono">moderno_100000.pdf (51 MB) · p. 50k &amp; p. 100k</p>
               </div>
-              <span class="badge badge-win mono">39×–131× faster</span>
+              <span class="pill-win mono">39×–131×</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>Cota ARM64</span><div class="track"><div class="fill fill-arm64" style="width: 1.4%"></div></div><strong class="mono">8.6 ms</strong></div>
@@ -238,14 +342,13 @@
             <p class="bench-note" data-i18n="b1.note">O(log n) /Count page-tree descent. pypdf crashes (LimitReachedError).</p>
           </div>
 
-          <!-- Bench 2 -->
           <div class="bench-card">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b2.title">Heavy CAD Render @ 150 DPI</h3>
                 <p class="bench-sub mono">A0 blueprint, 300k strokes · 7021×4967 px</p>
               </div>
-              <span class="badge badge-win mono">2.6×–15.6× faster</span>
+              <span class="pill-win mono">2.6×–15.6×</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>Cota ARM64 (12T)</span><div class="track"><div class="fill fill-arm64" style="width: 6.2%"></div></div><strong class="mono">372 ms</strong></div>
@@ -254,17 +357,16 @@
               <div class="bar-row"><span>MuPDF x64 (1T)</span><div class="track"><div class="fill fill-mupdf" style="width: 97%"></div></div><strong class="mono">5,801 ms</strong></div>
               <div class="bar-row"><span>PDFium x64 (1T)</span><div class="track"><div class="fill fill-pdfium" style="width: 100%"></div></div><strong class="mono">5,979 ms</strong></div>
             </div>
-            <p class="bench-note" data-i18n="b2.note">Even single-threaded x64 Cota beats MuPDF &amp; PDFium by 2.6× (ARM64 1T: 1,493 ms).</p>
+            <p class="bench-note" data-i18n="b2.note">Even 1-thread x64 Cota beats MuPDF &amp; PDFium by 2.6× (ARM64 1T: 1,493 ms).</p>
           </div>
 
-          <!-- Bench 3 -->
           <div class="bench-card">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b3.title">CAD 1200 DPI Zoom Tile</h3>
                 <p class="bench-sub mono">1024×1024 viewport crop · 300k strokes</p>
               </div>
-              <span class="badge badge-win mono">2.8×–5.3× faster</span>
+              <span class="pill-win mono">2.8×–5.3×</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>Cota ARM64 (cold)</span><div class="track"><div class="fill fill-arm64" style="width: 22%"></div></div><strong class="mono">190 ms</strong></div>
@@ -275,14 +377,13 @@
             <p class="bench-note" data-i18n="b3.note">Cached display-list pan/zoom: Cota 7.7 ms (ARM64) / 10.1 ms (x64) vs MuPDF 40.8 ms.</p>
           </div>
 
-          <!-- Bench 4 -->
           <div class="bench-card">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b4.title">Full Text Extraction (756p)</h3>
                 <p class="bench-sub mono">ISO 32000-1 PDF 1.7 Spec · 2.04M chars</p>
               </div>
-              <span class="badge badge-win mono">10×–22× faster</span>
+              <span class="pill-win mono">10×–22×</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>Cota ARM64 (12T)</span><div class="track"><div class="fill fill-arm64" style="width: 4.5%"></div></div><strong class="mono">84 ms</strong></div>
@@ -294,14 +395,13 @@
             <p class="bench-note" data-i18n="b4.note">Lock-free parallel extraction across pages. Cota x64 1T: 1,783 ms (on par with C++).</p>
           </div>
 
-          <!-- Bench 5 -->
           <div class="bench-card">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b5.title">Open Large Document (756p)</h3>
                 <p class="bench-sub mono">ISO 32000-1 Spec (22.5 MB) · xref &amp; catalog</p>
               </div>
-              <span class="badge badge-win mono">3.5×–8.9× faster</span>
+              <span class="pill-win mono">3.5×–8.9×</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>Cota ARM64</span><div class="track"><div class="fill fill-arm64" style="width: 11.2%"></div></div><strong class="mono">4.9 ms</strong></div>
@@ -312,14 +412,13 @@
             <p class="bench-note" data-i18n="b5.note">pypdf takes 858.5 ms (164× slower). 15-page ArXiv paper: Cota 0.21 ms vs MuPDF 1.6 ms.</p>
           </div>
 
-          <!-- Bench 6 (Honest tradeoff) -->
           <div class="bench-card bench-card-honest">
-            <div class="bench-card-top">
+            <div class="bench-top">
               <div>
                 <h3 data-i18n="b6.title">Dense Text Render @ 150 DPI</h3>
                 <p class="bench-sub mono">Attention Is All You Need p. 1 · 1275×1651 px</p>
               </div>
-              <span class="badge badge-warn mono" data-i18n="b6.badge">C/C++ win (glyph cache)</span>
+              <span class="pill-warn mono" data-i18n="b6.badge">C/C++ win (glyph cache)</span>
             </div>
             <div class="bars">
               <div class="bar-row"><span>MuPDF x64 (1T)</span><div class="track"><div class="fill fill-mupdf" style="width: 15.7%"></div></div><strong class="mono">3.4 ms</strong></div>
@@ -328,80 +427,70 @@
               <div class="bar-row"><span>Cota ARM64 (1T)</span><div class="track"><div class="fill fill-arm64" style="width: 73.5%"></div></div><strong class="mono">15.7 ms</strong></div>
               <div class="bar-row"><span>Cota x64 (1T)</span><div class="track"><div class="fill fill-x64" style="width: 100%"></div></div><strong class="mono">21.3 ms</strong></div>
             </div>
-            <p class="bench-note" data-i18n="b6.note">Honest tradeoff: MuPDF &amp; PDFium cache rasterized glyph bitmaps; Cota currently re-rasterizes vector outlines. Adding a glyph cache is next on the roadmap.</p>
+            <p class="bench-note" data-i18n="b6.note">Honest tradeoff: MuPDF &amp; PDFium cache rasterized glyph bitmaps; Cota currently re-rasterizes vector outlines. Glyph bitmap caching is next on the roadmap.</p>
           </div>
         </div>
 
-        <div class="bench-footer">
-          <a href="assets/benchmarks.png" target="_blank" rel="noopener noreferrer" class="text-link mono" data-i18n="bench.png">
-            Open high-res benchmark chart (PNG) →
+        <div class="bench-actions">
+          <a href="assets/benchmarks.png" target="_blank" rel="noopener noreferrer" class="subtle-link mono" data-i18n="bench.png">
+            View full summary chart (PNG) ↗
           </a>
         </div>
       </div>
     </section>
 
-    <!-- Download Section -->
-    <section id="download" class="section">
+    <!-- Download -->
+    <section id="download" class="section section-subtle">
       <div class="container">
-        <div class="section-head">
-          <div class="eyebrow mono" data-i18n="dl.eyebrow">FREE &amp; OPEN SOURCE · MIT LICENSE</div>
-          <h2 class="section-title" data-i18n="dl.title">Download Cota PDF</h2>
-          <p class="section-lead" data-i18n="dl.lead">
-            No account, no telemetry, no subscription. Every release is compiled directly from public source on GitHub Actions.
+        <div class="section-header">
+          <span class="kicker mono" data-i18n="dl.kicker">GET COTA PDF</span>
+          <h2 class="section-title" data-i18n="dl.title">Download in 3 seconds.</h2>
+          <p class="section-desc" data-i18n="dl.desc">
+            Free, open source under MIT, and compiled directly from public source on GitHub Actions. No account or internet connection required.
           </p>
         </div>
 
         <div class="dl-grid">
-          <!-- Windows -->
           <div class="dl-card" id="card-windows">
-            <div class="dl-head">
+            <div class="dl-top">
               <h3>Windows</h3>
-              <span class="mono dl-meta">10 / 11 · x64 &amp; ARM64</span>
+              <span class="mono dl-arch">10 / 11 · x64 &amp; ARM64</span>
             </div>
-            <p class="dl-desc" data-i18n="dl.win">
-              Single installer that automatically installs the native x64 or ARM64 binary. No administrator privileges required.
-            </p>
+            <p data-i18n="dl.win">Single installer that picks the native x64 or ARM64 binary automatically. No admin rights required.</p>
             <a id="dl-win" class="btn btn-primary btn-full" href="https://github.com/robexe7/cotapdf/releases/download/v0.1.0/CotaPDF-0.1.0-instalador.exe">
-              <span data-i18n="dl.winBtn">Download Installer (.exe)</span>
+              <span data-i18n="dl.winBtn">Installer (.exe)</span>
               <span class="mono btn-size" id="size-win">4.1 MB</span>
             </a>
           </div>
 
-          <!-- macOS -->
           <div class="dl-card" id="card-macos">
-            <div class="dl-head">
+            <div class="dl-top">
               <h3>macOS</h3>
-              <span class="mono dl-meta">Apple Silicon &amp; Intel</span>
+              <span class="mono dl-arch">Apple Silicon &amp; Intel</span>
             </div>
-            <p class="dl-desc" data-i18n="dl.mac">
-              Universal .dmg binary. Because it is unsigned (no paid Apple Developer cert), right-click → Open on first launch.
-            </p>
+            <p data-i18n="dl.mac">Universal .dmg binary. Unsigned ad-hoc build: right-click → Open the first time you launch it.</p>
             <a id="dl-mac" class="btn btn-primary btn-full" href="https://github.com/robexe7/cotapdf/releases/download/v0.1.0/CotaPDF-0.1.0-macOS-universal.dmg">
-              <span data-i18n="dl.macBtn">Download Universal (.dmg)</span>
+              <span data-i18n="dl.macBtn">Universal (.dmg)</span>
               <span class="mono btn-size" id="size-mac">3.6 MB</span>
             </a>
           </div>
 
-          <!-- Android -->
           <div class="dl-card" id="card-android">
-            <div class="dl-head">
+            <div class="dl-top">
               <h3>Android</h3>
-              <span class="mono dl-meta">Tablets &amp; Phones · arm64</span>
+              <span class="mono dl-arch">Tablets &amp; Phones · arm64</span>
             </div>
-            <p class="dl-desc" data-i18n="dl.and">
-              Consistently signed in CI so future updates install right on top without losing your folders, library, or stylus notes.
-            </p>
+            <p data-i18n="dl.and">Consistently signed in CI so updates install seamlessly on top without touching your folders or notes.</p>
             <a id="dl-and" class="btn btn-primary btn-full" href="https://github.com/robexe7/cotapdf/releases/download/v0.1.0/CotaPDF.apk">
-              <span data-i18n="dl.andBtn">Download APK (.apk)</span>
+              <span data-i18n="dl.andBtn">Android APK (.apk)</span>
               <span class="mono btn-size" id="size-and">3.5 MB</span>
             </a>
           </div>
         </div>
 
-        <!-- Build from source -->
-        <div class="source-box">
-          <div class="source-box-head">
-            <span class="mono" data-i18n="dl.buildTitle">Or build from source (Rust stable)</span>
+        <div class="code-card">
+          <div class="code-card-head">
+            <span class="mono" data-i18n="dl.buildTitle">Or compile from source with Rust stable</span>
             <button type="button" class="copy-btn mono" id="copy-cmd-btn" data-i18n="dl.copy">Copy</button>
           </div>
           <pre class="mono" id="build-cmd"><code>git clone https://github.com/robexe7/cotapdf.git
@@ -414,8 +503,8 @@ cargo run --release -p visor -- document.pdf</code></pre>
 
   <footer class="footer">
     <div class="container footer-inner">
-      <div class="footer-left">
-        <img src="assets/icon.png" alt="" width="20" height="20" aria-hidden="true" />
+      <div class="footer-brand">
+        <img src="assets/icon.png" alt="" width="18" height="18" aria-hidden="true" />
         <span><strong>Cota PDF</strong> · MIT License · © 2026 Robexe</span>
       </div>
       <div class="footer-links">
@@ -425,6 +514,12 @@ cargo run --release -p visor -- document.pdf</code></pre>
       </div>
     </div>
   </footer>
+
+  <!-- Minimalist Fullscreen Image Lightbox -->
+  <div class="lightbox" id="lightbox" hidden aria-modal="true" role="dialog">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close">×</button>
+    <img id="lightbox-img" src="" alt="" />
+  </div>
 
   <script src="app.js"></script>
 </body>
