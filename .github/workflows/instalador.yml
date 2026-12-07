@@ -1,14 +1,22 @@
-# Publicación de Cota PDF: instalador de Windows (x64 + ARM64), macOS Universal
-# (Apple Silicon + Intel) y APK de Android (arm64).
+# Release builds for Cota PDF: Windows (installer + portable x64/ARM64),
+# macOS Universal (Apple Silicon + Intel), Linux AppImage (x86_64), and Android APK (arm64).
 #
-# Se lanza a mano desde la pestaña Actions («Run workflow») o al etiquetar una
-# versión (`git tag v0.1.0` y `git push --tags`). Con etiqueta crea un borrador
-# en GitHub Releases con todos los instaladores adjuntos.
+# Triggered manually via Actions ("Run workflow") or by pushing a version tag
+# (`git tag v0.1.2 && git push origin v0.1.2`), which creates a draft GitHub Release.
 
 name: Releases
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Which platform(s) to build'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - linux
   push:
     tags: ['v*']
 
@@ -22,6 +30,7 @@ permissions:
 jobs:
   instalador:
     name: Instalador Windows (x64 + ARM64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -56,6 +65,7 @@ jobs:
 
   macos:
     name: macOS Universal (Apple Silicon + Intel)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -159,8 +169,100 @@ jobs:
           path: dist-macos/*.dmg
           retention-days: 30
 
+  linux:
+    name: Linux AppImage (x86_64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            fonts-dejavu-core fonts-liberation
+
+      - name: Rust stable (x86_64)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-appimage
+
+      - name: Build visor binary and package AppImage
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          cargo build --release -p visor
+          strip target/release/visor
+          echo "Linked shared libraries:"
+          ldd target/release/visor
+
+          APPDIR="dist-linux/CotaPDF.AppDir"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/cotapdf/fonts" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+
+          cp target/release/visor "$APPDIR/usr/bin/cotapdf"
+          chmod +x "$APPDIR/usr/bin/cotapdf"
+
+          # Bundle lightweight fallback fonts so UI & standard PDF fonts always render on minimal distros
+          for f in \
+            /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf \
+            /usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf \
+            /usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf \
+            /usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf \
+            /usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf; do
+            if [ -f "$f" ]; then cp "$f" "$APPDIR/usr/share/cotapdf/fonts/"; fi
+          done
+
+          cp tools/icono_256.png "$APPDIR/cotapdf.png"
+          cp tools/icono_256.png "$APPDIR/usr/share/icons/hicolor/256x256/apps/cotapdf.png"
+
+          cat > "$APPDIR/cotapdf.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Cota PDF
+          Comment=Fast PDF reader, editor, and CAD measurement tool in pure Rust
+          Exec=cotapdf %F
+          Icon=cotapdf
+          Terminal=false
+          Categories=Office;Viewer;Graphics;
+          MimeType=application/pdf;
+          StartupWMClass=visor
+          EOF
+          cp "$APPDIR/cotapdf.desktop" "$APPDIR/usr/share/applications/cotapdf.desktop"
+
+          cat > "$APPDIR/AppRun" <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          if [ -z "${MOTOR_FONT_DIR:-}" ]; then
+            export MOTOR_FONT_DIR="$HERE/usr/share/cotapdf/fonts"
+          fi
+          exec "$HERE/usr/bin/cotapdf" "$@"
+          EOF
+          chmod +x "$APPDIR/AppRun"
+
+          curl -fsSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 ./appimagetool.AppImage --appimage-extract-and-run \
+            "$APPDIR" "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+          chmod +x "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+          ls -lh "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+
+      - name: Upload Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: cota-linux-appimage
+          path: dist-linux/*.AppImage
+          retention-days: 30
+
   android:
     name: APK Android (arm64)
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -221,7 +323,7 @@ jobs:
   publicar:
     name: Borrador de Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [instalador, macos, android]
+    needs: [instalador, macos, linux, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -236,14 +338,18 @@ jobs:
           path: dist/macos
       - uses: actions/download-artifact@v4
         with:
+          name: cota-linux-appimage
+          path: dist/linux
+      - uses: actions/download-artifact@v4
+        with:
           name: cota-android-release
           path: dist/android
       - name: Crear borrador en Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/macos/*.dmg dist/android/CotaPDF.apk \
+          gh release create "${{ github.ref_name }}" dist/win/*.exe dist/macos/*.dmg dist/linux/*.AppImage dist/android/CotaPDF.apk \
             --repo "${{ github.repository }}" \
             --draft \
             --title "Cota PDF ${{ github.ref_name }}" \
-            --notes "Windows 10/11 installer & standalone portable .exe (x64 & ARM64), macOS Universal (Apple Silicon + Intel), and signed Android APK (arm64)."
+            --notes "Windows 10/11 installer & standalone portable .exe (x64 & ARM64), macOS Universal (Apple Silicon + Intel), Linux x86_64 AppImage, and signed Android APK (arm64)."

@@ -860,8 +860,17 @@ fn font_dirs() -> Vec<PathBuf> {
         "/Library/Fonts",
         "/system/fonts",
         "/usr/share/fonts/truetype/liberation",
+        "/usr/share/fonts/truetype/liberation2",
         "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/truetype/noto",
+        "/usr/share/fonts/liberation-sans",
+        "/usr/share/fonts/liberation-serif",
+        "/usr/share/fonts/liberation-mono",
+        "/usr/share/fonts/dejavu-sans-fonts",
+        "/usr/share/fonts/google-noto",
+        "/usr/share/fonts/noto",
         "/usr/share/fonts/TTF",
+        "/usr/share/fonts/truetype",
     ] {
         dirs.push(PathBuf::from(d));
     }
@@ -1037,9 +1046,23 @@ mod tests {
 /// San Francisco o Helvetica en Mac, Roboto en Android...).
 pub fn ui_font(bold: bool) -> Option<Arc<TrueType>> {
     let names: &[&str] = if bold {
-        &["segoeuib.ttf", "SFNS.ttf", "Roboto-Bold.ttf", "DejaVuSans-Bold.ttf"]
+        &[
+            "segoeuib.ttf",
+            "SFNS.ttf",
+            "Roboto-Bold.ttf",
+            "NotoSans-Bold.ttf",
+            "LiberationSans-Bold.ttf",
+            "DejaVuSans-Bold.ttf",
+        ]
     } else {
-        &["segoeui.ttf", "SFNS.ttf", "Roboto-Regular.ttf", "DejaVuSans.ttf"]
+        &[
+            "segoeui.ttf",
+            "SFNS.ttf",
+            "Roboto-Regular.ttf",
+            "NotoSans-Regular.ttf",
+            "LiberationSans-Regular.ttf",
+            "DejaVuSans.ttf",
+        ]
     };
     for name in names {
         for dir in font_dirs() {
