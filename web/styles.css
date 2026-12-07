@@ -634,6 +634,10 @@ kbd {
   gap: 8px;
 }
 
+.bench-legend em {
+  font-style: normal;
+}
+
 .swatch {
   display: inline-block;
   width: 10px;
