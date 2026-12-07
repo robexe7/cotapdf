@@ -182,7 +182,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-0 libxcb-xkb1 libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            fonts-dejavu-core fonts-liberation xvfb openbox imagemagick
+            fonts-dejavu-core fonts-liberation xvfb openbox imagemagick xdotool xclip
 
       - name: Rust stable (x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -191,6 +191,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: linux-appimage
+
+      - name: Run full Rust workspace test suite on Linux
+        run: cargo test --workspace
 
       - name: Build visor binary and package AppImage
         run: |
@@ -260,15 +263,16 @@ jobs:
           chmod +x "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
           ls -lh "dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
 
-      - name: Smoke test AppImage on Xvfb (launch + screenshot)
+      - name: Smoke test AppImage on Xvfb (launch + E2E interactions + screenshots)
         run: |
           set -euo pipefail
           # Remove system libxkbcommon-x11-0 to prove the bundled fallback inside the AppImage works standalone
           sudo apt-get purge -y libxkbcommon-x11-0 || true
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           APPIMAGE="dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
+          mkdir -p dist-linux/smoke_shots dist-linux/fakehome
 
-          # Generate a minimal valid test PDF
+          # Generate a valid test PDF with real text and vector artwork
           python3 - <<'PY'
           stream = (
               b"BT /F1 24 Tf 0.1 0.2 0.5 rg 1 0 0 1 72 740 Tm (Cota PDF on Linux AppImage!) Tj "
@@ -295,25 +299,104 @@ jobs:
           open("dist-linux/smoke.pdf", "wb").write(out)
           PY
 
-          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+          xvfb-run -a -s "-screen 0 1600x1000x24" bash -c '
+            set -euo pipefail
+            export HOME="$PWD/dist-linux/fakehome"
+            export XDG_CONFIG_HOME="$HOME/.config"
+            export LC_ALL="C.UTF-8"
             openbox &
             WM_PID=$!
             sleep 1
             "$1" --appimage-extract-and-run dist-linux/smoke.pdf >dist-linux/app.log 2>&1 &
             APP_PID=$!
-            sleep 4
+            sleep 3
             if ! kill -0 "$APP_PID" 2>/dev/null; then
               echo "ERROR: AppImage exited prematurely!"
               cat dist-linux/app.log
               exit 1
             fi
-            import -window root dist-linux/linux-smoke-test.png
+
+            WIN_ID=$(xdotool search --onlyvisible --name "smoke.pdf" | head -n1)
+            echo "Found window ID: $WIN_ID"
+            xdotool windowactivate --sync "$WIN_ID"
+            sleep 0.5
+            import -window root dist-linux/smoke_shots/01_open.png
+
+            # Test 1: Select all + copy to X11 clipboard via arboard
+            xdotool key --window "$WIN_ID" ctrl+a
+            sleep 0.3
+            xdotool key --window "$WIN_ID" ctrl+c
+            sleep 0.4
+            CLIP=$(xclip -o -selection clipboard || true)
+            echo "Clipboard contents: [$CLIP]"
+            echo "$CLIP" | grep -q "Cota PDF on Linux AppImage"
+
+            # Test 2: Full-text search (Ctrl+F)
+            xdotool key --window "$WIN_ID" Escape
+            sleep 0.2
+            xdotool key --window "$WIN_ID" ctrl+f
+            sleep 0.3
+            xdotool type --window "$WIN_ID" --delay 30 "AppImage"
+            sleep 0.4
+            xdotool key --window "$WIN_ID" Return
+            sleep 0.4
+            import -window root dist-linux/smoke_shots/02_search.png
+            xdotool key --window "$WIN_ID" Escape
+            sleep 0.3
+
+            # Test 3: Add FreeText annotation, edit it inline via Enter, and save (Ctrl+S)
+            # Toolbar T (AddText) button center at x=593, y=22 relative to client area
+            xdotool mousemove --window "$WIN_ID" 593 22 click 1
+            sleep 0.3
+            xdotool mousemove --window "$WIN_ID" 620 420 click 1
+            sleep 0.3
+            xdotool type --window "$WIN_ID" --delay 30 "Hello Linux"
+            sleep 0.2
+            xdotool key --window "$WIN_ID" Return
+            sleep 0.4
+            # Click placed FreeText to select, press F2 to edit inline, append " OK"
+            xdotool mousemove --window "$WIN_ID" 650 428 click 1
+            sleep 0.3
+            xdotool key --window "$WIN_ID" F2
+            sleep 0.3
+            xdotool type --window "$WIN_ID" --delay 30 " OK"
+            sleep 0.2
+            xdotool key --window "$WIN_ID" Return
+            sleep 0.4
+            # Save PDF with Ctrl+S
+            xdotool key --window "$WIN_ID" ctrl+s
+            sleep 0.8
+            import -window root dist-linux/smoke_shots/03_annotated.png
+
+            # Test 4: Settings gear (top-right, x=1375, y=22) -> switch to Spanish (row 2)
+            xdotool mousemove --window "$WIN_ID" 1375 22 click 1
+            sleep 0.4
+            import -window root dist-linux/smoke_shots/04_settings_menu.png
+            xdotool mousemove --window "$WIN_ID" 1320 96 click 1
+            sleep 0.5
+            import -window root dist-linux/smoke_shots/05_spanish_ui.png
+
+            # Verify process is still healthy
+            kill -0 "$APP_PID"
             kill "$APP_PID" 2>/dev/null || true
             kill "$WM_PID" 2>/dev/null || true
-            echo "AppImage ran cleanly! Log:"
+            echo "AppImage E2E ran cleanly! Log:"
             cat dist-linux/app.log
           ' _ "$APPIMAGE"
-          ls -lh dist-linux/linux-smoke-test.png
+
+          # Verify saved PDF actually contains the edited FreeText annotation on disk
+          python3 - <<'PY'
+          data = open("dist-linux/smoke.pdf", "rb").read()
+          assert b"/FreeText" in data, "Saved PDF missing /FreeText annotation!"
+          assert b"Hello Linux OK" in data, "Saved PDF missing edited FreeText content!"
+          print("Verified saved PDF contains edited FreeText annotation: Hello Linux OK")
+          PY
+
+          # Verify XDG language settings persisted
+          echo "XDG settings file:"
+          cat dist-linux/fakehome/.config/cotapdf/settings.txt
+          grep -q "es" dist-linux/fakehome/.config/cotapdf/settings.txt
+          ls -lh dist-linux/smoke_shots/
 
       - name: Upload Linux AppImage
         uses: actions/upload-artifact@v4
@@ -322,11 +405,12 @@ jobs:
           path: dist-linux/*.AppImage
           retention-days: 30
 
-      - name: Upload Linux smoke test screenshot
+      - name: Upload Linux smoke test screenshots
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: cota-linux-smoke
-          path: dist-linux/linux-smoke-test.png
+          path: dist-linux/smoke_shots/*.png
           retention-days: 7
 
   android:
