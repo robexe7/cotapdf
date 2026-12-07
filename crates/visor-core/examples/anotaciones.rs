@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use motor::annot::Shape;
 use motor::render::geom::Pt;
 use motor::render::pixmap::encode_png;
-use visor_core::ui::{draw_annot_frame, draw_note_popup, ActionBar, Canvas, Text, ANNOT_ACTIONS};
+use visor_core::ui::{annot_actions, draw_annot_frame, draw_note_popup, ActionBar, Canvas, Text};
 use visor_core::Viewer;
 
 const W: u32 = 1100;
@@ -67,7 +67,8 @@ fn main() {
     // Rectángulo seleccionado con su barra.
     let b = v.page_rect_box(page, moved).unwrap();
     draw_annot_frame(&mut cv, b, true, 1.0);
-    let bar = ActionBar::layout_items(&tx, &ANNOT_ACTIONS, b, (W as i32, H as i32), 1.0);
+    let items = annot_actions();
+    let bar = ActionBar::layout_items(&tx, &items, b, (W as i32, H as i32), 1.0);
     bar.draw(&mut cv, &mut tx, None, 1.0);
     // Comentario de la nota como al pasar el ratón.
     let note = v.annotations(page).iter().find(|a| a.subtype == "Text").unwrap().clone();

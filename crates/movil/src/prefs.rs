@@ -37,6 +37,8 @@ pub struct ToolPrefs {
     pub text_size_idx: usize,
     pub straight_highlight: bool,
     pub dock: Dock,
+    /// Optional explicit UI language override persisted alongside tool preferences.
+    pub lang: Option<visor_core::i18n::Lang>,
 }
 
 impl Default for ToolPrefs {
@@ -57,6 +59,7 @@ impl Default for ToolPrefs {
             text_size_idx: 1,
             straight_highlight: true,
             dock: Dock::Top,
+            lang: None,
         }
     }
 }
@@ -166,6 +169,9 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                     _ => Dock::Top,
                 };
             }
+            "lang" => {
+                p.lang = visor_core::i18n::Lang::from_code(v);
+            }
             _ => {}
         }
     }
@@ -195,6 +201,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
             .collect::<Vec<_>>()
             .join(",")
     };
+    let lang_line = p.lang.map(|l| format!("lang={}\n", l.code())).unwrap_or_default();
     let out = format!(
         "ink={ink}\n\
          pen_palette={}\n\
@@ -210,7 +217,8 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          eraser_width_idx={}\n\
          text_size_idx={}\n\
          straight_highlight={straight}\n\
-         dock={dock}\n",
+         dock={dock}\n\
+         {lang_line}",
         fmt_pal(&p.pen_palette),
         fmt_pal(&p.hl_palette),
         p.pen_color,

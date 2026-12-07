@@ -518,23 +518,36 @@ impl LayerPanel {
             cv.rrect(fx + pw as f32 - bw - 3.0 * scale, by, fx + pw as f32 - 3.0 * scale, by + bh, bw * 0.5, 0x555964);
         }
 
-        // Cabecera (encima de la lista).
+        // Header (above the list).
         cv.fill(x0 + 1, 0, x0 + pw, head as i32, BG);
         cv.fill(x0 + 1, head as i32 - 1, x0 + pw, head as i32, EDGE);
         if let Some(b) = self.bold.as_mut() {
-            b.draw(cv, fx + pad, 26.0 * scale, "Capas", 15.0 * scale, TEXT);
+            let layers_title = crate::i18n::pick("Layers", "Capas", "Ebenen", "Calques", "Camadas", "Livelli");
+            b.draw(cv, fx + pad, 26.0 * scale, layers_title, 15.0 * scale, TEXT);
         }
         if let Some(t) = self.text.as_mut() {
             let (info, color) = match &self.note {
                 Some(n) => (n.clone(), 0xE0A84A),
-                None => (format!("{shown} de {} visibles", layers.len()), DIM),
+                None => {
+                    let of_vis = match crate::i18n::current() {
+                        crate::i18n::Lang::En => format!("{shown} of {} visible", layers.len()),
+                        crate::i18n::Lang::Es => format!("{shown} de {} visibles", layers.len()),
+                        crate::i18n::Lang::De => format!("{shown} von {} sichtbar", layers.len()),
+                        crate::i18n::Lang::Fr => format!("{shown} sur {} visibles", layers.len()),
+                        crate::i18n::Lang::Pt => format!("{shown} de {} visíveis", layers.len()),
+                        crate::i18n::Lang::It => format!("{shown} di {} visibili", layers.len()),
+                    };
+                    (of_vis, DIM)
+                }
             };
             let iw = t.width(&info, 12.0 * scale);
             t.draw(cv, fx + pw as f32 - pad - iw, 26.0 * scale, &info, 12.0 * scale, color);
-            // Botones "Mostrar todas" / "Ocultar todas".
+            // "Show all" / "Hide all" buttons.
             let (by0, by1) = (44.0 * scale, 66.0 * scale);
             let half = pw as f32 / 2.0;
-            for (k, label) in ["Mostrar todas", "Ocultar todas"].iter().enumerate() {
+            let show_all = crate::i18n::pick("Show all", "Mostrar todas", "Alle zeigen", "Tout afficher", "Mostrar todas", "Mostra tutti");
+            let hide_all = crate::i18n::pick("Hide all", "Ocultar todas", "Alle ausblenden", "Tout masquer", "Ocultar todas", "Nascondi tutti");
+            for (k, label) in [show_all, hide_all].iter().enumerate() {
                 let bx0 = fx + if k == 0 { pad } else { half + 4.0 * scale };
                 let bx1 = fx + if k == 0 { half - 4.0 * scale } else { pw as f32 - pad };
                 let over = mouse.is_some_and(|(mx, my)| {
@@ -584,7 +597,14 @@ pub fn draw_search_bar(
         text,
         area_w,
         query,
-        "Buscar en el documento",
+        crate::i18n::pick(
+            "Search in document",
+            "Buscar en el documento",
+            "Im Dokument suchen",
+            "Rechercher dans le document",
+            "Pesquisar no documento",
+            "Cerca nel documento",
+        ),
         status,
         true,
         mouse,
@@ -771,18 +791,27 @@ pub enum SelAction {
     Delete,
 }
 
-/// Botones de la barra al seleccionar texto.
-pub const TEXT_ACTIONS: [(SelAction, &str); 6] = [
-    (SelAction::Copy, "Copiar"),
-    (SelAction::Edit, "Editar"),
-    (SelAction::Search, "Buscar"),
-    (SelAction::Highlight, "Resaltar"),
-    (SelAction::Underline, "Subrayar"),
-    (SelAction::StrikeOut, "Tachar"),
-];
+/// Localized buttons for the text selection floating action bar.
+pub fn text_actions() -> [(SelAction, &'static str); 6] {
+    use crate::i18n::pick;
+    [
+        (SelAction::Copy, pick("Copy", "Copiar", "Kopieren", "Copier", "Copiar", "Copia")),
+        (SelAction::Edit, pick("Edit", "Editar", "Bearbeiten", "Modifier", "Editar", "Modifica")),
+        (SelAction::Search, pick("Search", "Buscar", "Suchen", "Rechercher", "Pesquisar", "Cerca")),
+        (SelAction::Highlight, pick("Highlight", "Resaltar", "Markieren", "Surligner", "Realçar", "Evidenzia")),
+        (SelAction::Underline, pick("Underline", "Subrayar", "Unterstreichen", "Souligner", "Sublinhar", "Sottolinea")),
+        (SelAction::StrikeOut, pick("Strikeout", "Tachar", "Durchstreichen", "Barrer", "Riscar", "Barrato")),
+    ]
+}
 
-/// Botones de la barra al seleccionar una anotación.
-pub const ANNOT_ACTIONS: [(SelAction, &str); 2] = [(SelAction::Comment, "Comentario"), (SelAction::Delete, "Borrar")];
+/// Localized buttons for the annotation selection floating action bar.
+pub fn annot_actions() -> [(SelAction, &'static str); 2] {
+    use crate::i18n::pick;
+    [
+        (SelAction::Comment, pick("Comment", "Comentario", "Kommentar", "Commentaire", "Comentário", "Commento")),
+        (SelAction::Delete, pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina")),
+    ]
+}
 
 pub type IRect = (i32, i32, i32, i32);
 
@@ -793,10 +822,10 @@ pub struct ActionBar {
 }
 
 impl ActionBar {
-    /// Coloca la barra encima de la selección (o debajo si no cabe).
-    /// `sel` = caja de la selección en pantalla; `area` = ancho y alto útiles.
+    /// Places the action bar above the selection (or below if it doesn't fit).
     pub fn layout(text: &Text, sel: (f64, f64, f64, f64), area: (i32, i32), scale: f32) -> ActionBar {
-        Self::layout_items(text, &TEXT_ACTIONS, sel, area, scale)
+        let items = text_actions();
+        Self::layout_items(text, &items, sel, area, scale)
     }
 
     /// Igual, con los botones que se quieran.
@@ -1020,7 +1049,15 @@ pub fn draw_inline_editor(
     value: &str,
     scale: f32,
 ) -> EditorBox {
-    draw_inline_editor_at(cv, text, sel, value, value.len(), None, "Intro: aplicar · Esc: cancelar", scale)
+    let hint = crate::i18n::pick(
+        "Enter: apply · Esc: cancel",
+        "Intro: aplicar · Esc: cancelar",
+        "Eingabe: übernehmen · Esc: abbrechen",
+        "Entrée : appliquer · Échap : annuler",
+        "Enter: aplicar · Esc: cancelar",
+        "Invio: applica · Esc: annulla",
+    );
+    draw_inline_editor_at(cv, text, sel, value, value.len(), None, hint, scale)
 }
 
 /// Igual, con una ayuda propia debajo (cursor al final).
@@ -1210,61 +1247,65 @@ pub enum Tool {
     MeasureList,
     Search,
     Layers,
+    Settings,
 }
 
 impl Tool {
     fn tip(self) -> &'static str {
+        use crate::i18n::pick;
         #[cfg(target_os = "macos")]
         return match self {
-            Tool::Thumbs => "Miniaturas de las páginas",
-            Tool::Open => "Abrir… (Cmd+O)",
-            Tool::Save => "Guardar (Cmd+S) · Guardar como: Cmd+Mayús+S",
-            Tool::Undo => "Deshacer (Cmd+Z)",
-            Tool::PrevPage => "Página anterior (RePág)",
-            Tool::PageField => "Ir a una página: escribe el número y pulsa Intro",
-            Tool::NextPage => "Página siguiente (AvPág)",
-            Tool::ZoomOut => "Alejar (Cmd + −)",
-            Tool::ZoomIn => "Acercar (Cmd + +)",
-            Tool::FitPage => "Página entera (Cmd+0)",
-            Tool::FitWidth => "Ancho de página (Cmd+2)",
-            Tool::AddText => "Escribir texto en la página",
-            Tool::Sign => "Firmar",
-            Tool::Note => "Nota adhesiva: clic en la página y escribe",
-            Tool::Pen => "Dibujar a mano alzada (Esc para terminar)",
-            Tool::Rect => "Rectángulo: arrastra sobre la página",
-            Tool::Ellipse => "Elipse: arrastra sobre la página",
-            Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
-            Tool::Cover => "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF",
-            Tool::Measure => "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala",
-            Tool::Search => "Buscar (Cmd+F)",
-            Tool::MeasureList => "Lista de medidas: grupos, totales y exportar a Excel (M)",
-            Tool::Layers => "Capas (L)",
+            Tool::Thumbs => pick("Page thumbnails", "Miniaturas de las páginas", "Seitenminiaturen", "Miniatures des pages", "Miniaturas das páginas", "Miniature delle pagine"),
+            Tool::Open => pick("Open… (Cmd+O)", "Abrir… (Cmd+O)", "Öffnen… (Cmd+O)", "Ouvrir… (Cmd+O)", "Abrir… (Cmd+O)", "Apri… (Cmd+O)"),
+            Tool::Save => pick("Save (Cmd+S) · Save As: Cmd+Shift+S", "Guardar (Cmd+S) · Guardar como: Cmd+Mayús+S", "Speichern (Cmd+S) · Speichern unter: Cmd+Umschalt+S", "Enregistrer (Cmd+S) · Enregistrer sous : Cmd+Maj+S", "Salvar (Cmd+S) · Salvar como: Cmd+Shift+S", "Salva (Cmd+S) · Salva con nome: Cmd+Maiusc+S"),
+            Tool::Undo => pick("Undo (Cmd+Z)", "Deshacer (Cmd+Z)", "Rückgängig (Cmd+Z)", "Annuler (Cmd+Z)", "Desfazer (Cmd+Z)", "Annulla (Cmd+Z)"),
+            Tool::PrevPage => pick("Previous page (Page Up)", "Página anterior (RePág)", "Vorherige Seite (Bild↑)", "Page précédente (Pg. préc.)", "Página anterior (Page Up)", "Pagina precedente (Pag↑)"),
+            Tool::PageField => pick("Go to page: type number and press Enter", "Ir a una página: escribe el número y pulsa Intro", "Zur Seite gehen: Nummer eingeben und Eingabe drücken", "Aller à la page : saisir le numéro puis Entrée", "Ir para página: digite o número e pressione Enter", "Vai a pagina: digita il numero e premi Invio"),
+            Tool::NextPage => pick("Next page (Page Down)", "Página siguiente (AvPág)", "Nächste Seite (Bild↓)", "Page suivante (Pg. suiv.)", "Próxima página (Page Down)", "Pagina successiva (Pag↓)"),
+            Tool::ZoomOut => pick("Zoom out (Cmd + −)", "Alejar (Cmd + −)", "Verkleinern (Cmd + −)", "Zoom arrière (Cmd + −)", "Diminuir zoom (Cmd + −)", "Riduci zoom (Cmd + −)"),
+            Tool::ZoomIn => pick("Zoom in (Cmd + +)", "Acercar (Cmd + +)", "Vergrößern (Cmd + +)", "Zoom avant (Cmd + +)", "Aumentar zoom (Cmd + +)", "Aumenta zoom (Cmd + +)"),
+            Tool::FitPage => pick("Fit page (Cmd+0)", "Página entera (Cmd+0)", "Ganze Seite (Cmd+0)", "Page entière (Cmd+0)", "Ajustar à página (Cmd+0)", "Adatta alla pagina (Cmd+0)"),
+            Tool::FitWidth => pick("Fit width (Cmd+2)", "Ancho de página (Cmd+2)", "Seitenbreite (Cmd+2)", "Largeur de page (Cmd+2)", "Ajustar à largura (Cmd+2)", "Adatta larghezza (Cmd+2)"),
+            Tool::AddText => pick("Add text on page", "Escribir texto en la página", "Text auf der Seite einfügen", "Ajouter du texte sur la page", "Adicionar texto na página", "Aggiungi testo sulla pagina"),
+            Tool::Sign => pick("Sign", "Firmar", "Unterschreiben", "Signer", "Assinar", "Firma"),
+            Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
+            Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
+            Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
+            Tool::Ellipse => pick("Ellipse: drag on page", "Elipse: arrastra sobre la página", "Ellipse: auf der Seite ziehen", "Ellipse : glisser sur la page", "Elipse: arraste sobre a página", "Ellisse: trascina sulla pagina"),
+            Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
+            Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
+            Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Search => pick("Search (Cmd+F)", "Buscar (Cmd+F)", "Suchen (Cmd+F)", "Rechercher (Cmd+F)", "Pesquisar (Cmd+F)", "Cerca (Cmd+F)"),
+            Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
+            Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
+            Tool::Settings => pick("Settings & Language", "Ajustes e idioma", "Einstellungen & Sprache", "Paramètres et langue", "Configurações e idioma", "Impostazioni e lingua"),
         };
         #[cfg(not(target_os = "macos"))]
         match self {
-            Tool::Thumbs => "Miniaturas de las páginas",
-            Tool::Open => "Abrir… (Ctrl+O)",
-            Tool::Save => "Guardar (Ctrl+S) · Guardar como: Ctrl+Mayús+S",
-            Tool::Undo => "Deshacer (Ctrl+Z)",
-            Tool::PrevPage => "Página anterior (RePág)",
-            Tool::PageField => "Ir a una página: escribe el número y pulsa Intro",
-            Tool::NextPage => "Página siguiente (AvPág)",
-            Tool::ZoomOut => "Alejar (Ctrl + −)",
-            Tool::ZoomIn => "Acercar (Ctrl + +)",
-            Tool::FitPage => "Página entera (Ctrl+0)",
-            Tool::FitWidth => "Ancho de página (Ctrl+2)",
-            Tool::AddText => "Escribir texto en la página",
-            Tool::Sign => "Firmar",
-            Tool::Note => "Nota adhesiva: clic en la página y escribe",
-            Tool::Pen => "Dibujar a mano alzada (Esc para terminar)",
-            Tool::Rect => "Rectángulo: arrastra sobre la página",
-            Tool::Ellipse => "Elipse: arrastra sobre la página",
-            Tool::Arrow => "Flecha: arrastra desde el origen hasta la punta",
-            Tool::Cover => "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF",
-            Tool::Measure => "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala",
-            Tool::Search => "Buscar (Ctrl+F)",
-            Tool::MeasureList => "Lista de medidas: grupos, totales y exportar a Excel (M)",
-            Tool::Layers => "Capas (L)",
+            Tool::Thumbs => pick("Page thumbnails", "Miniaturas de las páginas", "Seitenminiaturen", "Miniatures des pages", "Miniaturas das páginas", "Miniature delle pagine"),
+            Tool::Open => pick("Open… (Ctrl+O)", "Abrir… (Ctrl+O)", "Öffnen… (Strg+O)", "Ouvrir… (Ctrl+O)", "Abrir… (Ctrl+O)", "Apri… (Ctrl+O)"),
+            Tool::Save => pick("Save (Ctrl+S) · Save As: Ctrl+Shift+S", "Guardar (Ctrl+S) · Guardar como: Ctrl+Mayús+S", "Speichern (Strg+S) · Speichern unter: Strg+Umschalt+S", "Enregistrer (Ctrl+S) · Enregistrer sous : Ctrl+Maj+S", "Salvar (Ctrl+S) · Salvar como: Ctrl+Shift+S", "Salva (Ctrl+S) · Salva con nome: Ctrl+Maiusc+S"),
+            Tool::Undo => pick("Undo (Ctrl+Z)", "Deshacer (Ctrl+Z)", "Rückgängig (Strg+Z)", "Annuler (Ctrl+Z)", "Desfazer (Ctrl+Z)", "Annulla (Ctrl+Z)"),
+            Tool::PrevPage => pick("Previous page (Page Up)", "Página anterior (RePág)", "Vorherige Seite (Bild↑)", "Page précédente (Pg. préc.)", "Página anterior (Page Up)", "Pagina precedente (Pag↑)"),
+            Tool::PageField => pick("Go to page: type number and press Enter", "Ir a una página: escribe el número y pulsa Intro", "Zur Seite gehen: Nummer eingeben und Eingabe drücken", "Aller à la page : saisir le numéro puis Entrée", "Ir para página: digite o número e pressione Enter", "Vai a pagina: digita il numero e premi Invio"),
+            Tool::NextPage => pick("Next page (Page Down)", "Página siguiente (AvPág)", "Nächste Seite (Bild↓)", "Page suivante (Pg. suiv.)", "Próxima página (Page Down)", "Pagina successiva (Pag↓)"),
+            Tool::ZoomOut => pick("Zoom out (Ctrl + −)", "Alejar (Ctrl + −)", "Verkleinern (Strg + −)", "Zoom arrière (Ctrl + −)", "Diminuir zoom (Ctrl + −)", "Riduci zoom (Ctrl + −)"),
+            Tool::ZoomIn => pick("Zoom in (Ctrl + +)", "Acercar (Ctrl + +)", "Vergrößern (Strg + +)", "Zoom avant (Ctrl + +)", "Aumentar zoom (Ctrl + +)", "Aumenta zoom (Ctrl + +)"),
+            Tool::FitPage => pick("Fit page (Ctrl+0)", "Página entera (Ctrl+0)", "Ganze Seite (Strg+0)", "Page entière (Ctrl+0)", "Ajustar à página (Ctrl+0)", "Adatta alla pagina (Ctrl+0)"),
+            Tool::FitWidth => pick("Fit width (Ctrl+2)", "Ancho de página (Ctrl+2)", "Seitenbreite (Strg+2)", "Largeur de page (Ctrl+2)", "Ajustar à largura (Ctrl+2)", "Adatta larghezza (Ctrl+2)"),
+            Tool::AddText => pick("Add text on page", "Escribir texto en la página", "Text auf der Seite einfügen", "Ajouter du texte sur la page", "Adicionar texto na página", "Aggiungi testo sulla pagina"),
+            Tool::Sign => pick("Sign", "Firmar", "Unterschreiben", "Signer", "Assinar", "Firma"),
+            Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
+            Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
+            Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
+            Tool::Ellipse => pick("Ellipse: drag on page", "Elipse: arrastra sobre la página", "Ellipse: auf der Seite ziehen", "Ellipse : glisser sur la page", "Elipse: arraste sobre a página", "Ellisse: trascina sulla pagina"),
+            Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
+            Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
+            Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Search => pick("Search (Ctrl+F)", "Buscar (Ctrl+F)", "Suchen (Strg+F)", "Rechercher (Ctrl+F)", "Pesquisar (Ctrl+F)", "Cerca (Ctrl+F)"),
+            Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
+            Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
+            Tool::Settings => pick("Settings & Language", "Ajustes e idioma", "Einstellungen & Sprache", "Paramètres et langue", "Configurações e idioma", "Impostazioni e lingua"),
         }
     }
 }
@@ -1534,6 +1575,22 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
                 cv.fill((cx - s * 0.45) as i32, (y - t / 2.0) as i32, (cx + s) as i32, (y + t / 2.0).ceil() as i32, c);
             }
         }
+        Tool::Settings => {
+            // Crisp gear icon: antialiased ring + 8 radial teeth.
+            cv.poly(&arc_band(cx, cy, s * 0.54, t * 1.15, 0.0, std::f32::consts::TAU), c);
+            let r_in = s * 0.62;
+            let r_out = s * 0.96;
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (ca, sa) = (a.cos(), a.sin());
+                draw_stroke(
+                    cv,
+                    &[(cx + ca * r_in, cy + sa * r_in), (cx + ca * r_out, cy + sa * r_out)],
+                    t * 1.25,
+                    c,
+                );
+            }
+        }
         Tool::PageField => {}
     }
 }
@@ -1679,8 +1736,10 @@ pub fn draw_toolbar(
     // Medir con su desplegable (▾).
     push(&mut x, Tool::Measure, d, bw + (10.0 * scale) as i32);
     push(&mut x, Tool::MeasureList, d, bw);
-    // A la derecha: buscar y capas.
+    // Right side: search, layers, and settings.
     let mut rx = w - (6.0 * scale) as i32 - bw;
+    items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
+    rx -= bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
     rx -= bw;
     items.push((Tool::Search, (rx, y0, rx + bw, y0 + bh), d));
@@ -1827,12 +1886,13 @@ pub enum ThumbAction {
 
 impl ThumbAction {
     fn tip(self) -> &'static str {
+        use crate::i18n::pick;
         match self {
-            ThumbAction::RotateLeft => "Girar a la izquierda",
-            ThumbAction::RotateRight => "Girar a la derecha",
-            ThumbAction::Delete => "Borrar páginas (Supr)",
-            ThumbAction::Insert => "Insertar otro PDF detrás",
-            ThumbAction::Extract => "Extraer a un PDF nuevo",
+            ThumbAction::RotateLeft => pick("Rotate left", "Girar a la izquierda", "Nach links drehen", "Pivoter à gauche", "Girar à esquerda", "Ruota a sinistra"),
+            ThumbAction::RotateRight => pick("Rotate right", "Girar a la derecha", "Nach rechts drehen", "Pivoter à droite", "Girar à direita", "Ruota a destra"),
+            ThumbAction::Delete => pick("Delete pages (Del)", "Borrar páginas (Supr)", "Seiten löschen (Entf)", "Supprimer les pages (Suppr)", "Excluir páginas (Del)", "Elimina pagine (Canc)"),
+            ThumbAction::Insert => pick("Insert another PDF after", "Insertar otro PDF detrás", "Weiteres PDF dahinter einfügen", "Insérer un autre PDF après", "Inserir outro PDF depois", "Inserisci un altro PDF dopo"),
+            ThumbAction::Extract => pick("Extract to a new PDF", "Extraer a un PDF nuevo", "In neues PDF extrahieren", "Extraire vers un nouveau PDF", "Extrair para um novo PDF", "Estrai in un nuovo PDF"),
         }
     }
 }

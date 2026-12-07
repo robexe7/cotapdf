@@ -147,6 +147,7 @@ enum Button {
     Import,
     NewFolder,
     FolderUp,
+    Lang,
     Tool(Ink),
     Color(usize),
     ColorPicker,
@@ -234,9 +235,10 @@ enum Popover {
         path: PathBuf,
         targets: Vec<(String, PathBuf)>,
     },
+    Lang,
 }
 
-/// Acción dentro de un panel flotante.
+/// Action inside a floating popover.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PopHit {
     PresetColor(u32),
@@ -250,6 +252,7 @@ enum PopHit {
     RotatePage,
     DeletePage,
     MoveTarget(usize),
+    SetLang(visor_core::i18n::Lang),
     Close,
 }
 
@@ -991,6 +994,9 @@ impl Screen {
         self.text_size_idx = p.text_size_idx;
         self.straight_highlight = p.straight_highlight;
         self.dock = p.dock;
+        if let Some(lang) = p.lang {
+            visor_core::i18n::set_in_memory(lang);
+        }
         self.saved_pages = prefs::load_pages(&dir);
         self.library = Some(dir);
         self.refresh_library();
@@ -1014,6 +1020,7 @@ impl Screen {
             text_size_idx: self.text_size_idx,
             straight_highlight: self.straight_highlight,
             dock: self.dock,
+            lang: Some(visor_core::i18n::current()),
         };
         prefs::save_prefs(dir, &p);
     }
@@ -2169,9 +2176,9 @@ impl Screen {
         let Some(t) = self.text.as_mut() else { return };
         let sz = 13.0 * s;
         let items: [(LassoAction, &str, u32); 3] = [
-            (LassoAction::Copy, "Copiar", TEXT_PRIMARY),
-            (LassoAction::Duplicate, "Duplicar", TEXT_PRIMARY),
-            (LassoAction::Delete, "Borrar", 0xF87171),
+            (LassoAction::Copy, visor_core::i18n::pick("Copy", "Copiar", "Kopieren", "Copier", "Copiar", "Copia"), TEXT_PRIMARY),
+            (LassoAction::Duplicate, visor_core::i18n::pick("Duplicate", "Duplicar", "Duplizieren", "Dupliquer", "Duplicar", "Duplica"), TEXT_PRIMARY),
+            (LassoAction::Delete, visor_core::i18n::pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina"), 0xF87171),
         ];
         let pad_x = 12.0 * s;
         let gap = 4.0 * s;
@@ -2225,7 +2232,14 @@ impl Screen {
         let page = v.current_page() + 1;
         let Some(t) = self.text.as_mut() else { return };
         let s = self.scale as f32;
-        let label = format!("Pág. {page} de {pages}");
+        let label = match visor_core::i18n::current() {
+            visor_core::i18n::Lang::En => format!("Page {page} of {pages}"),
+            visor_core::i18n::Lang::Es => format!("Pág. {page} de {pages}"),
+            visor_core::i18n::Lang::De => format!("Seite {page} von {pages}"),
+            visor_core::i18n::Lang::Fr => format!("Page {page} sur {pages}"),
+            visor_core::i18n::Lang::Pt => format!("Pág. {page} de {pages}"),
+            visor_core::i18n::Lang::It => format!("Pag. {page} di {pages}"),
+        };
         let sz = 13.5 * s;
         let tw = t.width(&label, sz);
         let pw = tw + 26.0 * s;
@@ -2405,7 +2419,8 @@ impl Screen {
         cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, list_y as i32, SIDEBAR_BG);
         cv.fill(0, (list_y - (1.0 * s).max(1.0)) as i32, sw as i32, list_y as i32, DIVIDER);
         if let Some(b) = self.bold.as_mut() {
-            let title = format!("Páginas ({n})");
+            let pages_lbl = visor_core::i18n::pick("Pages", "Páginas", "Seiten", "Pages", "Páginas", "Pagine");
+            let title = format!("{pages_lbl} ({n})");
             let sz = 13.5 * s;
             b.draw(&mut cv, 14.0 * s, header_y + hh * 0.5 + sz * 0.35, &title, sz, TEXT_PRIMARY);
         }
@@ -2431,10 +2446,12 @@ impl Screen {
         stroke_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, 200);
         if let Some(t) = self.text.as_mut() {
             let asz = 11.5 * s;
-            let l1 = t.fit("+ Blanca", asz, abw - 8.0 * s);
+            let blank_lbl = visor_core::i18n::pick("+ Blank", "+ Blanca", "+ Leer", "+ Vierge", "+ Em branco", "+ Vuota");
+            let dup_lbl = visor_core::i18n::pick("Duplicate", "Duplicar", "Duplizieren", "Dupliquer", "Duplicar", "Duplica");
+            let l1 = t.fit(blank_lbl, asz, abw - 8.0 * s);
             let w1 = t.width(&l1, asz);
             t.draw(&mut cv, ax0 + (abw - w1) * 0.5, aby + abh * 0.5 + asz * 0.35, &l1, asz, TEXT_PRIMARY);
-            let l2 = t.fit("Duplicar", asz, abw - 8.0 * s);
+            let l2 = t.fit(dup_lbl, asz, abw - 8.0 * s);
             let w2 = t.width(&l2, asz);
             t.draw(&mut cv, ax1 + (abw - w2) * 0.5, aby + abh * 0.5 + asz * 0.35, &l2, asz, TEXT_PRIMARY);
         }
@@ -2536,20 +2553,25 @@ impl Screen {
         let rh = self.row_height() as f32;
         let (Some(t), Some(b)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
         if self.entries.is_empty() {
+            use visor_core::i18n::pick;
             let cx = w as f32 / 2.0;
             let y = h as f32 * 0.42;
-            let title = if in_sub { "Esta carpeta está vacía" } else { "Tu biblioteca está vacía" };
+            let title = if in_sub {
+                pick("This folder is empty", "Esta carpeta está vacía", "Dieser Ordner ist leer", "Ce dossier est vide", "Esta pasta está vazia", "Questa cartella è vuota")
+            } else {
+                pick("Your library is empty", "Tu biblioteca está vacía", "Deine Bibliothek ist leer", "Votre bibliothèque est vide", "Sua biblioteca está vazia", "La tua libreria è vuota")
+            };
             let tw = b.width(title, 22.0 * s);
             b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT_PRIMARY);
             let lines = if in_sub {
                 [
-                    "Pulsa «+ Importar» para traer PDFs directamente a esta carpeta.",
-                    "También puedes crear subcarpetas o mover PDFs aquí desde la biblioteca.",
+                    pick("Tap \"+ Import\" to add PDFs directly into this folder.", "Pulsa «+ Importar» para traer PDFs directamente a esta carpeta.", "Tippe auf „+ Importieren“, um PDFs direkt in diesen Ordner zu laden.", "Appuyez sur « + Importer » pour ajouter des PDF dans ce dossier.", "Toque em \"+ Importar\" para adicionar PDFs diretamente nesta pasta.", "Tocca \"+ Importa\" per aggiungere PDF in questa cartella."),
+                    pick("You can also create subfolders or move PDFs here from the library.", "También puedes crear subcarpetas o mover PDFs aquí desde la biblioteca.", "Du kannst auch Unterordner erstellen oder PDFs hierher verschieben.", "Vous pouvez aussi créer des sous-dossiers ou déplacer des PDF ici.", "Você também pode criar subpastas ou mover PDFs da biblioteca para cá.", "Puoi anche creare sottocartelle o spostare PDF qui dalla libreria."),
                 ]
             } else {
                 [
-                    "Pulsa «+ Importar» para traer PDFs o «+ Carpeta» para organizarlos.",
-                    "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».",
+                    pick("Tap \"+ Import\" to add PDFs or \"+ Folder\" to organize them.", "Pulsa «+ Importar» para traer PDFs o «+ Carpeta» para organizarlos.", "Tippe auf „+ Importieren“ für PDFs oder „+ Ordner“ zum Sortieren.", "Appuyez sur « + Importer » ou « + Dossier » pour organiser vos PDF.", "Toque em \"+ Importar\" para trazer PDFs ou \"+ Pasta\" para organizá-los.", "Tocca \"+ Importa\" per aggiungere PDF o \"+ Cartella\" per organizzarli."),
+                    pick("You can also open any PDF from another app via \"Open with\" or \"Share\".", "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».", "Du kannst PDFs auch aus anderen Apps über „Öffnen mit“ oder „Teilen“ öffnen.", "Vous pouvez aussi ouvrir un PDF depuis une autre app via « Ouvrir avec ».", "Você também pode abrir um PDF de outro app com \"Abrir com\" ou \"Compartilhar\".", "Puoi anche aprire un PDF da un'altra app con \"Apri con\" o \"Condividi\"."),
                 ]
             };
             for (k, l) in lines.iter().enumerate() {
@@ -2590,12 +2612,17 @@ impl Screen {
                 fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, ORANGE, 255);
             }
 
-            // Botón redondeado «Quitar» a la derecha.
+            // Rounded Remove / Delete button on the right.
+            use visor_core::i18n::{current as cur_lang, pick, Lang as UiLang};
             let confirming = self.confirm == Some(i);
             let label = if confirming {
-                if e.is_dir { "¿Borrar?" } else { "¿Quitar?" }
+                if e.is_dir {
+                    pick("Delete?", "¿Borrar?", "Löschen?", "Supprimer ?", "Excluir?", "Elimina?")
+                } else {
+                    pick("Remove?", "¿Quitar?", "Entfernen?", "Retirer ?", "Remover?", "Rimuovi?")
+                }
             } else {
-                "Quitar"
+                pick("Remove", "Quitar", "Entfernen", "Retirer", "Remover", "Rimuovi")
             };
             let size = 13.5 * s;
             let qw = t.width(label, size) + 24.0 * s;
@@ -2613,10 +2640,10 @@ impl Screen {
                 if confirming { 0xFFFFFF } else { TEXT_SECONDARY },
             );
 
-            // Botón «Mover» en tarjetas de PDF (a la izquierda de «Quitar»).
+            // "Move" button on PDF cards (left of Remove).
             let mut left_edge = qx0;
             let move_rect = if !e.is_dir {
-                let ml = "Mover";
+                let ml = pick("Move", "Mover", "Verschieben", "Déplacer", "Mover", "Sposta");
                 let mw = t.width(ml, size) + 24.0 * s;
                 let mx1 = qx0 - 8.0 * s;
                 let mx0 = mx1 - mw;
@@ -2628,23 +2655,28 @@ impl Screen {
                 None
             };
 
-            // Nombre y metadatos.
+            // Name & metadata.
             let tx = ix + iw + 16.0 * s;
             let max_tw = (left_edge - tx - 14.0 * s).max(40.0 * s);
             let name = b.fit(&e.name, 16.5 * s, max_tw);
             b.draw(&mut cv, tx, y0 + card_h * 0.43, &name, 16.5 * s, TEXT_PRIMARY);
             let info = if e.is_dir {
-                match e.item_count {
-                    0 => "Carpeta vacía".to_string(),
-                    1 => "1 elemento".to_string(),
-                    n => format!("{n} elementos"),
+                match (cur_lang(), e.item_count) {
+                    (_, 0) => pick("Empty folder", "Carpeta vacía", "Leerer Ordner", "Dossier vide", "Pasta vazia", "Cartella vuota").to_string(),
+                    (_, 1) => pick("1 item", "1 elemento", "1 Element", "1 élément", "1 item", "1 elemento").to_string(),
+                    (UiLang::En, n) => format!("{n} items"),
+                    (UiLang::Es, n) => format!("{n} elementos"),
+                    (UiLang::De, n) => format!("{n} Elemente"),
+                    (UiLang::Fr, n) => format!("{n} éléments"),
+                    (UiLang::Pt, n) => format!("{n} itens"),
+                    (UiLang::It, n) => format!("{n} elementi"),
                 }
             } else {
                 let d = days(e.modified);
                 let when = if d == today {
-                    "hoy".to_string()
+                    pick("today", "hoy", "heute", "aujourd'hui", "hoje", "oggi").to_string()
                 } else if d + 1 == today {
-                    "ayer".to_string()
+                    pick("yesterday", "ayer", "gestern", "hier", "ontem", "ieri").to_string()
                 } else {
                     let (yy, mm, dd) = civil(d);
                     format!("{dd}/{mm}/{yy}")
@@ -2991,14 +3023,15 @@ impl Screen {
                 }
             }
             None => {
-                // === CABECERA DE LA BIBLIOTECA ===
+                // === LIBRARY HEADER ===
+                use visor_core::i18n::pick;
                 let bh = 36.0 * s;
                 let y0 = top_off + (top_h - bh) * 0.5;
                 let cy = top_off + top_h * 0.5;
                 let mut rx = wf - pad;
                 if has_library {
                     let sz = 14.0 * s;
-                    let label = "+ Importar";
+                    let label = pick("+ Import", "+ Importar", "+ Importieren", "+ Importer", "+ Importar", "+ Importa");
                     let lw = bold.width(label, sz);
                     let bw = lw + 26.0 * s;
                     rx -= bw;
@@ -3007,7 +3040,7 @@ impl Screen {
                     self.buttons.push((Button::Import, [rx as f64, y0 as f64, (rx + bw) as f64, (y0 + bh) as f64]));
                     rx -= 8.0 * s;
 
-                    let flabel = "+ Carpeta";
+                    let flabel = pick("+ Folder", "+ Carpeta", "+ Ordner", "+ Dossier", "+ Pasta", "+ Cartella");
                     let flw = bold.width(flabel, sz);
                     let fbw = flw + 24.0 * s;
                     rx -= fbw;
@@ -3015,6 +3048,18 @@ impl Screen {
                     stroke_rrect(&mut cv, rx, y0, fbw, bh, bh * 0.5, (1.0 * s).max(1.0), BORDER, 200);
                     bold.draw(&mut cv, rx + 12.0 * s, cy + sz * 0.35, flabel, sz, TEXT_PRIMARY);
                     self.buttons.push((Button::NewFolder, [rx as f64, y0 as f64, (rx + fbw) as f64, (y0 + bh) as f64]));
+                    rx -= 8.0 * s;
+
+                    // Compact language pill (EN / ES / DE / FR / PT / IT).
+                    let lang_code = visor_core::i18n::current().code().to_ascii_uppercase();
+                    let lsz = 12.5 * s;
+                    let lcw = bold.width(&lang_code, lsz);
+                    let lbw = (lcw + 20.0 * s).max(40.0 * s);
+                    rx -= lbw;
+                    fill_rrect(&mut cv, rx, y0, lbw, bh, bh * 0.5, SURFACE_ALT, 255);
+                    stroke_rrect(&mut cv, rx, y0, lbw, bh, bh * 0.5, (1.0 * s).max(1.0), BORDER, 200);
+                    bold.draw(&mut cv, rx + (lbw - lcw) * 0.5, cy + lsz * 0.35, &lang_code, lsz, TEXT_SECONDARY);
+                    self.buttons.push((Button::Lang, [rx as f64, y0 as f64, (rx + lbw) as f64, (y0 + bh) as f64]));
                     rx -= 12.0 * s;
                 }
                 let tsz = 17.5 * s;
@@ -3034,7 +3079,7 @@ impl Screen {
                 } else if in_sub {
                     crumb.clone()
                 } else {
-                    "Biblioteca".to_string()
+                    pick("Library", "Biblioteca", "Bibliothek", "Bibliothèque", "Biblioteca", "Libreria").to_string()
                 };
                 let max_tw = (rx - lx).max(60.0 * s);
                 let title = bold.fit(&title_raw, tsz, max_tw);
@@ -3203,7 +3248,7 @@ impl Screen {
         let ssz = 12.0 * s;
         let slw = t.width(&size_label, ssz);
         let has_clip = self.lasso_clip.is_some();
-        let paste_label = "Pegar";
+        let paste_label = visor_core::i18n::pick("Paste", "Pegar", "Einfügen", "Coller", "Colar", "Incolla");
         let plw = t.width(paste_label, ssz);
 
         let horiz = self.dock.is_horizontal();
@@ -3565,9 +3610,9 @@ impl Screen {
                 // Título + botón cerrar.
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Highlighter => "Color de subrayador",
-                    Ink::Text => "Color del texto",
-                    _ => "Color de bolígrafo",
+                    Ink::Highlighter => visor_core::i18n::pick("Highlighter color", "Color de subrayador", "Markerfarbe", "Couleur du surligneur", "Cor do marca-texto", "Colore evidenziatore"),
+                    Ink::Text => visor_core::i18n::pick("Text color", "Color del texto", "Textfarbe", "Couleur du texte", "Cor do texto", "Colore testo"),
+                    _ => visor_core::i18n::pick("Pen color", "Color de bolígrafo", "Stiftfarbe", "Couleur du stylo", "Cor da caneta", "Colore penna"),
                 };
                 bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
                 let cs = 24.0 * s;
@@ -3695,10 +3740,10 @@ impl Screen {
 
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Pen | Ink::Lasso => "Grosor del bolígrafo",
-                    Ink::Highlighter => "Grosor del subrayador",
-                    Ink::Text => "Tamaño del texto",
-                    Ink::Eraser => "Grosor del borrador",
+                    Ink::Pen | Ink::Lasso => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
+                    Ink::Highlighter => visor_core::i18n::pick("Highlighter width", "Grosor del subrayador", "Markerbreite", "Épaisseur du surligneur", "Espessura do marca-texto", "Spessore evidenziatore"),
+                    Ink::Text => visor_core::i18n::pick("Text size", "Tamaño del texto", "Textgröße", "Taille du texte", "Tamanho do texto", "Dimensione testo"),
+                    Ink::Eraser => visor_core::i18n::pick("Eraser size", "Grosor del borrador", "Radierergröße", "Taille de la gomme", "Tamanho da borracha", "Dimensione gomma"),
                 };
                 bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
                 let unit = if ink == Ink::Text { "pt" } else { "px" };
@@ -3752,9 +3797,17 @@ impl Screen {
                 let gap = 8.0 * s;
                 let bw = (inner_w - 2.0 * gap) / 3.0;
                 let names = if ink == Ink::Text {
-                    ["Chico", "Medio", "Grande"]
+                    [
+                        visor_core::i18n::pick("Small", "Chico", "Klein", "Petit", "Pequeno", "Piccolo"),
+                        visor_core::i18n::pick("Medium", "Medio", "Mittel", "Moyen", "Médio", "Medio"),
+                        visor_core::i18n::pick("Large", "Grande", "Groß", "Grand", "Grande", "Grande"),
+                    ]
                 } else {
-                    ["Fino", "Medio", "Grueso"]
+                    [
+                        visor_core::i18n::pick("Fine", "Fino", "Fein", "Fin", "Fino", "Fine"),
+                        visor_core::i18n::pick("Medium", "Medio", "Mittel", "Moyen", "Médio", "Medio"),
+                        visor_core::i18n::pick("Thick", "Grueso", "Dick", "Épais", "Grosso", "Spesso"),
+                    ]
                 };
                 for k in 0..3 {
                     let bx = sx + k as f32 * (bw + gap);
@@ -3774,8 +3827,13 @@ impl Screen {
                     let row_h = 34.0 * s;
                     fill_rrect(&mut cv, sx, y, inner_w, row_h, 9.0 * s, SURFACE_ALT, 210);
                     let lsz = 13.0 * s;
-                    t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + lsz * 0.35, "Subrayado recto", lsz, TEXT_PRIMARY);
-                    let pill_txt = if straight_hl { "Activado" } else { "Libre" };
+                    let straight_lbl = visor_core::i18n::pick("Straight highlight", "Subrayado recto", "Gerades Markieren", "Surlignage droit", "Realce reto", "Evidenziazione dritta");
+                    t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + lsz * 0.35, straight_lbl, lsz, TEXT_PRIMARY);
+                    let pill_txt = if straight_hl {
+                        visor_core::i18n::pick("On", "Activado", "Ein", "Activé", "Ativado", "Attivo")
+                    } else {
+                        visor_core::i18n::pick("Free", "Libre", "Frei", "Libre", "Livre", "Libero")
+                    };
                     let psz = 12.0 * s;
                     let plw = bold.width(pill_txt, psz);
                     let p_w = (plw + 22.0 * s).max(74.0 * s);
@@ -3823,7 +3881,8 @@ impl Screen {
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
-                bold.draw(&mut cv, px + pad, y + 16.0 * s, "Página", 14.5 * s, TEXT_PRIMARY);
+                let page_hdr = visor_core::i18n::pick("Page", "Página", "Seite", "Page", "Página", "Pagina");
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, page_hdr, 14.5 * s, TEXT_PRIMARY);
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
                 fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
@@ -3831,11 +3890,18 @@ impl Screen {
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 24.0 * s;
 
-                let ctx = format!("Página {cur_page} de {total_pages}");
+                let ctx = match visor_core::i18n::current() {
+                    visor_core::i18n::Lang::En => format!("Page {cur_page} of {total_pages}"),
+                    visor_core::i18n::Lang::Es => format!("Página {cur_page} de {total_pages}"),
+                    visor_core::i18n::Lang::De => format!("Seite {cur_page} von {total_pages}"),
+                    visor_core::i18n::Lang::Fr => format!("Page {cur_page} sur {total_pages}"),
+                    visor_core::i18n::Lang::Pt => format!("Página {cur_page} de {total_pages}"),
+                    visor_core::i18n::Lang::It => format!("Pagina {cur_page} di {total_pages}"),
+                };
                 t.draw(&mut cv, px + pad, y + 12.0 * s, &ctx, 11.8 * s, TEXT_SECONDARY);
                 y += 18.0 * s + 10.0 * s;
 
-                // Opción 1: Página en blanco.
+                // Option 1: Blank page.
                 let sx = px + pad;
                 fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
                 stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
@@ -3845,22 +3911,29 @@ impl Screen {
                 fill_rrect(&mut cv, bx, by, bs, bs, 9.0 * s, ACCENT_SOFT, 255);
                 icon_add_page(&mut cv, bx + bs * 0.5, by + bs * 0.5, s * 0.92, ACCENT);
                 let tx = bx + bs + 12.0 * s;
-                bold.draw(&mut cv, tx, y + 22.0 * s, "Página en blanco", 13.8 * s, TEXT_PRIMARY);
-                t.draw(&mut cv, tx, y + 40.0 * s, "Hoja nueva después de la actual", 11.5 * s, TEXT_SECONDARY);
+                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Blank page", "Página en blanco", "Leere Seite", "Page vierge", "Página em branco", "Pagina vuota"), 13.8 * s, TEXT_PRIMARY);
+                t.draw(&mut cv, tx, y + 40.0 * s, visor_core::i18n::pick("Insert new sheet after current", "Hoja nueva después de la actual", "Neue Seite nach aktueller einfügen", "Nouvelle page après l'actuelle", "Nova folha após a atual", "Nuovo foglio dopo quello attuale"), 11.5 * s, TEXT_SECONDARY);
                 self.popover_hits.push((
                     PopHit::InsertBlankPage,
                     [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
                 ));
                 y += row_h + gap;
 
-                // Opción 2: Duplicar página actual.
+                // Option 2: Duplicate current page.
                 fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
                 stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
                 let by2 = y + (row_h - bs) * 0.5;
                 fill_rrect(&mut cv, bx, by2, bs, bs, 9.0 * s, TOP_BAR_BG, 255);
                 icon_duplicate_page(&mut cv, bx + bs * 0.5, by2 + bs * 0.5, s * 0.95, TEXT_PRIMARY);
-                bold.draw(&mut cv, tx, y + 22.0 * s, "Duplicar página", 13.8 * s, TEXT_PRIMARY);
-                let dup_sub = format!("Copia la página {cur_page} tal cual está");
+                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Duplicate page", "Duplicar página", "Seite duplizieren", "Dupliquer la page", "Duplicar página", "Duplica pagina"), 13.8 * s, TEXT_PRIMARY);
+                let dup_sub = match visor_core::i18n::current() {
+                    visor_core::i18n::Lang::En => format!("Copies page {cur_page} as is"),
+                    visor_core::i18n::Lang::Es => format!("Copia la página {cur_page} tal cual está"),
+                    visor_core::i18n::Lang::De => format!("Kopiert Seite {cur_page} unverändert"),
+                    visor_core::i18n::Lang::Fr => format!("Copie la page {cur_page} telle quelle"),
+                    visor_core::i18n::Lang::Pt => format!("Copia a página {cur_page} como está"),
+                    visor_core::i18n::Lang::It => format!("Copia la pagina {cur_page} com'è"),
+                };
                 t.draw(&mut cv, tx, y + 40.0 * s, &dup_sub, 11.5 * s, TEXT_SECONDARY);
                 self.popover_hits.push((
                     PopHit::DuplicatePage,
@@ -3868,13 +3941,13 @@ impl Screen {
                 ));
                 y += row_h + gap;
 
-                // Fila 3: [↻ Girar 90°] y [🗑 Eliminar / ¿Eliminar?].
+                // Row 3: [↻ Rotate 90°] and [🗑 Delete / Delete?].
                 let half_w = (inner_w - gap) * 0.5;
                 let cy3 = y + row3_h * 0.5;
                 fill_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, SURFACE_ALT, 255);
                 stroke_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, (1.0 * s).max(1.0), BORDER, 180);
                 icon_rotate_cw(&mut cv, sx + 18.0 * s, cy3, s * 0.82, TEXT_PRIMARY);
-                t.draw(&mut cv, sx + 32.0 * s, cy3 + 4.5 * s, "Girar 90°", 12.6 * s, TEXT_PRIMARY);
+                t.draw(&mut cv, sx + 32.0 * s, cy3 + 4.5 * s, visor_core::i18n::pick("Rotate 90°", "Girar 90°", "Drehen 90°", "Pivoter 90°", "Girar 90°", "Ruota 90°"), 12.6 * s, TEXT_PRIMARY);
                 self.popover_hits.push((
                     PopHit::RotatePage,
                     [sx as f64, y as f64, (sx + half_w) as f64, (y + row3_h) as f64],
@@ -3911,7 +3984,11 @@ impl Screen {
                     TEXT_DISABLED
                 };
                 icon_trash(&mut cv, dx + 18.0 * s, cy3, s * 0.8, del_col);
-                let del_lbl = if confirm_del_page { "¿Eliminar?" } else { "Eliminar" };
+                let del_lbl = if confirm_del_page {
+                    visor_core::i18n::pick("Delete?", "¿Eliminar?", "Löschen?", "Supprimer ?", "Excluir?", "Elimina?")
+                } else {
+                    visor_core::i18n::pick("Delete", "Eliminar", "Löschen", "Supprimer", "Excluir", "Elimina")
+                };
                 t.draw(&mut cv, dx + 32.0 * s, cy3 + 4.5 * s, del_lbl, 12.6 * s, del_col);
                 self.popover_hits.push((
                     PopHit::DeletePage,
@@ -3936,7 +4013,8 @@ impl Screen {
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
-                bold.draw(&mut cv, px + pad, y + 17.0 * s, "Mover a carpeta", 15.0 * s, TEXT_PRIMARY);
+                let mv_hdr = visor_core::i18n::pick("Move to folder", "Mover a carpeta", "In Ordner verschieben", "Déplacer vers un dossier", "Mover para pasta", "Sposta in cartella");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, mv_hdr, 15.0 * s, TEXT_PRIMARY);
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
                 fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
@@ -3961,6 +4039,49 @@ impl Screen {
                     t.draw(&mut cv, sx + 42.0 * s, y + row_h * 0.5 + 13.8 * s * 0.36, &lbl, 13.8 * s, TEXT_PRIMARY);
                     self.popover_hits.push((
                         PopHit::MoveTarget(idx),
+                        [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                    ));
+                    y += row_h + gap;
+                }
+            }
+            Popover::Lang => {
+                let pw = (280.0 * s).min(wf - 24.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 42.0 * s;
+                let gap = 7.0 * s;
+                let n = visor_core::i18n::Lang::ALL.len();
+                let ph = pad + 26.0 * s + 10.0 * s + n as f32 * row_h + (n - 1) as f32 * gap + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
+                    .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = visor_core::i18n::pick("Language", "Idioma", "Sprache", "Langue", "Idioma", "Lingua");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY);
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 26.0 * s + 10.0 * s;
+
+                let cur = visor_core::i18n::current();
+                let sx = px + pad;
+                for &lang in &visor_core::i18n::Lang::ALL {
+                    let active = lang == cur;
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), if active { ACCENT } else { BORDER }, 210);
+                    bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lang.native_name(), 14.0 * s, TEXT_PRIMARY);
+                    let code = lang.code().to_ascii_uppercase();
+                    let cw = t.width(&code, 12.0 * s);
+                    t.draw(&mut cv, sx + inner_w - cw - 14.0 * s, y + row_h * 0.5 + 12.0 * s * 0.36, &code, 12.0 * s, if active { ACCENT } else { TEXT_SECONDARY });
+                    self.popover_hits.push((
+                        PopHit::SetLang(lang),
                         [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
                     ));
                     y += row_h + gap;
@@ -4153,6 +4274,11 @@ impl Screen {
                         }
                     }
                 }
+            }
+            PopHit::SetLang(lang) => {
+                visor_core::i18n::set_in_memory(lang);
+                self.persist_prefs();
+                self.popover = None;
             }
         }
     }
@@ -5190,6 +5316,15 @@ impl Screen {
         }
         if b == Button::FolderUp {
             self.leave_folder();
+            return None;
+        }
+        if b == Button::Lang {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::Lang)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::Lang);
+            }
             return None;
         }
         if b == Button::Back {

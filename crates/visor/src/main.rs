@@ -22,7 +22,7 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, ANNOT_ACTIONS, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, annot_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
@@ -105,8 +105,10 @@ struct App {
     field_edit: Option<(usize, usize, TextEdit)>,
     /// Desplegable abierto de un campo: (campo, menú).
     field_menu: Option<(usize, Menu)>,
-    /// Desplegable «Medir ▾» abierto.
+    /// Open "Measure" dropdown menu.
     measure_menu: Option<Menu>,
+    /// Open "Settings & Language" dropdown menu (anchored to full window).
+    settings_menu: Option<Menu>,
     /// Etiqueta de la escala al medir y su botón «Es correcta» (en la vista).
     badge_rect: Option<IRect>,
     badge_btn: Option<IRect>,
@@ -173,25 +175,69 @@ fn trust_color(t: Trust) -> u32 {
     }
 }
 
-/// Qué se le dice al usuario de cada fiabilidad.
+/// Returns a localized short reliability label for a scale trust level.
 fn trust_text(t: Trust) -> &'static str {
+    use visor_core::i18n::pick;
     match t {
-        Trust::Verified => "verificada",
-        Trust::Pdf => "del PDF",
-        Trust::Detected => "sin confirmar",
-        Trust::None => "calibra para medir en metros",
+        Trust::Verified => pick("verified", "verificada", "bestätigt", "vérifiée", "verificada", "verificata"),
+        Trust::Pdf => pick("from PDF", "del PDF", "aus PDF", "du PDF", "do PDF", "dal PDF"),
+        Trust::Detected => pick("unconfirmed", "sin confirmar", "unbestätigt", "non confirmée", "não confirmada", "non confermata"),
+        Trust::None => pick("calibrate for meters", "calibra para medir en metros", "für Meter kalibrieren", "calibrer pour les mètres", "calibre para metros", "calibra per i metri"),
     }
 }
 
 fn describe_scale(s: &Scale) -> String {
+    use visor_core::i18n::{current, Lang};
     match s.source {
-        ScaleSource::Pdf if s.ratio.is_empty() => "escala del PDF".into(),
-        ScaleSource::Pdf => format!("escala {} (del PDF)", s.ratio),
-        ScaleSource::Calibrated => format!("escala {} (calibrada)", s.ratio),
-        ScaleSource::Bar if s.ratio.is_empty() => format!("escala gráfica en {}", s.unit),
-        ScaleSource::Bar => format!("escala {} (escala gráfica del plano)", s.ratio),
-        ScaleSource::Text => format!("escala {} (rótulo del plano)", s.ratio),
-        ScaleSource::Paper => "sin escala: mide mm de papel (usa Calibrar)".into(),
+        ScaleSource::Pdf if s.ratio.is_empty() => visor_core::i18n::pick("PDF scale", "escala del PDF", "PDF-Maßstab", "échelle PDF", "escala do PDF", "scala PDF").into(),
+        ScaleSource::Pdf => match current() {
+            Lang::En => format!("scale {} (from PDF)", s.ratio),
+            Lang::Es => format!("escala {} (del PDF)", s.ratio),
+            Lang::De => format!("Maßstab {} (aus PDF)", s.ratio),
+            Lang::Fr => format!("échelle {} (du PDF)", s.ratio),
+            Lang::Pt => format!("escala {} (do PDF)", s.ratio),
+            Lang::It => format!("scala {} (dal PDF)", s.ratio),
+        },
+        ScaleSource::Calibrated => match current() {
+            Lang::En => format!("scale {} (calibrated)", s.ratio),
+            Lang::Es => format!("escala {} (calibrada)", s.ratio),
+            Lang::De => format!("Maßstab {} (kalibriert)", s.ratio),
+            Lang::Fr => format!("échelle {} (calibrée)", s.ratio),
+            Lang::Pt => format!("escala {} (calibrada)", s.ratio),
+            Lang::It => format!("scala {} (calibrata)", s.ratio),
+        },
+        ScaleSource::Bar if s.ratio.is_empty() => match current() {
+            Lang::En => format!("graphic scale in {}", s.unit),
+            Lang::Es => format!("escala gráfica en {}", s.unit),
+            Lang::De => format!("grafischer Maßstab in {}", s.unit),
+            Lang::Fr => format!("échelle graphique en {}", s.unit),
+            Lang::Pt => format!("escala gráfica em {}", s.unit),
+            Lang::It => format!("scala grafica in {}", s.unit),
+        },
+        ScaleSource::Bar => match current() {
+            Lang::En => format!("scale {} (graphic scale bar)", s.ratio),
+            Lang::Es => format!("escala {} (escala gráfica del plano)", s.ratio),
+            Lang::De => format!("Maßstab {} (Maßstabsleiste)", s.ratio),
+            Lang::Fr => format!("échelle {} (échelle graphique)", s.ratio),
+            Lang::Pt => format!("escala {} (escala gráfica)", s.ratio),
+            Lang::It => format!("scala {} (scala grafica)", s.ratio),
+        },
+        ScaleSource::Text => match current() {
+            Lang::En => format!("scale {} (title block)", s.ratio),
+            Lang::Es => format!("escala {} (rótulo del plano)", s.ratio),
+            Lang::De => format!("Maßstab {} (Plankopf)", s.ratio),
+            Lang::Fr => format!("échelle {} (cartouche)", s.ratio),
+            Lang::Pt => format!("escala {} (legenda)", s.ratio),
+            Lang::It => format!("scala {} (cartiglio)", s.ratio),
+        },
+        ScaleSource::Paper => visor_core::i18n::pick(
+            "no scale: paper mm (use Calibrate)",
+            "sin escala: mide mm de papel (usa Calibrar)",
+            "kein Maßstab: Papier-mm (Kalibrieren nutzen)",
+            "sans échelle : mm papier (utiliser Calibrer)",
+            "sem escala: mm do papel (use Calibrar)",
+            "senza scala: mm carta (usa Calibra)",
+        ).into(),
     }
 }
 
@@ -389,17 +435,26 @@ impl App {
             }
             (_, Some(e)) => format!("Cota PDF — {e}"),
             (Some(v), None) => {
+                use visor_core::i18n::{current, Lang};
                 let real = 96.0 / 72.0 * w.scale_factor();
+                let page_str = match current() {
+                    Lang::En => format!("page {} of {}", v.current_page() + 1, v.page_count()),
+                    Lang::Es => format!("página {} de {}", v.current_page() + 1, v.page_count()),
+                    Lang::De => format!("Seite {} von {}", v.current_page() + 1, v.page_count()),
+                    Lang::Fr => format!("page {} sur {}", v.current_page() + 1, v.page_count()),
+                    Lang::Pt => format!("página {} de {}", v.current_page() + 1, v.page_count()),
+                    Lang::It => format!("pagina {} di {}", v.current_page() + 1, v.page_count()),
+                };
                 let mut t = format!(
-                    "{}{} — página {} de {} — {:.0}%",
+                    "{}{} — {} — {:.0}%",
                     if v.is_dirty() { "• " } else { "" },
                     v.title(),
-                    v.current_page() + 1,
-                    v.page_count(),
+                    page_str,
                     v.zoom() / real * 100.0
                 );
                 if !self.goto.is_empty() {
-                    t.push_str(&format!(" — ir a la página: {}", self.goto));
+                    let go = visor_core::i18n::pick("go to page", "ir a la página", "gehe zu Seite", "aller à la page", "ir para página", "vai a pagina");
+                    t.push_str(&format!(" — {go}: {}", self.goto));
                 }
                 if let Some(s) = self.status.lk().as_ref() {
                     t.push_str(&format!(" — {s}"));
@@ -411,7 +466,14 @@ impl App {
                 let k = "Cmd+O";
                 #[cfg(not(target_os = "macos"))]
                 let k = "Ctrl+O";
-                format!("Cota PDF — arrastra un PDF aquí o pulsa {k}")
+                match visor_core::i18n::current() {
+                    visor_core::i18n::Lang::En => format!("Cota PDF — drop a PDF here or press {k}"),
+                    visor_core::i18n::Lang::Es => format!("Cota PDF — arrastra un PDF aquí o pulsa {k}"),
+                    visor_core::i18n::Lang::De => format!("Cota PDF — PDF hier ablegen oder {k} drücken"),
+                    visor_core::i18n::Lang::Fr => format!("Cota PDF — déposez un PDF ici ou appuyez sur {k}"),
+                    visor_core::i18n::Lang::Pt => format!("Cota PDF — arraste um PDF aqui ou pressione {k}"),
+                    visor_core::i18n::Lang::It => format!("Cota PDF — trascina un PDF qui o premi {k}"),
+                }
             }
         };
         w.set_title(&t);
@@ -507,24 +569,64 @@ impl App {
         matches!(self.place, Some(Place::Measure | Place::Path(_) | Place::Count | Place::Calibrate))
     }
 
-    /// Opciones del desplegable «Medir ▾».
+    /// Localized items for the Measure dropdown menu.
     fn measure_menu_items(&self) -> (Vec<String>, Option<usize>) {
+        use visor_core::i18n::{current, pick, Lang};
         let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
-        let items = vec![
-            "Distancia  (arrastra entre dos puntos)".to_string(),
-            "Longitud con tramos  (clic en cada punto)".to_string(),
-            "Área  (clic en cada esquina)".to_string(),
-            "Perímetro  (clic en cada esquina)".to_string(),
-            "Contar elementos  (clic en cada uno)".to_string(),
-            "Calibrar la escala de la hoja".to_string(),
-            if group.is_empty() { "Grupo de las medidas: ninguno…".to_string() } else { format!("Grupo de las medidas: {group}…") },
-            if self.mpanel.open { "Ocultar la lista de medidas".to_string() } else { "Lista de medidas y totales (M)".to_string() },
+        let group_item = if group.is_empty() {
+            pick(
+                "Measurement group: none…",
+                "Grupo de las medidas: ninguno…",
+                "Messgruppe: keine…",
+                "Groupe de mesures : aucun…",
+                "Grupo de medidas: nenhum…",
+                "Gruppo di misure: nessuno…",
+            ).to_string()
+        } else {
+            let pfx = pick("Measurement group", "Grupo de las medidas", "Messgruppe", "Groupe de mesures", "Grupo de medidas", "Gruppo di misure");
+            format!("{pfx}: {group}…")
+        };
+        let list_item = if self.mpanel.open {
+            pick(
+                "Hide measure list",
+                "Ocultar la lista de medidas",
+                "Messliste ausblenden",
+                "Masquer la liste des mesures",
+                "Ocultar lista de medidas",
+                "Nascondi elenco misure",
+            ).to_string()
+        } else {
+            pick(
+                "Measure list & totals (M)",
+                "Lista de medidas y totales (M)",
+                "Messliste & Summen (M)",
+                "Liste des mesures et totaux (M)",
+                "Lista de medidas e totais (M)",
+                "Elenco misure e totali (M)",
+            ).to_string()
+        };
+        let mut items = vec![
+            pick("Distance  (drag between two points)", "Distancia  (arrastra entre dos puntos)", "Strecke  (zwischen zwei Punkten ziehen)", "Distance  (glisser entre deux points)", "Distância  (arraste entre dois pontos)", "Distanza  (trascina tra due punti)").to_string(),
+            pick("Polyline length  (click each point)", "Longitud con tramos  (clic en cada punto)", "Linienzug  (jeden Punkt anklicken)", "Longueur polyligne  (cliquer chaque point)", "Comprimento com trechos  (clique cada ponto)", "Lunghezza polilinea  (clic su ogni punto)").to_string(),
+            pick("Area  (click each corner)", "Área  (clic en cada esquina)", "Fläche  (jede Ecke anklicken)", "Aire  (cliquer chaque coin)", "Área  (clique cada canto)", "Area  (clic su ogni angolo)").to_string(),
+            pick("Perimeter  (click each corner)", "Perímetro  (clic en cada esquina)", "Umfang  (jede Ecke anklicken)", "Périmètre  (cliquer chaque coin)", "Perímetro  (clique cada canto)", "Perimetro  (clic su ogni angolo)").to_string(),
+            pick("Count items  (click each item)", "Contar elementos  (clic en cada uno)", "Elemente zählen  (jedes anklicken)", "Compter les éléments  (cliquer chacun)", "Contar elementos  (clique cada um)", "Conta elementi  (clic su ciascuno)").to_string(),
+            pick("Calibrate sheet scale", "Calibrar la escala de la hoja", "Blattmaßstab kalibrieren", "Calibrer l'échelle de la feuille", "Calibrar escala da folha", "Calibra scala del foglio").to_string(),
+            group_item,
+            list_item,
         ];
-        let mut items = items;
         if let (Some(v), Some((page, at))) = (self.viewer.as_ref(), self.scale_at) {
             let s = v.measure_scale(page, at);
             if page < v.page_count() && s.trust() == Trust::Detected {
-                items.push(format!("La escala {} es correcta (confirmarla)", s.ratio));
+                let confirm = match current() {
+                    Lang::En => format!("Scale {} is correct (confirm)", s.ratio),
+                    Lang::Es => format!("La escala {} es correcta (confirmarla)", s.ratio),
+                    Lang::De => format!("Maßstab {} ist korrekt (bestätigen)", s.ratio),
+                    Lang::Fr => format!("L'échelle {} est correcte (confirmer)", s.ratio),
+                    Lang::Pt => format!("A escala {} está correta (confirmar)", s.ratio),
+                    Lang::It => format!("La scala {} è corretta (conferma)", s.ratio),
+                };
+                items.push(confirm);
             }
         }
         let sel = match self.place {
@@ -537,6 +639,38 @@ impl App {
             _ => None,
         };
         (items, sel)
+    }
+
+    /// Opens or closes the Settings & Language dropdown under the gear icon.
+    fn open_settings_menu(&mut self) {
+        if self.settings_menu.take().is_some() {
+            return;
+        }
+        self.measure_menu = None;
+        let Some(w) = &self.window else { return };
+        let sz = w.inner_size();
+        let scale = self.scale();
+        let Some(r) = self.toolbar.as_ref().and_then(|tb| tb.rect_of(Tool::Settings)) else { return };
+        let anchor = (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64);
+        let cur = visor_core::i18n::current();
+        let lang_lbl = visor_core::i18n::pick("Language", "Idioma", "Sprache", "Langue", "Idioma", "Lingua");
+        let items: Vec<String> = visor_core::i18n::Lang::ALL
+            .iter()
+            .map(|l| format!("{lang_lbl}: {}", l.native_name()))
+            .collect();
+        let sel = visor_core::i18n::Lang::ALL.iter().position(|&l| l == cur);
+        if let Some(text) = self.ui_text.as_ref() {
+            self.settings_menu = Some(Menu::layout(text, items, anchor, (sz.width as i32, sz.height as i32), sel, scale));
+        }
+    }
+
+    /// Applies a selection from the Settings & Language dropdown menu.
+    fn settings_menu_pick(&mut self, i: usize) {
+        if let Some(&lang) = visor_core::i18n::Lang::ALL.get(i) {
+            visor_core::i18n::set(lang);
+            *self.status.lk() = None;
+            self.update_title();
+        }
     }
 
     /// Abre (o cierra) el desplegable «Medir ▾» bajo su botón.
@@ -1115,6 +1249,7 @@ impl App {
                 }
             }
             Tool::Layers => self.toggle_panel(),
+            Tool::Settings => self.open_settings_menu(),
             Tool::MeasureList => self.toggle_measures(),
             Tool::AddText => {
                 self.annot_sel = None;
@@ -1259,9 +1394,10 @@ impl App {
             }
         }
         // Desplegable «Medir ▾» abierto: Esc lo cierra.
-        if (self.measure_menu.is_some() || self.measure_edit.is_some()) && key.as_ref() == Key::Named(NamedKey::Escape) {
+        if (self.measure_menu.is_some() || self.measure_edit.is_some() || self.settings_menu.is_some()) && key.as_ref() == Key::Named(NamedKey::Escape) {
             self.measure_menu = None;
             self.measure_edit = None;
+            self.settings_menu = None;
             self.redraw();
             return;
         }
@@ -1761,9 +1897,17 @@ impl App {
         if !self.viewer.as_ref().is_some_and(|v| v.is_dirty()) {
             return true;
         }
+        let desc = visor_core::i18n::pick(
+            "You have unsaved changes. Would you like to save them?",
+            "Hay cambios sin guardar. ¿Quieres guardarlos?",
+            "Es gibt ungespeicherte Änderungen. Möchten Sie sie speichern?",
+            "Vous avez des modifications non enregistrées. Voulez-vous les enregistrer ?",
+            "Há alterações não salvas. Deseja salvá-las?",
+            "Ci sono modifiche non salvate. Vuoi salvarle?",
+        );
         let r = rfd::MessageDialog::new()
             .set_title("Cota PDF")
-            .set_description("Hay cambios sin guardar. ¿Quieres guardarlos?")
+            .set_description(desc)
             .set_buttons(rfd::MessageButtons::YesNoCancel)
             .show();
         match r {
@@ -1834,13 +1978,29 @@ impl App {
         let s = v.scale_summary();
         let (done, total) = v.scan_progress();
         let count = |t: Trust| s.pages[t as usize].len();
-        let hojas = |n: usize| if n == 1 { "hoja" } else { "hojas" };
+        use visor_core::i18n::{current, pick, Lang};
         let mut parts = Vec::new();
         for (t, one, many) in [
-            (Trust::Verified, "verificada", "verificadas"),
-            (Trust::Pdf, "del PDF", "del PDF"),
-            (Trust::Detected, "sin confirmar", "sin confirmar"),
-            (Trust::None, "sin escala", "sin escala"),
+            (
+                Trust::Verified,
+                pick("verified", "verificada", "bestätigt", "vérifiée", "verificada", "verificata"),
+                pick("verified", "verificadas", "bestätigt", "vérifiées", "verificadas", "verificate"),
+            ),
+            (
+                Trust::Pdf,
+                pick("from PDF", "del PDF", "aus PDF", "du PDF", "do PDF", "dal PDF"),
+                pick("from PDF", "del PDF", "aus PDF", "du PDF", "do PDF", "dal PDF"),
+            ),
+            (
+                Trust::Detected,
+                pick("unconfirmed", "sin confirmar", "unbestätigt", "non confirmée", "não confirmada", "non confermata"),
+                pick("unconfirmed", "sin confirmar", "unbestätigt", "non confirmées", "não confirmadas", "non confermate"),
+            ),
+            (
+                Trust::None,
+                pick("no scale", "sin escala", "ohne Maßstab", "sans échelle", "sem escala", "senza scala"),
+                pick("no scale", "sin escala", "ohne Maßstab", "sans échelle", "sem escala", "senza scala"),
+            ),
         ] {
             match count(t) {
                 0 => {}
@@ -1848,9 +2008,17 @@ impl App {
                 n => parts.push(format!("{n} {many}")),
             }
         }
-        let mut text = if parts.is_empty() { String::new() } else { format!("Hojas: {}", parts.join(" · ")) };
+        let sheets_lbl = pick("Sheets", "Hojas", "Seiten", "Feuilles", "Folhas", "Fogli");
+        let mut text = if parts.is_empty() { String::new() } else { format!("{sheets_lbl}: {}", parts.join(" · ")) };
         if done < total {
-            text = format!("Revisando escalas… {done} de {total} {}", hojas(total));
+            text = match current() {
+                Lang::En => format!("Scanning scales… {done} of {total}"),
+                Lang::Es => format!("Revisando escalas… {done} de {total}"),
+                Lang::De => format!("Maßstäbe prüfen… {done} von {total}"),
+                Lang::Fr => format!("Analyse des échelles… {done} sur {total}"),
+                Lang::Pt => format!("Verificando escalas… {done} de {total}"),
+                Lang::It => format!("Analisi scale… {done} di {total}"),
+            };
         }
         let worst = [Trust::None, Trust::Detected, Trust::Pdf, Trust::Verified].into_iter().find(|&t| count(t) > 0);
         ScaleLine { text, color: worst.map(trust_color).unwrap_or(0x8C8F95), review: !s.to_check().is_empty() }
@@ -1918,7 +2086,10 @@ impl App {
                 let z = self.zones();
                 let row = 26.0 * scale as f64;
                 let anchor = (z.vw as f64 - 4.0, ry as f64, z.vw as f64, ry as f64 + row);
-                let items = vec!["Cambiar el nombre…".to_string(), "Mover a otro grupo…".to_string()];
+                let items = vec![
+                    visor_core::i18n::pick("Rename…", "Cambiar el nombre…", "Umbenennen…", "Renommer…", "Renomear…", "Rinomina…").to_string(),
+                    visor_core::i18n::pick("Move to another group…", "Mover a otro grupo…", "In andere Gruppe verschieben…", "Déplacer vers un autre groupe…", "Mover para outro grupo…", "Sposta in un altro gruppo…").to_string(),
+                ];
                 if let Some(t) = self.ui_text.as_ref() {
                     self.measure_edit = Some((page, m.id, Menu::layout(t, items, anchor, (z.vw as i32, z.vh as i32), None, scale)));
                 }
@@ -2154,9 +2325,18 @@ impl App {
                         ));
                     } else if let (Some((what, edit)), Some(t)) = (&self.group_input, self.ui_text.as_mut()) {
                         let (ph, hint) = match what {
-                            MInput::Group => ("Grupo de las medidas nuevas (Solados, Muros, Puertas...)", "Intro aplica · vacío = sin grupo · Esc cancela"),
-                            MInput::Name(..) => ("Nombre de la medida (Salón, Muro norte...)", "Intro aplica · Esc cancela"),
-                            MInput::Regroup(..) => ("Grupo de esta medida", "Intro aplica · vacío = sin grupo · Esc cancela"),
+                            MInput::Group => (
+                                visor_core::i18n::pick("Group for new measurements (Flooring, Walls, Doors…)", "Grupo de las medidas nuevas (Solados, Muros, Puertas...)", "Gruppe für neue Messungen (Böden, Wände, Türen…)", "Groupe des nouvelles mesures (Sols, Murs, Portes…)", "Grupo das novas medidas (Pisos, Paredes, Portas…)", "Gruppo per nuove misure (Pavimenti, Muri, Porte…)"),
+                                visor_core::i18n::pick("Enter applies · empty = ungrouped · Esc cancels", "Intro aplica · vacío = sin grupo · Esc cancela", "Eingabe übernimmt · leer = ohne Gruppe · Esc bricht ab", "Entrée applique · vide = sans groupe · Échap annule", "Enter aplica · vazio = sem grupo · Esc cancela", "Invio applica · vuoto = senza gruppo · Esc annulla"),
+                            ),
+                            MInput::Name(..) => (
+                                visor_core::i18n::pick("Measurement name (Living room, North wall…)", "Nombre de la medida (Salón, Muro norte...)", "Name der Messung (Wohnzimmer, Nordwand…)", "Nom de la mesure (Salon, Mur nord…)", "Nome da medida (Sala, Parede norte…)", "Nome della misura (Soggiorno, Muro nord…)"),
+                                visor_core::i18n::pick("Enter applies · Esc cancels", "Intro aplica · Esc cancela", "Eingabe übernimmt · Esc bricht ab", "Entrée applique · Échap annule", "Enter aplica · Esc cancela", "Invio applica · Esc annulla"),
+                            ),
+                            MInput::Regroup(..) => (
+                                visor_core::i18n::pick("Group for this measurement", "Grupo de esta medida", "Gruppe dieser Messung", "Groupe de cette mesure", "Grupo desta medida", "Gruppo di questa misura"),
+                                visor_core::i18n::pick("Enter applies · empty = ungrouped · Esc cancels", "Intro aplica · vacío = sin grupo · Esc cancela", "Eingabe übernimmt · leer = ohne Gruppe · Esc bricht ab", "Entrée applique · vide = sans groupe · Échap annule", "Enter aplica · vazio = sem grupo · Esc cancela", "Invio applica · vuoto = senza gruppo · Esc annulla"),
+                            ),
                         };
                         self.top_bar = Some(draw_input_bar_at(
                             &mut cv,
@@ -2174,10 +2354,18 @@ impl App {
                     } else if self.search_open {
                         let status = match self.viewer.as_ref().and_then(|v| v.search_status()) {
                             None => String::new(),
-                            Some((0, _, true, _, _)) => "Sin resultados".into(),
+                            Some((0, _, true, _, _)) => visor_core::i18n::pick(
+                                "No results",
+                                "Sin resultados",
+                                "Keine Treffer",
+                                "Aucun résultat",
+                                "Sem resultados",
+                                "Nessun risultato",
+                            ).into(),
                             Some((n, cur, done, scanned, total)) => {
+                                let of = visor_core::i18n::pick("of", "de", "von", "sur", "de", "di");
                                 let mut s = match cur {
-                                    Some(c) => format!("{c} de {n}"),
+                                    Some(c) => format!("{c} {of} {n}"),
                                     None => format!("{n}"),
                                 };
                                 if !done {
@@ -2197,10 +2385,10 @@ impl App {
                     {
                         let hgt = (12.0 * v.zoom()).max(14.0);
                         let hint = match self.text_target {
-                            TextTarget::Free => "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar",
-                            TextTarget::Note => "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
-                            TextTarget::Comment(_) => "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar",
-                            TextTarget::Calibrate(_) => "¿Cuánto mide en realidad? (3,5 m · 350 cm · 1:50) · Intro",
+                            TextTarget::Free => visor_core::i18n::pick("Shift+Enter: new line · Enter: place · Esc: cancel", "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar", "Umschalt+Eingabe: neue Zeile · Eingabe: platzieren · Esc: abbrechen", "Maj+Entrée : nouvelle ligne · Entrée : placer · Échap : annuler", "Shift+Enter: nova linha · Enter: inserir · Esc: cancelar", "Maiusc+Invio: nuova riga · Invio: inserisci · Esc: annulla"),
+                            TextTarget::Note => visor_core::i18n::pick("Note · Shift+Enter: new line · Enter: save · Esc: cancel", "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Notiz · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Note · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Nota · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Nota · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla"),
+                            TextTarget::Comment(_) => visor_core::i18n::pick("Comment · Shift+Enter: new line · Enter: save · Esc: cancel", "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Kommentar · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Commentaire · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Comentário · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Commento · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla"),
+                            TextTarget::Calibrate(_) => visor_core::i18n::pick("Actual length? (e.g. 3.5 m · 350 cm · 1:50) · Enter", "¿Cuánto mide en realidad? (3,5 m · 350 cm · 1:50) · Intro", "Tatsächliche Länge? (z. B. 3,5 m · 350 cm · 1:50) · Eingabe", "Longueur réelle ? (3,5 m · 350 cm · 1:50) · Entrée", "Medida real? (3,5 m · 350 cm · 1:50) · Enter", "Misura reale? (3,5 m · 350 cm · 1:50) · Invio"),
                         };
                         self.editor_box = Some(draw_inline_editor_at(
                             &mut cv,
@@ -2344,7 +2532,9 @@ impl App {
                                 Some(tr) => (trust_text(tr), trust_color(tr)),
                                 None => ("", 0x8C8F95),
                             };
-                            let button = (trust == Some(Trust::Detected)).then_some("Es correcta");
+                            let button = (trust == Some(Trust::Detected)).then(|| {
+                                visor_core::i18n::pick("Confirm", "Es correcta", "Bestätigen", "Confirmer", "Confirmar", "Conferma")
+                            });
                             let (r, b) = draw_scale_badge(
                                 &mut cv,
                                 t,
@@ -2463,8 +2653,22 @@ impl App {
                             }
                             cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0xF1F1F1);
                             let size = 15.0 * scale;
-                            let l1 = format!("No se pudo mostrar la página {}", page + 1);
-                            let l2 = "El PDF tiene un error en ella; el resto del documento funciona.";
+                            let l1 = match visor_core::i18n::current() {
+                                visor_core::i18n::Lang::En => format!("Could not display page {}", page + 1),
+                                visor_core::i18n::Lang::Es => format!("No se pudo mostrar la página {}", page + 1),
+                                visor_core::i18n::Lang::De => format!("Seite {} konnte nicht angezeigt werden", page + 1),
+                                visor_core::i18n::Lang::Fr => format!("Impossible d'afficher la page {}", page + 1),
+                                visor_core::i18n::Lang::Pt => format!("Não foi possível exibir a página {}", page + 1),
+                                visor_core::i18n::Lang::It => format!("Impossibile visualizzare la pagina {}", page + 1),
+                            };
+                            let l2 = visor_core::i18n::pick(
+                                "This page contains a PDF error; the rest of the document still works.",
+                                "El PDF tiene un error en ella; el resto del documento funciona.",
+                                "Diese Seite enthält einen PDF-Fehler; der Rest des Dokuments funktioniert.",
+                                "Cette page contient une erreur PDF ; le reste du document fonctionne.",
+                                "Esta página tem um erro no PDF; o restante do documento funciona.",
+                                "Questa pagina contiene un errore PDF; il resto del documento funziona.",
+                            );
                             let cx = (b.0 + b.2) / 2.0;
                             let cy = ((b.1 + b.3) / 2.0).clamp(y0 + 40.0, (y1 - 20.0).max(y0 + 40.0));
                             let w1 = t.width(&l1, size) as f64;
@@ -2488,7 +2692,14 @@ impl App {
                         }
                         // Al arrastrar la vertical: en qué página se está.
                         if let (Some(sb), Some((true, _)), Some(t)) = (sv, self.drag_scroll, self.ui_text.as_mut()) {
-                            let label = format!("Página {} de {}", v.current_page() + 1, v.page_count());
+                            let label = match visor_core::i18n::current() {
+                                visor_core::i18n::Lang::En => format!("Page {} of {}", v.current_page() + 1, v.page_count()),
+                                visor_core::i18n::Lang::Es => format!("Página {} de {}", v.current_page() + 1, v.page_count()),
+                                visor_core::i18n::Lang::De => format!("Seite {} von {}", v.current_page() + 1, v.page_count()),
+                                visor_core::i18n::Lang::Fr => format!("Page {} sur {}", v.current_page() + 1, v.page_count()),
+                                visor_core::i18n::Lang::Pt => format!("Página {} de {}", v.current_page() + 1, v.page_count()),
+                                visor_core::i18n::Lang::It => format!("Pagina {} di {}", v.current_page() + 1, v.page_count()),
+                            };
                             draw_scroll_bubble(&mut cv, t, &sb, &label, scale);
                         }
                         self.scrollbars = (sv, sh);
@@ -2517,7 +2728,8 @@ impl App {
                             draw_annot_frame(&mut cv, b, a.resizable(), scale);
                             if self.annot_drag.is_none() && self.annot_resize.is_none() && self.text_input.is_none() && sel_box.is_none() {
                                 if let Some(t) = self.ui_text.as_mut() {
-                                    let bar = ActionBar::layout_items(t, &ANNOT_ACTIONS, b, (vw as i32, vh as i32), scale);
+                                    let items = annot_actions();
+                                    let bar = ActionBar::layout_items(t, &items, b, (vw as i32, vh as i32), scale);
                                     bar.draw(&mut cv, t, local, scale);
                                     self.action_bar = Some(bar);
                                 }
@@ -2652,6 +2864,9 @@ impl App {
                     };
                     let m = Some((self.mouse.x, self.mouse.y));
                     self.toolbar = Some(draw_toolbar(&mut cv, t, &st, m, scale));
+                    if let Some(sm) = &self.settings_menu {
+                        sm.draw(&mut cv, t, m, scale);
+                    }
                 }
                 if pad_frame {
                     if let (Some(pad), Some(t)) = (self.pad.as_ref(), self.ui_text.as_mut()) {
@@ -2920,6 +3135,15 @@ impl App {
                 self.drag_select = false;
                 let (lx, ly) = self.local();
                 let left_down = pressed && button == MouseButton::Left;
+                if left_down {
+                    if let Some(sm) = self.settings_menu.take() {
+                        if let Some(i) = sm.hit(self.mouse.x, self.mouse.y) {
+                            self.settings_menu_pick(i);
+                        }
+                        self.redraw();
+                        return;
+                    }
+                }
                 if !pressed && self.editor_drag {
                     self.editor_drag = false;
                     return;
@@ -3369,6 +3593,7 @@ fn main() {
         field_edit: None,
         field_menu: None,
         measure_menu: None,
+        settings_menu: None,
         badge_rect: None,
         badge_btn: None,
         last_badge: None,

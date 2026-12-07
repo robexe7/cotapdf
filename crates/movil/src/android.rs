@@ -47,6 +47,30 @@ impl AndroidPlatform {
             None
         })
     }
+
+    /// Queries Android's default JVM Locale language (e.g. "en", "es", "de").
+    fn system_lang(&self) -> Option<visor_core::i18n::Lang> {
+        let code = self
+            .call(|env, _| {
+                let locale = env
+                    .call_static_method("java/util/Locale", "getDefault", "()Ljava/util/Locale;", &[])?
+                    .l()?;
+                if locale.is_null() {
+                    return Ok(None);
+                }
+                let lang = env
+                    .call_method(&locale, "getLanguage", "()Ljava/lang/String;", &[])?
+                    .l()?;
+                if lang.is_null() {
+                    return Ok(None);
+                }
+                let s = JString::from(lang);
+                Ok(Some(String::from(env.get_string(&s)?)))
+            })
+            .ok()
+            .flatten()?;
+        visor_core::i18n::Lang::from_code(&code)
+    }
 }
 
 impl Platform for AndroidPlatform {
@@ -166,14 +190,19 @@ use crate::{Action, Desktop, Screen};
 
 pub fn main(app: AndroidApp) {
     let density = |app: &AndroidApp| app.config().density().map(|d| d as f64 / 160.0).unwrap_or(2.0);
+    let mut platform: Box<dyn Platform> = match AndroidPlatform::new(&app) {
+        Some(p) => {
+            if let Some(lang) = p.system_lang() {
+                visor_core::i18n::set_in_memory(lang);
+            }
+            Box::new(p)
+        }
+        None => Box::new(Desktop),
+    };
     let mut screen = Screen::new(density(&app));
     if let Some(d) = app.internal_data_path() {
         screen.set_library(d.join("biblioteca"));
     }
-    let mut platform: Box<dyn Platform> = match AndroidPlatform::new(&app) {
-        Some(p) => Box::new(p),
-        None => Box::new(Desktop),
-    };
     // Los mosaicos nuevos llegan desde otros hilos: despiertan el bucle.
     let waker = Arc::new(Mutex::new(app.create_waker()));
     let pending = Arc::new(AtomicBool::new(false));

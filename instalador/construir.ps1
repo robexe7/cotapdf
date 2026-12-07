@@ -1,4 +1,4 @@
-# Construye el instalador de Cota PDF (x64 + ARM64 en uno).
+﻿# Construye el instalador de Cota PDF (x64 + ARM64 en uno).
 #
 #   powershell -ExecutionPolicy Bypass -File instalador\construir.ps1
 #
@@ -38,4 +38,12 @@ if (-not $iscc) { throw "No encuentro Inno Setup (ISCC.exe). Instálalo desde jr
 
 & $iscc "/DAppVersion=$version" "$PSScriptRoot\cota.iss"
 if ($LASTEXITCODE -ne 0) { throw "falló Inno Setup" }
-Write-Host "Listo: $PSScriptRoot\salida\CotaPDF-$version-instalador.exe"
+
+# Also emit standalone portable executables (no installer, zero external DLLs).
+New-Item -ItemType Directory -Force "$PSScriptRoot\salida" | Out-Null
+Copy-Item "$preparado\x64\CotaPDF.exe" "$PSScriptRoot\salida\CotaPDF-$version-portable-x64.exe" -Force
+Copy-Item "$preparado\arm64\CotaPDF.exe" "$PSScriptRoot\salida\CotaPDF-$version-portable-arm64.exe" -Force
+
+Write-Host "Ready: $PSScriptRoot\salida\CotaPDF-$version-instalador.exe"
+Write-Host "Ready: $PSScriptRoot\salida\CotaPDF-$version-portable-x64.exe"
+Write-Host "Ready: $PSScriptRoot\salida\CotaPDF-$version-portable-arm64.exe"

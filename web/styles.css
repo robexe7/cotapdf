@@ -825,6 +825,29 @@ kbd {
   flex-grow: 1;
 }
 
+.dl-portable {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.dl-portable[hidden] {
+  display: none;
+}
+
+.dl-portable a {
+  color: var(--text-2);
+  transition: color 0.15s;
+}
+
+.dl-portable a:hover {
+  color: var(--white);
+}
+
 .code-card {
   background: var(--surface);
   border: 1px solid var(--border);

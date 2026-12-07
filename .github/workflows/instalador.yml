@@ -246,4 +246,4 @@ jobs:
             --repo "${{ github.repository }}" \
             --draft \
             --title "Cota PDF ${{ github.ref_name }}" \
-            --notes "Instalador para Windows 10/11 (x64 y ARM64), macOS Universal (Apple Silicon + Intel) y APK firmado para Android (arm64)."
+            --notes "Windows 10/11 installer & standalone portable .exe (x64 & ARM64), macOS Universal (Apple Silicon + Intel), and signed Android APK (arm64)."

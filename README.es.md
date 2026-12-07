@@ -29,7 +29,7 @@ Los instaladores oficiales se publican en **[GitHub Releases](https://github.com
 
 | Plataforma | Paquete | Notas |
 | --- | --- | --- |
-| **Windows 10 / 11** (x64 y ARM64) | `CotaPDF-*-instalador.exe` | Instalador único que copia el binario nativo de tu equipo; sin pedir administrador. |
+| **Windows 10 / 11** (x64 y ARM64) | `CotaPDF-*-instalador.exe` · `CotaPDF-*-portable-*.exe` | Instalador (sin pedir administrador) o ejecutable portable `.exe` autónomo (sin DLLs). |
 | **macOS** (Apple Silicon e Intel) | `CotaPDF-*-macOS-universal.dmg` | Binario universal. Al no llevar firma de pago de Apple, la primera vez ábrelo con **clic derecho → Abrir**. |
 | **Android** (tablets y móviles arm64) | `CotaPDF.apk` | Firmado de forma estable en CI: las actualizaciones se instalan encima sin perder tus documentos ni anotaciones. |
 

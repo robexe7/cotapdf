@@ -438,17 +438,29 @@
       if (rel.tag_name) {
         document.getElementById("nav-version").textContent = rel.tag_name;
       }
+      let hasPortable = false;
       for (const a of rel.assets) {
-        if (a.name.endsWith(".exe")) {
+        const lower = a.name.toLowerCase();
+        if (lower.includes("portable-x64") && lower.endsWith(".exe")) {
+          document.getElementById("dl-win-p64").href = a.browser_download_url;
+          hasPortable = true;
+        } else if (lower.includes("portable-arm64") && lower.endsWith(".exe")) {
+          document.getElementById("dl-win-parm").href = a.browser_download_url;
+          hasPortable = true;
+        } else if (lower.endsWith(".exe")) {
           document.getElementById("dl-win").href = a.browser_download_url;
           document.getElementById("size-win").textContent = formatMB(a.size);
-        } else if (a.name.endsWith(".dmg")) {
+        } else if (lower.endsWith(".dmg")) {
           document.getElementById("dl-mac").href = a.browser_download_url;
           document.getElementById("size-mac").textContent = formatMB(a.size);
-        } else if (a.name.endsWith(".apk")) {
+        } else if (lower.endsWith(".apk")) {
           document.getElementById("dl-and").href = a.browser_download_url;
           document.getElementById("size-and").textContent = formatMB(a.size);
         }
+      }
+      if (hasPortable) {
+        const row = document.getElementById("dl-portable-row");
+        if (row) row.hidden = false;
       }
       updatePrimaryDownload();
     })

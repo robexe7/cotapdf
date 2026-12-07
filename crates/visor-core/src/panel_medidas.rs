@@ -79,25 +79,56 @@ fn totals_text<'a>(ms: impl IntoIterator<Item = &'a Measure>) -> String {
         .join(" · ")
 }
 
-/// Cómo se llama una medida en la lista: su nombre, o "Puertas nº 3" en un
-/// conteo, o el tipo ("Área").
-pub fn describe(m: &Measure) -> String {
-    if !m.name.is_empty() {
-        m.name.clone()
-    } else if m.kind == Kind::Count {
-        let g = if m.group.is_empty() { "Conteo" } else { m.group.as_str() };
-        format!("{g} nº {}", m.number.max(1))
-    } else {
-        m.kind.label().to_string()
+/// Returns a localized display name for a measurement kind.
+pub fn kind_label(kind: Kind) -> &'static str {
+    use crate::i18n::pick;
+    match kind {
+        Kind::Distance => pick("Distance", "Distancia", "Strecke", "Distance", "Distância", "Distanza"),
+        Kind::Polyline => pick("Length", "Longitud", "Länge", "Longueur", "Comprimento", "Lunghezza"),
+        Kind::Area => pick("Area", "Área", "Fläche", "Aire", "Área", "Area"),
+        Kind::Perimeter => pick("Perimeter", "Perímetro", "Umfang", "Périmètre", "Perímetro", "Perimetro"),
+        Kind::Count => pick("Count", "Conteo", "Anzahl", "Comptage", "Contagem", "Conteggio"),
     }
 }
 
-/// Filas del panel para las medidas `ms` (hoja, medida), solo las de la hoja
-/// `page` si se da. Grupos por orden alfabético; «Sin grupo» al final.
+/// Returns a display title for a measurement item (custom name, count number, or kind).
+pub fn describe(m: &Measure) -> String {
+    use crate::i18n::pick;
+    if !m.name.is_empty() {
+        m.name.clone()
+    } else if m.kind == Kind::Count {
+        let g = if m.group.is_empty() { kind_label(Kind::Count) } else { m.group.as_str() };
+        let no = pick("#", "nº ", "Nr. ", "n° ", "nº ", "n. ");
+        format!("{g} {no}{}", m.number.max(1))
+    } else {
+        kind_label(m.kind).to_string()
+    }
+}
+
+/// Builds panel rows for measurements `ms` (page index, measure), optionally filtered to `page`.
 pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
+    use crate::i18n::{current, pick, Lang};
     let shown: Vec<usize> = (0..ms.len()).filter(|&i| page.is_none_or(|p| ms[i].0 == p)).collect();
     if shown.is_empty() {
-        let msg = if page.is_some() { "No hay medidas en esta hoja" } else { "Aún no hay medidas: usa Medir" };
+        let msg = if page.is_some() {
+            pick(
+                "No measurements on this sheet",
+                "No hay medidas en esta hoja",
+                "Keine Messungen auf diesem Blatt",
+                "Aucune mesure sur cette feuille",
+                "Sem medidas nesta folha",
+                "Nessuna misura su questo foglio",
+            )
+        } else {
+            pick(
+                "No measurements yet: use Measure",
+                "Aún no hay medidas: usa Medir",
+                "Noch keine Messungen: Messen verwenden",
+                "Aucune mesure : utilisez Mesurer",
+                "Ainda sem medidas: use Medir",
+                "Nessuna misura: usa Misura",
+            )
+        };
         return vec![Row::Empty(msg.into())];
     }
     let mut groups: Vec<&str> = Vec::new();
@@ -111,16 +142,30 @@ pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
     let mut rows = Vec::new();
     let unsure = shown.iter().filter(|&&i| ms[i].1.trust <= Trust::Detected).count();
     if unsure > 0 {
-        rows.push(Row::Warning(match unsure {
-            1 => "1 medida con escala sin confirmar (en ámbar)".into(),
-            n => format!("{n} medidas con escala sin confirmar (en ámbar)"),
-        }));
+        let warn = match (current(), unsure) {
+            (Lang::En, 1) => "1 measurement with unconfirmed scale (amber)".into(),
+            (Lang::En, n) => format!("{n} measurements with unconfirmed scale (amber)"),
+            (Lang::Es, 1) => "1 medida con escala sin confirmar (en ámbar)".into(),
+            (Lang::Es, n) => format!("{n} medidas con escala sin confirmar (en ámbar)"),
+            (Lang::De, 1) => "1 Messung mit unbestätigtem Maßstab (gelb)".into(),
+            (Lang::De, n) => format!("{n} Messungen mit unbestätigtem Maßstab (gelb)"),
+            (Lang::Fr, 1) => "1 mesure à échelle non confirmée (ambre)".into(),
+            (Lang::Fr, n) => format!("{n} mesures à échelle non confirmée (ambre)"),
+            (Lang::Pt, 1) => "1 medida com escala não confirmada (âmbar)".into(),
+            (Lang::Pt, n) => format!("{n} medidas com escala não confirmada (âmbar)"),
+            (Lang::It, 1) => "1 misura con scala non confermata (ambra)".into(),
+            (Lang::It, n) => format!("{n} misure con scala non confermata (ambra)"),
+        };
+        rows.push(Row::Warning(warn));
     }
+    let ungrouped = pick("Ungrouped", "Sin grupo", "Ohne Gruppe", "Sans groupe", "Sem grupo", "Senza gruppo");
+    let sheet_pfx = pick("P", "H", "S", "P", "P", "P");
+    let one_unit = pick("1 pc", "1 ud", "1 Stk", "1 u", "1 un", "1 pz");
     for g in groups {
         let items: Vec<usize> = shown.iter().copied().filter(|&i| ms[i].1.group == g).collect();
         let first = &ms[items[0]].1;
         rows.push(Row::Group {
-            name: if g.is_empty() { "Sin grupo".into() } else { g.to_string() },
+            name: if g.is_empty() { ungrouped.into() } else { g.to_string() },
             color: rgb(first.color),
             count: items.len(),
             totals: totals_text(items.iter().map(|&i| &ms[i].1)),
@@ -128,8 +173,8 @@ pub fn build_rows(ms: &[(usize, Measure)], page: Option<usize>) -> Vec<Row> {
         for i in items {
             let (p, m) = &ms[i];
             let what = describe(m);
-            let title = if page.is_some() { what } else { format!("H{} · {what}", p + 1) };
-            let value = if m.kind == Kind::Count { "1 ud".to_string() } else { m.label.clone() };
+            let title = if page.is_some() { what } else { format!("{sheet_pfx}{} · {what}", p + 1) };
+            let value = if m.kind == Kind::Count { one_unit.to_string() } else { m.label.clone() };
             rows.push(Row::Item { idx: i, title, value, color: rgb(m.color), trust: m.trust });
         }
     }
@@ -334,7 +379,8 @@ impl MeasurePanel {
                     cv.fill(x0 + 1, (ry + 6.0 * scale) as i32, x0 + pw, (ry + 6.0 * scale + 1.0) as i32, 0x44474D);
                     let base = ry + 6.0 * scale + row * 0.5 + size * 0.36;
                     if let Some(b) = self.bold.as_mut() {
-                        b.draw(cv, fx + pad, base, "Total", size, TEXT);
+                        let tot_lbl = crate::i18n::pick("Total", "Total", "Gesamt", "Total", "Total", "Totale");
+                        b.draw(cv, fx + pad, base, tot_lbl, size, TEXT);
                     }
                     if let Some(t) = self.text.as_mut() {
                         let tot = t.fit(totals, 12.5 * scale, right - fx - pad);
@@ -367,23 +413,38 @@ impl MeasurePanel {
             cv.rrect(fx + pw as f32 - bw - 3.0 * scale, by, fx + pw as f32 - 3.0 * scale, by + bh, bw * 0.5, 0x555964);
         }
 
-        // Cabecera (encima de la lista).
+        // Header (above the list).
+        use crate::i18n::{current, pick, Lang};
         cv.fill(x0 + 1, 0, x0 + pw, head as i32, BG);
         cv.fill(x0 + 1, head as i32 - 1, x0 + pw, head as i32, EDGE);
         if let Some(b) = self.bold.as_mut() {
-            b.draw(cv, fx + pad, 26.0 * scale, "Medidas", 15.0 * scale, TEXT);
+            let hdr = pick("Measurements", "Medidas", "Messungen", "Mesures", "Medidas", "Misure");
+            b.draw(cv, fx + pad, 26.0 * scale, hdr, 15.0 * scale, TEXT);
         }
         if let Some(t) = self.text.as_mut() {
-            let info = match count {
-                1 => "1 medida".to_string(),
-                n => format!("{n} medidas"),
+            let info = match (current(), count) {
+                (Lang::En, 1) => "1 item".to_string(),
+                (Lang::En, n) => format!("{n} items"),
+                (Lang::Es, 1) => "1 medida".to_string(),
+                (Lang::Es, n) => format!("{n} medidas"),
+                (Lang::De, 1) => "1 Messung".to_string(),
+                (Lang::De, n) => format!("{n} Messungen"),
+                (Lang::Fr, 1) => "1 mesure".to_string(),
+                (Lang::Fr, n) => format!("{n} mesures"),
+                (Lang::Pt, 1) => "1 medida".to_string(),
+                (Lang::Pt, n) => format!("{n} medidas"),
+                (Lang::It, 1) => "1 misura".to_string(),
+                (Lang::It, n) => format!("{n} misure"),
             };
             let iw = t.width(&info, 12.0 * scale);
             t.draw(cv, right - iw, 26.0 * scale, &info, 12.0 * scale, DIM);
             let bs = Self::buttons(pw as f32, scale);
-            // Control segmentado para «Todo el documento» / «Esta hoja».
+            // Segmented control for "All pages" / "This sheet".
             cv.rrect_framed(fx + bs[0].0, bs[0].1, fx + bs[1].2, bs[0].3, 7.0 * scale, TRACK, 0x2F323B);
-            let seg_labels = ["Todo el documento", "Esta hoja"];
+            let seg_labels = [
+                pick("Whole document", "Todo el documento", "Gesamtes Dokument", "Tout le document", "Documento todo", "Tutto il documento"),
+                pick("This sheet", "Esta hoja", "Diese Seite", "Cette feuille", "Esta folha", "Questo foglio"),
+            ];
             for (k, (b, label)) in bs[0..2].iter().zip(seg_labels).enumerate() {
                 let on = (k == 0 && !self.only_page) || (k == 1 && self.only_page);
                 let over = mouse.is_some_and(|(mx, my)| mx >= b.0 && mx < b.2 && my >= b.1 && my < b.3);
@@ -398,7 +459,7 @@ impl MeasurePanel {
                 let col = if on { 0xB8D4FF } else if over { TEXT } else { DIM };
                 t.draw(cv, fx + (b.0 + b.2 - lw) / 2.0, (b.1 + b.3) / 2.0 + ls * 0.36, label, ls, col);
             }
-            // Botón «Exportar a Excel (CSV)».
+            // "Export to Excel (CSV)" button.
             let eb = bs[2];
             let e_over = mouse.is_some_and(|(mx, my)| mx >= eb.0 && mx < eb.2 && my >= eb.1 && my < eb.3);
             cv.rrect_framed(
@@ -411,11 +472,18 @@ impl MeasurePanel {
                 BORDER,
             );
             let els = 12.0 * scale;
-            let elabel = "Exportar a Excel (CSV)";
+            let elabel = pick(
+                "Export to Excel (CSV)",
+                "Exportar a Excel (CSV)",
+                "Nach Excel exportieren (CSV)",
+                "Exporter vers Excel (CSV)",
+                "Exportar para Excel (CSV)",
+                "Esporta in Excel (CSV)",
+            );
             let elw = t.width(elabel, els);
             t.draw(cv, fx + (eb.0 + eb.2 - elw) / 2.0, (eb.1 + eb.3) / 2.0 + els * 0.36, elabel, els, TEXT);
 
-            // Escalas del documento y «Revisar ›».
+            // Document scales summary and "Review" button.
             let rb = Self::review_button(pw as f32, scale);
             let ls = 12.0 * scale;
             let line = t.fit(&scales.text, ls, pw as f32 - 2.0 * pad - 16.0 * scale);
@@ -432,7 +500,14 @@ impl MeasurePanel {
                     6.0 * scale,
                     if over { 0xF0BC5E } else { 0xE5A638 },
                 );
-                let label = "Revisar las hojas con la escala sin confirmar ›";
+                let label = pick(
+                    "Review sheets with unconfirmed scale ›",
+                    "Revisar las hojas con la escala sin confirmar ›",
+                    "Seiten mit unbestätigtem Maßstab prüfen ›",
+                    "Vérifier les feuilles à échelle non confirmée ›",
+                    "Revisar folhas com escala não confirmada ›",
+                    "Controlla fogli con scala non confermata ›",
+                );
                 let lw = t.width(label, ls);
                 t.draw(cv, fx + (rb.0 + rb.2 - lw) / 2.0, (rb.1 + rb.3) / 2.0 + ls * 0.36, label, ls, 0x181A1E);
             }
@@ -467,6 +542,8 @@ mod tests {
 
     #[test]
     fn filas_agrupadas_con_totales() {
+        let prev = crate::i18n::current();
+        crate::i18n::set_in_memory(crate::i18n::Lang::Es);
         let ms = vec![
             (0, m(Kind::Area, "Solados", "Salón", 10.0, "m²", "10,00 m²")),
             (1, m(Kind::Distance, "", "", 2.5, "m", "2,50 m")),
@@ -486,14 +563,18 @@ mod tests {
         assert!(matches!(&rows[1], Row::Item { idx: 3, title, value, .. } if title == "H2 · Puertas nº 1" && value == "1 ud"));
         assert!(matches!(&rows[4], Row::Item { title, .. } if title == "H1 · Salón"));
         assert_eq!(rows.last(), Some(&Row::Total { totals: "14,50 m² · 2,50 m · 2 ud".into() }));
-        // Solo la hoja 2.
+        // Single sheet.
         let rows = build_rows(&ms, Some(1));
         assert_eq!(rows.iter().filter(|r| matches!(r, Row::Item { .. })).count(), 3);
         assert!(matches!(&rows[rows.len() - 1], Row::Total { totals } if totals == "4,50 m² · 2,50 m · 1 ud"));
         assert!(matches!(build_rows(&ms, Some(7))[0], Row::Empty(_)));
-        // Medidas con la escala sin confirmar: aviso arriba.
+        // Unconfirmed scale warning.
         let ms2 = vec![(0, m(Kind::Distance, "", "?", 2.5, "m", "2,50 m"))];
         assert_eq!(build_rows(&ms2, None)[0], Row::Warning("1 medida con escala sin confirmar (en ámbar)".into()));
+        // Verify English localization too.
+        crate::i18n::set_in_memory(crate::i18n::Lang::En);
+        assert_eq!(build_rows(&ms2, None)[0], Row::Warning("1 measurement with unconfirmed scale (amber)".into()));
+        crate::i18n::set_in_memory(prev);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 pub mod engine;
 pub mod gestos;
 pub mod guardar;
+pub mod i18n;
 pub mod layout;
 pub mod panel_medidas;
 pub mod text;

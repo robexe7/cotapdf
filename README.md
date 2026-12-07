@@ -29,7 +29,7 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **Windows 10 / 11** (x64 & ARM64) | `CotaPDF-*-instalador.exe` | Single installer installs native x64 or ARM64 binary; no admin required. |
+| **Windows 10 / 11** (x64 & ARM64) | `CotaPDF-*-instalador.exe` · `CotaPDF-*-portable-*.exe` | Installer (no admin required) or standalone single-file portable `.exe` (zero DLLs). |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
 | **Android** (arm64 tablets & phones) | `CotaPDF.apk` | Consistently signed in CI — updates install right on top without losing your library or notes. |
 
