@@ -10,6 +10,8 @@
 
 Creado por **Robexe** ([@Robexe_](https://x.com/Robexe_)).
 
+![Capturas de Cota PDF en escritorio y tablet](docs/showcase.png)
+
 ---
 
 ## Para qué sirve Cota PDF
@@ -29,6 +31,26 @@ Los instaladores oficiales se publican en **[GitHub Releases](https://github.com
 | **Windows 10 / 11** (x64 y ARM64) | `CotaPDF-*-instalador.exe` | Instalador único que copia el binario nativo de tu equipo; sin pedir administrador. |
 | **macOS** (Apple Silicon e Intel) | `CotaPDF-*-macOS-universal.dmg` | Binario universal. Al no llevar firma de pago de Apple, la primera vez ábrelo con **clic derecho → Abrir**. |
 | **Android** (tablets y móviles arm64) | `CotaPDF.apk` | Firmado de forma estable en CI: las actualizaciones se instalan encima sin perder tus documentos ni anotaciones. |
+
+---
+
+## Benchmarks frente a MuPDF y Chrome PDFium
+
+![Benchmarks de Cota PDF frente a MuPDF y Chrome PDFium](docs/benchmarks.png)
+
+Medido en memoria (*in-process*, medianas con caché del SO caliente, sin coste de arranque de proceso ni codificación PNG) en un **Snapdragon X Elite** (12 núcleos ARM64, 16 GB RAM, Windows 11). Para que la comparativa sea 100 % justa, `Cota (x64)`, `PyMuPDF 2.2` (motor C MuPDF), `pypdfium2 5.15.2` (motor C++ PDFium de Chrome) y `pypdf 7.3.0` se ejecutaron bajo **exactamente la misma arquitectura x86_64**; `Cota (ARM64)` muestra el rendimiento nativo en el mismo equipo.
+
+| Prueba (menor es mejor) | Cota ARM64 | Cota x64 *(misma ISA)* | MuPDF (x64) | PDFium (x64) | Notas |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Abrir + saltar a p. 50k y p. 100k** (`100.000 p.`, 51 MB) | **8,6 ms** | **14,1 ms** | 550,9 ms | 1.125 ms | **39×–131× más rápido** (`pypdf` falla) |
+| **Abrir PDF grande** (`PDF32000_2008`, 756 p., 22,5 MB) | **4,9 ms** | **5,2 ms** | 43,2 ms | 18,1 ms | **3,5×–8,9× más rápido** (`pypdf`: 859 ms) |
+| **Render CAD extremo @ 150 DPI** (A0, 300k trazos, 1T / 12T) | **1.493 / 372 ms** | **2.272 / 546 ms** | 5.801 ms *(1T)* | 5.979 ms *(1T)* | **2,6× (1T)** a **15,6× (MT)** más rápido |
+| **Tile zoom CAD 1200 DPI** (1024×1024, frío / DL cacheada) | **190 / 7,7 ms** | **291 / 10,1 ms** | 866 / 40,8 ms | 818 ms *(frío)* | **4,0×–5,3× más rápido** (~120 FPS) |
+| **Extracción de texto completa** (756 p., 2,04M chars, 1T / 12T) | **831 / 84 ms** | 1.783 / **173 ms** | 1.892 ms *(1T)* | 1.724 ms *(1T)* | **10×–22× más rápido** (multihilo sin bloqueos) |
+| **Render de texto denso @ 150 DPI** (*Attention* p. 1, 1T / 12T) | 15,7 / 10,8 ms | 21,3 / 11,2 ms | **3,4 ms** | 7,2 ms | **Compromiso honesto:** ver abajo |
+| **Tamaño del binario / paquete** | **3,5–4,1 MB** | **4,1 MB** | ~63 MB wheel | ~12–20 MB | App GUI completa vs solo librería |
+
+> **Nota honesta en páginas de texto denso:** MuPDF (`3,4 ms`) y PDFium (`7,2 ms`) superan hoy a Cota (`10,8–21,3 ms`, y `64 ms` vs `2,6 ms` en páginas con fuentes complejas) porque cachean bitmaps rasterizados de cada glifo, mientras que `crates/motor` rasteriza los contornos vectoriales. Añadir una caché de bitmaps de glifos es la siguiente optimización prioritaria.
 
 ---
 
@@ -116,7 +138,7 @@ Al subir una etiqueta (`git tag v0.1.0 && git push origin v0.1.0`), GitHub Actio
 - [x] **Motor propio:** lector perezoso, reparación de xref, cifrado RC4/AES-128/AES-256, fuentes TrueType/CFF/Type1 desde cero, CCITT G3/G4 y JBIG2, JPEG y JPEG 2000, los 7 tipos de degradados, grupos de transparencia y los 16 modos de fusión, capas OCG.
 - [x] **Escritorio (Windows y macOS):** render por mosaicos multihilo, extracción/búsqueda/edición de texto, anotaciones, organización de páginas, formularios y firma, mediciones CAD con imán geométrico y detección de escala.
 - [x] **Tablet y móvil (Android):** gestos táctiles, S Pen con rechazo de palma, barra flotante acoplable, colores HEX/HSV, subrayador inteligente, cajas de texto, gestión de páginas, búsqueda de texto completo, autoguardado en segundo plano y Compartir/Exportar PDF.
-- [ ] **Próximamente:** publicación en IzzyOnDroid / F-Droid, mediciones en tablet, iPadOS (Apple Pencil), reflujo de párrafos, incrustado de subconjuntos de fuentes y composición en GPU.
+- [ ] **Próximamente:** caché de bitmaps de glifos para render de texto denso, publicación en IzzyOnDroid / F-Droid, mediciones en tablet, iPadOS (Apple Pencil), reflujo de párrafos, incrustado de subconjuntos de fuentes y composición en GPU.
 
 ---
 

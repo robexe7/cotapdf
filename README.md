@@ -10,6 +10,8 @@ A blazing-fast, all-in-one **PDF reader, editor, tablet note-taking app, and CAD
 
 Created by **Robexe** ([@Robexe_](https://x.com/Robexe_)).
 
+![Cota PDF desktop and tablet showcase](docs/showcase.png)
+
 ---
 
 ## What Cota PDF is built for
@@ -29,6 +31,26 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 | **Windows 10 / 11** (x64 & ARM64) | `CotaPDF-*-instalador.exe` | Single installer installs native x64 or ARM64 binary; no admin required. |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
 | **Android** (arm64 tablets & phones) | `CotaPDF.apk` | Consistently signed in CI — updates install right on top without losing your library or notes. |
+
+---
+
+## Benchmarks vs MuPDF & Chrome PDFium
+
+![Cota PDF vs MuPDF & Chrome PDFium benchmarks](docs/benchmarks.png)
+
+Measured in-process (warm OS cache medians, no process startup or PNG encoding) on a **Snapdragon X Elite** (12-core ARM64, 16 GB RAM, Windows 11). To keep the comparison strictly apples-to-apples, `Cota (x64)`, `PyMuPDF 2.2` (MuPDF C engine), `pypdfium2 5.15.2` (Chrome PDFium C++ engine), and `pypdf 7.3.0` all ran under the **exact same x86_64 ISA**; `Cota (ARM64)` shows native ARM64 speed on the same machine.
+
+| Benchmark (lower is faster) | Cota ARM64 | Cota x64 *(same ISA)* | MuPDF (x64) | PDFium (x64) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **Open + jump to p. 50k & p. 100k** (`100,000p`, 51 MB) | **8.6 ms** | **14.1 ms** | 550.9 ms | 1,125 ms | **39×–131× faster** (`pypdf` crashes) |
+| **Open large spec** (`PDF32000_2008`, 756p, 22.5 MB) | **4.9 ms** | **5.2 ms** | 43.2 ms | 18.1 ms | **3.5×–8.9× faster** (`pypdf`: 859 ms) |
+| **Heavy CAD render @ 150 DPI** (A0, 300k strokes, 1T / 12T) | **1,493 / 372 ms** | **2,272 / 546 ms** | 5,801 ms *(1T)* | 5,979 ms *(1T)* | **2.6× (1T)** to **15.6× (MT)** faster |
+| **CAD 1200 DPI zoom tile** (1024×1024, cold / cached DL) | **190 / 7.7 ms** | **291 / 10.1 ms** | 866 / 40.8 ms | 818 ms *(cold)* | **4.0×–5.3× faster** pan/zoom (~120 FPS) |
+| **Full-doc text extraction** (756p, 2.04M chars, 1T / 12T) | **831 / 84 ms** | 1,783 / **173 ms** | 1,892 ms *(1T)* | 1,724 ms *(1T)* | **10×–22× faster** (lock-free rayon) |
+| **Dense text render @ 150 DPI** (*Attention* p. 1, 1T / 12T) | 15.7 / 10.8 ms | 21.3 / 11.2 ms | **3.4 ms** | 7.2 ms | **Honest tradeoff:** see below |
+| **Package / binary size** | **3.5–4.1 MB** | **4.1 MB** | ~63 MB wheel | ~12–20 MB | Full GUI app vs engine-only libs |
+
+> **Honest tradeoff on dense text pages:** MuPDF (`3.4 ms`) and PDFium (`7.2 ms`) currently beat Cota (`10.8–21.3 ms`, and `64 ms` vs `2.6 ms` on complex-font test pages) because they cache rasterized glyph bitmaps across calls whereas `crates/motor` currently re-rasterizes vector glyph outlines. Adding a glyph bitmap cache is on the immediate roadmap.
 
 ---
 
@@ -116,7 +138,7 @@ Tagging a version (`git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub A
 - [x] **Core Engine:** Lazy parser, xref repair, RC4/AES-128/AES-256 decryption, TrueType/CFF/Type1 fonts from scratch, CCITT G3/G4 & JBIG2, JPEG & JPEG 2000, all 7 shading types, transparency groups & all 16 blend modes, OCG layers.
 - [x] **Desktop Viewer & Editor (Windows & macOS):** Tiled multithreaded renderer, text extraction/search/editing, annotations, page organization, forms & signatures, CAD measurement suite with magnetic snap & scale detection.
 - [x] **Android Tablet & Mobile:** Touch gestures, S Pen + palm rejection, floating dockable toolbar, custom HEX/HSV colors, smart highlighter, text boxes, page management, full-text search, background autosave, Share/Export PDF.
-- [ ] **Coming next:** F-Droid / IzzyOnDroid distribution, on-tablet measurement tools, iPadOS (Apple Pencil), paragraph reflow, font subset embedding, and GPU compositing.
+- [ ] **Coming next:** Glyph bitmap cache for dense text rendering, F-Droid / IzzyOnDroid distribution, on-tablet measurement tools, iPadOS (Apple Pencil), paragraph reflow, font subset embedding, and GPU compositing.
 
 ---
 
