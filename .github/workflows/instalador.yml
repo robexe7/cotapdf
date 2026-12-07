@@ -181,7 +181,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-0 libxcb-xkb1 libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             fonts-dejavu-core fonts-liberation xvfb openbox imagemagick
 
       - name: Rust stable (x86_64)
@@ -202,10 +202,16 @@ jobs:
           ldd target/release/visor
 
           APPDIR="dist-linux/CotaPDF.AppDir"
-          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/cotapdf/fonts" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
+          mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/lib" "$APPDIR/usr/share/cotapdf/fonts" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/256x256/apps"
 
           cp target/release/visor "$APPDIR/usr/bin/cotapdf"
           chmod +x "$APPDIR/usr/bin/cotapdf"
+
+          # Bundle xkbcommon X11 libs as fallback so winit never fails dlopen on minimal distros
+          for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+            src="/usr/lib/x86_64-linux-gnu/$lib"
+            if [ -e "$src" ]; then cp -L "$src" "$APPDIR/usr/lib/$lib"; fi
+          done
 
           # Bundle lightweight fallback fonts so UI & standard PDF fonts always render on minimal distros
           for f in \
@@ -238,6 +244,7 @@ jobs:
           cat > "$APPDIR/AppRun" <<'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
+          export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
           if [ -z "${MOTOR_FONT_DIR:-}" ]; then
             export MOTOR_FONT_DIR="$HERE/usr/share/cotapdf/fonts"
           fi
@@ -256,6 +263,8 @@ jobs:
       - name: Smoke test AppImage on Xvfb (launch + screenshot)
         run: |
           set -euo pipefail
+          # Remove system libxkbcommon-x11-0 to prove the bundled fallback inside the AppImage works standalone
+          sudo apt-get purge -y libxkbcommon-x11-0 || true
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           APPIMAGE="dist-linux/CotaPDF-${VERSION}-x86_64.AppImage"
 
