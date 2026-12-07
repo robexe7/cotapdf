@@ -29,9 +29,14 @@ Los instaladores oficiales se publican en **[GitHub Releases](https://github.com
 
 | Plataforma | Paquete | Notas |
 | --- | --- | --- |
-| **Windows 10 / 11** (x64 y ARM64) | `CotaPDF-*-instalador.exe` · `CotaPDF-*-portable-*.exe` | Instalador (sin pedir administrador) o ejecutable portable `.exe` autónomo (sin DLLs). |
+| **Windows 10 / 11 Instalador** (x64 y ARM64) | `CotaPDF-*-instalador.exe` | Un solo instalador que elige automáticamente x64 o ARM64. Sin permisos de administrador. |
+| **Windows 10 / 11 Portable** (x64 y ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Ejecutable autónomo en un único archivo (cero DLLs, sin instalar; guarda `cota-settings.txt` junto al `.exe`). |
 | **macOS** (Apple Silicon e Intel) | `CotaPDF-*-macOS-universal.dmg` | Binario universal. Al no llevar firma de pago de Apple, la primera vez ábrelo con **clic derecho → Abrir**. |
-| **Android** (tablets y móviles arm64) | `CotaPDF.apk` | Firmado de forma estable en CI: las actualizaciones se instalan encima sin perder tus documentos ni anotaciones. |
+| **Android** (tablets y móviles arm64) | `CotaPDF.apk` | **Cero permisos** (ni siquiera `INTERNET`). Firmado de forma estable en CI: compatible con **Obtainium** y actualiza encima sin tocar tus carpetas ni apuntes. |
+
+**Idiomas (6 incluidos):** inglés (predeterminado), español, alemán, francés, portugués e italiano — detectados automáticamente según el idioma del sistema al abrir por primera vez.
+- **Escritorio:** pulsa el **icono de engranaje (`Ajustes` / `Settings`)** en la barra superior para cambiar de idioma al instante (o define `COTAPDF_LANG=en|es|de|fr|pt|it`).
+- **Android:** toca el **botón de idioma (`EN` / `ES` / …)** arriba a la derecha en la pantalla de Biblioteca.
 
 ---
 
@@ -76,7 +81,7 @@ Comparte exactamente el mismo motor de renderizado en Rust que el escritorio (`c
 ## Escritorio (Windows y macOS)
 
 - **Navegación:** rueda para desplazar · `Ctrl`/`Cmd` + rueda o pellizco para zoom hacia el cursor · arrastrar para mover · número + `Intro` para ir a página · `Ctrl`/`Cmd` + `0` página entera, `1` tamaño real, `2` ancho · `Ctrl`/`Cmd` + `O` abrir o arrastrar un PDF a la ventana · `L` panel de capas · `Ctrl`/`Cmd` + `F` búsqueda en segundo plano.
-- **Edición de texto y formularios:** selección de texto incluso entre páginas (`Ctrl`/`Cmd` + `C` copiar, `Ctrl`/`Cmd` + `A` seleccionar todo); al soltar aparece la barra **Copiar · Editar · Buscar · Resaltar**; `Intro` o `F2` edita el texto directamente encima. Clic en cualquier campo de formulario para rellenar texto, casillas, opciones o desplegables, o dibujar y colocar una firma guardada.
+- **Edición de texto y formularios:** selección de texto incluso entre páginas (`Ctrl`/`Cmd` + `C` copiar, `Ctrl`/`Cmd` + `A` seleccionar todo); al soltar aparece la barra **Copiar · Editar · Buscar · Resaltar**; `Intro` o `F2` edita el texto directamente encima. Los cuadros de texto añadidos (`FreeText`) se editan inline desde **Editar**, con **doble clic**, **`Intro`/`F2`** o clic con **`T`**. Clic en cualquier campo de formulario para rellenar texto, casillas, opciones o desplegables, o dibujar y colocar una firma guardada.
 - **Anotaciones y páginas:** resaltado, subrayado, tachado, ondulado, notas adhesivas, dibujo a mano alzada, rectángulos, elipses, flechas y tapado. Arrastrar para mover, redimensionar con tiradores, añadir comentarios y organizar páginas desde las miniaturas (girar, borrar, reordenar arrastrando, insertar otro PDF y extraer).
 - **Mediciones de precisión (planos y CAD):** menú **Medir** con Distancia, Longitud con tramos, Área y Perímetro, Contar elementos y Calibrar. Detección automática de escala por hoja/zona con indicador de fiabilidad, imán geométrico (`Mayús` bloquea 0°/45°/90°, `Alt` suelta el imán), totales por grupo (**Lista de medidas** / `M`) y exportación CSV lista para Excel.
 
@@ -127,8 +132,9 @@ target/release/motor editar documento.pdf 1 "texto viejo" "texto nuevo" salida.p
 
 ### Releases y empaquetado
 
-Al subir una etiqueta (`git tag v0.1.0 && git push origin v0.1.0`), GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) compila en paralelo y prepara un borrador en GitHub Releases con:
+Al subir una etiqueta (`git tag v0.1.2 && git push origin v0.1.2`), GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) compila en paralelo y prepara un borrador en GitHub Releases con:
 - **Instalador de Windows** (`x64` + `ARM64` con Inno Setup)
+- **Ejecutables portables de Windows** (`CotaPDF-*-portable-x64.exe` y `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` con `lipo` + `hdiutil`)
 - **APK firmado de Android** (`arm64-v8a` con `cargo-ndk` + Gradle)
 

@@ -29,9 +29,14 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 
 | Platform | Package | Notes |
 | --- | --- | --- |
-| **Windows 10 / 11** (x64 & ARM64) | `CotaPDF-*-instalador.exe` · `CotaPDF-*-portable-*.exe` | Installer (no admin required) or standalone single-file portable `.exe` (zero DLLs). |
+| **Windows 10 / 11 Installer** (x64 & ARM64) | `CotaPDF-*-instalador.exe` | Single installer that picks x64 or ARM64 automatically. No admin rights required. |
+| **Windows 10 / 11 Portable** (x64 & ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Standalone single-file executable (zero DLLs, no installation; stores `cota-settings.txt` alongside the `.exe`). |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
-| **Android** (arm64 tablets & phones) | `CotaPDF.apk` | Consistently signed in CI — updates install right on top without losing your library or notes. |
+| **Android** (arm64 tablets & phones) | `CotaPDF.apk` | **Zero permissions** (not even `INTERNET`). Consistently signed in CI — works with **Obtainium** and updates in place without touching your library or notes. |
+
+**Languages (6 built-in):** English (default), Español, Deutsch, Français, Português, Italiano — auto-detected from your OS on first launch.
+- **Desktop:** click the **gear icon (`Settings`)** in the top toolbar to switch language anytime (or set `COTAPDF_LANG=en|es|de|fr|pt|it`).
+- **Android:** tap the **language pill (`EN` / `ES` / …)** in the top-right corner of the Library screen.
 
 ---
 
@@ -76,7 +81,7 @@ Built on the exact same Rust rendering core as the desktop app (`crates/movil` +
 ## Desktop App (Windows & macOS)
 
 - **Navigation:** Scroll to pan · `Ctrl`/`Cmd` + scroll or pinch to zoom toward cursor · drag to pan · type page number + `Enter` to jump · `Ctrl`/`Cmd` + `0` fit page, `1` actual size, `2` fit width · `Ctrl`/`Cmd` + `O` open or drag-and-drop a PDF · `L` layer panel · `Ctrl`/`Cmd` + `F` background full-text search.
-- **Text Editing & Forms:** Select text across pages (`Ctrl`/`Cmd` + `C` copy, `Ctrl`/`Cmd` + `A` select all); release selection for quick **Copy · Edit · Search · Highlight** bar; press `Enter` or `F2` to edit text directly in place. Click any form field to fill text, checkboxes, radios, or dropdowns, or draw & stamp a saved signature.
+- **Text Editing & Forms:** Select text across pages (`Ctrl`/`Cmd` + `C` copy, `Ctrl`/`Cmd` + `A` select all); release selection for quick **Copy · Edit · Search · Highlight** bar; press `Enter` or `F2` to edit text directly in place. Placed text boxes (`FreeText`) can be edited inline via **Edit**, **double-click**, **`Enter`/`F2`**, or clicking with **`T`**. Click any form field to fill text, checkboxes, radios, or dropdowns, or draw & stamp a saved signature.
 - **Annotations & Page Management:** Highlight, underline, strikethrough, squiggly, sticky notes, freehand ink, rectangles, ellipses, arrows, and whiteout redaction boxes. Drag to move, resize with handles, add comments, or organize pages from the thumbnail sidebar (rotate, delete, drag-reorder, insert another PDF, extract).
 - **Precision Measurements (Plans & CAD):** **Measure** menu with Distance, Polyline Length, Area & Perimeter, Element Counter, and Calibration. Automatic scale detection per sheet/zone with reliability badges, magnetic geometric snapping (`Shift` locks 0°/45°/90°, `Alt` disables snap), grouped totals (**Measure List** / `M`), and CSV export ready for Excel.
 
@@ -127,8 +132,9 @@ target/release/motor editar document.pdf 1 "old text" "new text" out.pdf
 
 ### Releases & Packaging
 
-Tagging a version (`git tag v0.1.0 && git push origin v0.1.0`) triggers GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) to build in parallel and draft a GitHub Release containing:
+Tagging a version (`git tag v0.1.2 && git push origin v0.1.2`) triggers GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) to build in parallel and draft a GitHub Release containing:
 - **Windows installer** (`x64` + `ARM64` via Inno Setup)
+- **Windows portable executables** (`CotaPDF-*-portable-x64.exe` and `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` via `lipo` + `hdiutil`)
 - **Signed Android APK** (`arm64-v8a` via `cargo-ndk` + Gradle)
 
