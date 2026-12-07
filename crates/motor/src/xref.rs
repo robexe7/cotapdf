@@ -155,7 +155,7 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
                     Some(Token::Int(c)) if c >= 0 => c as usize,
                     _ => return Err(Error::syntax("subsección xref sin contador")),
                 };
-                let start = start.max(0) as usize;
+                let mut start = start.max(0) as usize;
                 for i in 0..count {
                     lex.skip_ws();
                     let (off, generation, kind) = match fast_entry(data, lex.pos()) {
@@ -180,6 +180,11 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
                             (o, g, k)
                         }
                     };
+                    // Some producers write `1 N` instead of `0 N` for a subsection starting with
+                    // the object-0 free-list head `0000000000 65535 f` (e.g. PDF-HUL-140).
+                    if i == 0 && start == 1 && kind == b'f' && off == 0 && generation == 65535 {
+                        start = 0;
+                    }
                     let e = if kind == b'n' {
                         XrefEntry::Offset { offset: off, generation }
                     } else {

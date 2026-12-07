@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use super::color::ColorSpace;
+use super::color::{ColorSpace, RenderIntent};
 use crate::codec::{ccitt, jbig2};
 use crate::document::Document;
 use crate::error::{Error, Result};
@@ -167,8 +167,6 @@ struct DecodedMeta {
     w: usize,
     h: usize,
     n: usize,
-    /// True when an Adobe APP14 CMYK/YCCK JPEG carries inverted CMYK samples.
-    adobe_cmyk: bool,
     /// Optional embedded alpha channel (e.g. JPXDecode with /SMaskInData).
     embedded_alpha: Option<Vec<u8>>,
 }
@@ -278,13 +276,6 @@ fn bit_sample(row: &[u8], idx: usize, bpc: u32) -> u32 {
     }
 }
 
-/// ¿Lleva el JPEG la marca APP14 de Adobe? (sus CMYK van invertidos)
-fn has_adobe_marker(raw: &[u8]) -> bool {
-    raw.windows(9)
-        .take(64 * 1024)
-        .any(|w| w[0] == 0xFF && w[1] == 0xEE && &w[4..9] == b"Adobe")
-}
-
 /// Decodes a JPEG stream into interleaved 8-bit samples plus color-space metadata.
 fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, DecodedMeta)> {
     use zune_jpeg::zune_core::colorspace::ColorSpace as ZCs;
@@ -313,28 +304,27 @@ fn decode_jpeg(raw: &[u8]) -> Result<(Vec<u8>, DecodedMeta)> {
         .info()
         .ok_or_else(|| Error::invalid("JPEG sin cabecera"))?;
     if is_ycck {
-        // Convert raw YCCK (Y, Cb, Cr, K) to 4-channel CMYK samples (keeping Adobe's inverted
-        // convention intact so PDF /Decode [1 0 1 0 1 0 1 0] or the adobe_cmyk fallback inverts
-        // exactly once).
+        // ISO 32000-1 §7.4.8 (DCTDecode): YCCK encodes (255 - C, 255 - M, 255 - Y) in YCbCr
+        // and passes K through directly. Any Adobe/Photoshop inversion is expressed by the
+        // PDF /Decode array [1 0 1 0 1 0 1 0].
         for px in data.chunks_exact_mut(4) {
             let y = px[0] as f32;
             let cb = px[1] as f32 - 128.0;
             let cr = px[2] as f32 - 128.0;
-            px[0] = (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
-            px[1] = (y - 0.344136 * cb - 0.714136 * cr)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            px[2] = (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+            px[0] = 255 - (y + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+            px[1] = 255
+                - (y - 0.344136 * cb - 0.714136 * cr)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            px[2] = 255 - (y + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
         }
     }
-    let adobe_cmyk = n == 4 && has_adobe_marker(raw);
     Ok((
         data,
         DecodedMeta {
             w: info.width as usize,
             h: info.height as usize,
             n,
-            adobe_cmyk,
             embedded_alpha: None,
         },
     ))
@@ -372,7 +362,6 @@ fn decode_jpx(raw: &[u8]) -> Result<(Vec<u8>, DecodedMeta)> {
             w,
             h,
             n,
-            adobe_cmyk: false,
             embedded_alpha,
         },
     ))
@@ -385,7 +374,22 @@ pub fn decode(
     resources: Option<&Dict>,
     fill: [u8; 3],
 ) -> Result<Arc<Image>> {
+    decode_with_intent(doc, s, resources, fill, RenderIntent::RelativeColorimetric)
+}
+
+/// Decodes an image with an explicit graphics-state rendering intent (overridden by `/Intent` if set).
+pub fn decode_with_intent(
+    doc: &Document,
+    s: &Stream,
+    resources: Option<&Dict>,
+    fill: [u8; 3],
+    intent: RenderIntent,
+) -> Result<Arc<Image>> {
     let d = &s.dict;
+    let intent = d
+        .get_name(b"Intent")
+        .and_then(RenderIntent::from_name)
+        .unwrap_or(intent);
     let int = |k: &[u8]| {
         d.get(k)
             .and_then(|o| doc.resolve(o).ok())
@@ -453,58 +457,72 @@ pub fn decode(
         None => ColorSpace::Gray,
     };
     // Codec channel count wins if it differs (e.g. JPXDecode omitting /ColorSpace).
-    let mut adobe_cmyk = false;
     if let Some(m) = &meta {
-        adobe_cmyk = m.adobe_cmyk;
         if cs.ncomps() != m.n {
             cs = match m.n {
                 1 => ColorSpace::Gray,
-                4 => ColorSpace::Cmyk,
+                4 => ColorSpace::device_cmyk(doc),
                 _ => ColorSpace::Rgb,
             };
         }
     }
     let n = cs.ncomps();
-    // Apply PDF /Decode when its channel count matches the decoded samples. For Adobe APP14
-    // CMYK/YCCK JPEGs without an explicit /Decode array, default to inverted [1 0 1 0 1 0 1 0]
-    // so we invert once (never twice).
     let ranges: Vec<(f32, f32)> = match &decode_arr {
         Some(v) if v.len() >= 2 * n => v.chunks(2).take(n).map(|c| (c[0], c[1])).collect(),
-        _ if adobe_cmyk && n == 4 => vec![(1.0, 0.0); 4],
         _ => cs.default_decode(bpc),
     };
     let max = ((1u32 << bpc) - 1) as f32;
     let stride = (w * n * bpc as usize).div_ceil(8);
     let mut comps = vec![0.0f32; n];
 
+    // Fast SIMD batch path for 8-bit ICC images (including PDF/X-4 CMYK OutputIntent images).
+    let default_01 = ranges.iter().all(|&(a, b)| a == 0.0 && b == 1.0);
+    let mut done_batch = false;
+    if bpc == 8 && step == 1 && default_01 && data.len() >= ow * oh * n {
+        if let ColorSpace::Icc { icc, .. } = &cs {
+            let mut rgb_buf = vec![0u8; ow * oh * 3];
+            if icc.transform_u8(&data[..ow * oh * n], &mut rgb_buf, intent) {
+                for (px, dst) in rgb_buf.chunks_exact(3).zip(rgba.chunks_exact_mut(4)) {
+                    dst[0] = px[0];
+                    dst[1] = px[1];
+                    dst[2] = px[2];
+                    dst[3] = 255;
+                }
+                done_batch = true;
+            }
+        }
+    }
+
     // Caché para 8 bits en un solo canal (lo más común en planos escaneados).
-    let lut: Option<Vec<[u8; 3]>> = (n == 1 && bpc <= 8).then(|| {
+    let lut: Option<Vec<[u8; 3]>> = (!done_batch && n == 1 && bpc <= 8).then(|| {
         (0..=max as u32)
             .map(|v| {
                 let (a, b) = ranges[0];
-                cs.to_rgb8(&[a + v as f32 / max * (b - a)])
+                cs.to_rgb8_intent(&[a + v as f32 / max * (b - a)], intent)
             })
             .collect()
     });
     let indexed = matches!(cs, ColorSpace::Indexed { .. });
 
-    for oy in 0..oh {
-        let row = data.get(oy * step * stride..).unwrap_or(&[]);
-        for ox in 0..ow {
-            let x = ox * step;
-            let o = (oy * ow + ox) * 4;
-            let rgb = if let Some(lut) = &lut {
-                lut[bit_sample(row, x, bpc).min(max as u32) as usize]
-            } else {
-                for (i, c) in comps.iter_mut().enumerate() {
-                    let v = bit_sample(row, x * n + i, bpc) as f32;
-                    let (a, b) = ranges.get(i).copied().unwrap_or((0.0, 1.0));
-                    *c = a + v / max * (b - a);
-                }
-                cs.to_rgb8(&comps)
-            };
-            rgba[o..o + 3].copy_from_slice(&rgb);
-            rgba[o + 3] = 255;
+    if !done_batch {
+        for oy in 0..oh {
+            let row = data.get(oy * step * stride..).unwrap_or(&[]);
+            for ox in 0..ow {
+                let x = ox * step;
+                let o = (oy * ow + ox) * 4;
+                let rgb = if let Some(lut) = &lut {
+                    lut[bit_sample(row, x, bpc).min(max as u32) as usize]
+                } else {
+                    for (i, c) in comps.iter_mut().enumerate() {
+                        let v = bit_sample(row, x * n + i, bpc) as f32;
+                        let (a, b) = ranges.get(i).copied().unwrap_or((0.0, 1.0));
+                        *c = a + v / max * (b - a);
+                    }
+                    cs.to_rgb8_intent(&comps, intent)
+                };
+                rgba[o..o + 3].copy_from_slice(&rgb);
+                rgba[o + 3] = 255;
+            }
         }
     }
 
@@ -540,7 +558,7 @@ pub fn decode(
                                     _ => &ColorSpace::Rgb,
                                 }
                             };
-                            Some(m_cs.to_rgb8(&vals))
+                            Some(m_cs.to_rgb8_intent(&vals, intent))
                         }
                     });
                 (rgba, ow, oh) = match_mask(rgba, ow, oh, &alpha);

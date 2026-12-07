@@ -6,8 +6,10 @@
 //! que cae fuera del mosaico: así el zoom profundo en un plano solo cuesta lo
 //! que se ve.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use super::color::IccProfile;
 use super::geom::{BBox, Matrix, Pt, Seg};
 use super::image::Image;
 use super::shading::{Shading, Tiling};
@@ -144,6 +146,32 @@ pub enum Item {
     PopClip,
 }
 
+/// Spot ink plate definition (name + alternate CMYK at 100% tint).
+#[derive(Debug, Clone)]
+pub struct SpotPlate {
+    pub name: Vec<u8>,
+    pub alt_cmyk: [f32; 4],
+}
+
+/// Plate-aware CMYK + spot paint specification for overprint and CMYK transparency blending.
+#[derive(Debug, Clone, Copy)]
+pub struct CmykColor {
+    /// Process CMYK ink values in 0..=255.
+    pub cmyk: [u8; 4],
+    /// Spot plate coverages in 0..=255 (up to 4 spot plates).
+    pub spots: [u8; 4],
+    /// Bitmask of plates written (bits 0..3 = C,M,Y,K; bits 4..7 = spot 0..3; 0xFF = knockout).
+    pub mask: u8,
+}
+
+/// Optional CMYK + spot compositing metadata, populated only on pages using overprint
+/// (`op`/`OP`) or CMYK transparency blending (`/CS /DeviceCMYK`).
+pub struct CmykScene {
+    pub spots: Vec<SpotPlate>,
+    pub paints: HashMap<usize, CmykColor>,
+    pub output_intent: Option<Arc<IccProfile>>,
+}
+
 #[derive(Default)]
 pub struct DisplayList {
     pub items: Vec<Item>,
@@ -153,6 +181,8 @@ pub struct DisplayList {
     pub pts: Vec<Pt>,
     /// Funciones del PDF que esta página usa y aún no soportamos (sin repetir).
     pub warnings: Vec<String>,
+    /// Optional plate-aware CMYK/overprint metadata (None on normal RGB pages).
+    pub cmyk: Option<Box<CmykScene>>,
     /// Índice espacial construido la primera vez que se pinta la página.
     index: OnceLock<Option<SpatialIndex>>,
 }

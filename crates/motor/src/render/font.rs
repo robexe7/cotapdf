@@ -63,11 +63,20 @@ enum Encoding {
     Map(CodeMap),
 }
 
+/// Type 3 font program: each glyph is a PDF content stream in `/CharProcs`.
+pub struct Type3Font {
+    pub matrix: Matrix,
+    pub resources: Option<Dict>,
+    pub char_procs: HashMap<u32, Arc<[u8]>>,
+}
+
 pub struct Font {
     encoding: Encoding,
     is_cid: bool,
     widths: Widths,
     program: Option<Arc<Program>>,
+    /// Type 3 glyph content streams, if `/Subtype /Type3`.
+    pub type3: Option<Arc<Type3Font>>,
     /// Fuente simple incrustada: código → glifo.
     simple_gids: Option<Vec<u32>>,
     cid_to_gid: Option<Vec<u16>>,
@@ -213,6 +222,7 @@ impl Font {
                 is_cid: true,
                 widths: Widths::Cid { default, map },
                 program,
+                type3: None,
                 simple_gids: None,
                 cid_to_gid,
                 unicode,
@@ -222,21 +232,18 @@ impl Font {
             };
         }
 
-        if subtype == b"Type3" {
-            warnings.push("fuentes Type3".into());
-        }
-
         // --- Fuente simple ---
+        let is_type3 = subtype == b"Type3";
         let fd = get(d, b"FontDescriptor").and_then(|o| o.as_dict().cloned());
         let flags = fd.as_ref().and_then(|f| f.get_int(b"Flags")).unwrap_or(0);
         let symbolic = flags & 4 != 0;
         let first = d.get_int(b"FirstChar").unwrap_or(0).max(0) as u32;
-        let missing = fd
+        let mut missing = fd
             .as_ref()
             .and_then(|f| f.get(b"MissingWidth"))
             .and_then(|o| o.as_f64())
             .unwrap_or(0.0) as f32;
-        let w: Vec<f32> = get(d, b"Widths")
+        let mut w: Vec<f32> = get(d, b"Widths")
             .and_then(|o| {
                 o.as_array().map(|a| {
                     a.iter()
@@ -295,6 +302,77 @@ impl Font {
             if let Some(ch) = cp.and_then(char::from_u32) {
                 uni.insert(code, ch.to_string());
             }
+        }
+
+        if is_type3 {
+            let fm_vals: Vec<f64> = get(d, b"FontMatrix")
+                .and_then(|o| {
+                    o.as_array().map(|a| {
+                        a.iter()
+                            .map(|v| doc.resolve(v).ok().and_then(|v| v.as_f64()).unwrap_or(0.0))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default();
+            let matrix = Matrix::from_slice(&fm_vals)
+                .unwrap_or(Matrix::new(0.001, 0.0, 0.0, 0.001, 0.0, 0.0));
+            // Type 3 widths are in glyph space; scale into standard 1000-unit em space
+            // so `width(code) / 1000.0` yields the exact advance in text space.
+            let scale = matrix.a.hypot(matrix.b) as f32 * 1000.0;
+            if scale > 0.0 {
+                for v in &mut w {
+                    *v *= scale;
+                }
+                missing *= scale;
+            }
+            let resources = get(d, b"Resources").and_then(|o| o.as_dict().cloned());
+            let mut char_procs: HashMap<u32, Arc<[u8]>> = HashMap::new();
+            if let Some(cp_dict) = get(d, b"CharProcs").and_then(|o| o.as_dict().cloned()) {
+                for code in 0..256u32 {
+                    let gname: Option<Vec<u8>> = names[code as usize].clone().or_else(|| {
+                        let cp = base_table[code as usize] as u32;
+                        (cp != 0)
+                            .then(|| unicode_to_name(cp).map(|s| s.as_bytes().to_vec()))
+                            .flatten()
+                    });
+                    let Some(gname) = gname else { continue };
+                    let Some(proc_obj) = cp_dict.get(&gname) else {
+                        continue;
+                    };
+                    let Ok(resolved) = doc.resolve(proc_obj) else {
+                        continue;
+                    };
+                    let Some(stream) = resolved.as_stream() else {
+                        continue;
+                    };
+                    if let Ok(bytes) = doc.decode_stream(stream) {
+                        char_procs.insert(code, Arc::from(bytes));
+                    }
+                }
+            }
+            let (ascent, descent) = vertical_metrics(fd.as_ref());
+            return Font {
+                name: String::from_utf8_lossy(&base_font).into_owned(),
+                flags,
+                reverse: OnceLock::new(),
+                ascent,
+                descent,
+                encoding: Encoding::Simple,
+                is_cid: false,
+                widths: Widths::Simple { first, w, missing },
+                program: None,
+                type3: Some(Arc::new(Type3Font {
+                    matrix,
+                    resources,
+                    char_procs,
+                })),
+                simple_gids: None,
+                cid_to_gid: None,
+                unicode: uni,
+                fallback: None,
+                cache: Mutex::new(HashMap::new()),
+                warnings,
+            };
         }
 
         let (program, kind) = load_program(doc, fd.as_ref());
@@ -369,6 +447,7 @@ impl Font {
             is_cid: false,
             widths: Widths::Simple { first, w, missing },
             program,
+            type3: None,
             simple_gids,
             cid_to_gid: None,
             unicode: uni,

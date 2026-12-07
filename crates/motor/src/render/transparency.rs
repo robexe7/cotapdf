@@ -59,7 +59,7 @@ impl Blend {
     }
 
     /// Mezcla de un canal (modos separables). cb = fondo, cs = fuente.
-    fn channel(self, cb: f32, cs: f32) -> f32 {
+    pub(crate) fn channel(self, cb: f32, cs: f32) -> f32 {
         match self {
             Blend::Multiply => cb * cs,
             Blend::Screen => cb + cs - cb * cs,

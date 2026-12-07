@@ -1,7 +1,203 @@
 //! Espacios de color PDF convertidos a RGB de pantalla.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::document::Document;
 use crate::object::{Dict, Object};
+
+/// PDF rendering intent (ISO 32000-1 §8.6.5.8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RenderIntent {
+    Perceptual = 0,
+    #[default]
+    RelativeColorimetric = 1,
+    Saturation = 2,
+    AbsoluteColorimetric = 3,
+}
+
+impl RenderIntent {
+    pub fn from_name(name: &[u8]) -> Option<RenderIntent> {
+        match name {
+            b"Perceptual" => Some(RenderIntent::Perceptual),
+            b"RelativeColorimetric" => Some(RenderIntent::RelativeColorimetric),
+            b"Saturation" => Some(RenderIntent::Saturation),
+            b"AbsoluteColorimetric" => Some(RenderIntent::AbsoluteColorimetric),
+            _ => None,
+        }
+    }
+
+    fn to_moxcms(self) -> moxcms::RenderingIntent {
+        match self {
+            RenderIntent::Perceptual => moxcms::RenderingIntent::Perceptual,
+            RenderIntent::RelativeColorimetric => moxcms::RenderingIntent::RelativeColorimetric,
+            RenderIntent::Saturation => moxcms::RenderingIntent::Saturation,
+            RenderIntent::AbsoluteColorimetric => moxcms::RenderingIntent::AbsoluteColorimetric,
+        }
+    }
+}
+
+/// A single-step (src -> sRGB) or two-step PDF/X soft-proofing (src -> OutputIntent -> sRGB) transform.
+enum IccTransform {
+    Direct(Arc<moxcms::Transform8BitExecutor>),
+    ViaOutputIntent {
+        to_oi: Arc<moxcms::Transform8BitExecutor>,
+        oi_to_srgb: Arc<moxcms::Transform8BitExecutor>,
+    },
+}
+
+impl IccTransform {
+    fn transform(&self, src: &[u8], dst_rgb: &mut [u8], src_n: usize) -> bool {
+        match self {
+            IccTransform::Direct(x) => x.transform(src, dst_rgb).is_ok(),
+            IccTransform::ViaOutputIntent { to_oi, oi_to_srgb } => {
+                let pixels = src.len() / src_n;
+                if pixels == 1 {
+                    let mut cmyk = [0u8; 4];
+                    to_oi.transform(src, &mut cmyk).is_ok()
+                        && oi_to_srgb.transform(&cmyk, dst_rgb).is_ok()
+                } else {
+                    let mut cmyk = vec![0u8; pixels * 4];
+                    to_oi.transform(src, &mut cmyk).is_ok()
+                        && oi_to_srgb.transform(&cmyk, dst_rgb).is_ok()
+                }
+            }
+        }
+    }
+}
+
+/// Parsed ICC v2/v4 color profile with lazily cached sRGB transforms per rendering intent.
+pub struct IccProfile {
+    pub n: usize,
+    profile: moxcms::ColorProfile,
+    /// Optional document `/OutputIntents` CMYK profile for PDF/X soft-proofing.
+    output_intent: Option<Arc<IccProfile>>,
+    /// True when this profile IS the document's `/OutputIntents` profile (always displayed
+    /// colorimetrically to sRGB regardless of the graphics state's `ri` source intent).
+    is_output_intent: bool,
+    xforms: [OnceLock<Option<IccTransform>>; 4],
+}
+
+impl std::fmt::Debug for IccProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IccProfile").field("n", &self.n).finish()
+    }
+}
+
+impl IccProfile {
+    pub fn from_bytes(
+        bytes: &[u8],
+        expected_n: Option<usize>,
+        output_intent: Option<Arc<IccProfile>>,
+        is_output_intent: bool,
+    ) -> Option<Arc<IccProfile>> {
+        let profile = moxcms::ColorProfile::new_from_slice(bytes).ok()?;
+        let profile_n = match profile.color_space {
+            moxcms::DataColorSpace::Gray => 1,
+            moxcms::DataColorSpace::Rgb | moxcms::DataColorSpace::Lab => 3,
+            moxcms::DataColorSpace::Cmyk => 4,
+            _ => return None,
+        };
+        if let Some(en) = expected_n {
+            if en != profile_n {
+                return None;
+            }
+        }
+        Some(Arc::new(IccProfile {
+            n: profile_n,
+            profile,
+            output_intent,
+            is_output_intent,
+            xforms: [
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+                OnceLock::new(),
+            ],
+        }))
+    }
+
+    fn layout(&self) -> Option<moxcms::Layout> {
+        match self.n {
+            1 => Some(moxcms::Layout::Gray),
+            3 => Some(moxcms::Layout::Rgb),
+            4 => Some(moxcms::Layout::Rgba), // moxcms uses 4-channel Rgba layout for CMYK
+            _ => None,
+        }
+    }
+
+    fn direct_srgb(&self, intent: RenderIntent) -> Option<Arc<moxcms::Transform8BitExecutor>> {
+        let src_layout = self.layout()?;
+        let srgb = moxcms::ColorProfile::new_srgb();
+        let opts = moxcms::TransformOptions {
+            rendering_intent: intent.to_moxcms(),
+            ..Default::default()
+        };
+        self.profile
+            .create_transform_8bit(src_layout, &srgb, moxcms::Layout::Rgb, opts)
+            .ok()
+    }
+
+    fn transform_for(&self, intent: RenderIntent) -> Option<&IccTransform> {
+        let effective = if self.is_output_intent {
+            RenderIntent::RelativeColorimetric
+        } else {
+            intent
+        };
+        self.xforms[effective as usize]
+            .get_or_init(|| {
+                if let Some(oi) = &self.output_intent {
+                    if let (Some(src_layout), Some(oi_srgb)) = (
+                        self.layout(),
+                        oi.direct_srgb(RenderIntent::RelativeColorimetric),
+                    ) {
+                        let opts = moxcms::TransformOptions {
+                            rendering_intent: effective.to_moxcms(),
+                            ..Default::default()
+                        };
+                        if let Ok(to_oi) = self.profile.create_transform_8bit(
+                            src_layout,
+                            &oi.profile,
+                            moxcms::Layout::Rgba,
+                            opts,
+                        ) {
+                            return Some(IccTransform::ViaOutputIntent {
+                                to_oi,
+                                oi_to_srgb: oi_srgb,
+                            });
+                        }
+                    }
+                }
+                self.direct_srgb(effective).map(IccTransform::Direct)
+            })
+            .as_ref()
+    }
+
+    pub fn to_rgb(&self, c: &[f32], intent: RenderIntent) -> Option<[f32; 3]> {
+        let xform = self.transform_for(intent)?;
+        let mut src = [0u8; 4];
+        for i in 0..self.n {
+            let v = c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+            src[i] = (v * 255.0 + 0.5) as u8;
+        }
+        let mut dst = [0u8; 3];
+        if !xform.transform(&src[..self.n], &mut dst, self.n) {
+            return None;
+        }
+        Some([
+            dst[0] as f32 / 255.0,
+            dst[1] as f32 / 255.0,
+            dst[2] as f32 / 255.0,
+        ])
+    }
+
+    /// Batch-converts interleaved 8-bit samples (`pixels * n` bytes) into sRGB (`pixels * 3` bytes).
+    pub fn transform_u8(&self, src: &[u8], dst_rgb: &mut [u8], intent: RenderIntent) -> bool {
+        let Some(xform) = self.transform_for(intent) else {
+            return false;
+        };
+        xform.transform(src, dst_rgb, self.n)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum ColorSpace {
@@ -9,6 +205,10 @@ pub enum ColorSpace {
     Rgb,
     Cmyk,
     Lab,
+    Icc {
+        icc: Arc<IccProfile>,
+        fallback: Box<ColorSpace>,
+    },
     Indexed {
         base: Box<ColorSpace>,
         hival: u32,
@@ -17,6 +217,7 @@ pub enum ColorSpace {
     /// Separation / DeviceN: tintas planas convertidas con su función.
     Tint {
         n: usize,
+        names: Vec<Vec<u8>>,
         alt: Box<ColorSpace>,
         func: Option<Function>,
     },
@@ -25,11 +226,23 @@ pub enum ColorSpace {
 }
 
 impl ColorSpace {
+    /// DeviceCMYK resolved against the document's `/OutputIntents` CMYK ICC profile if present.
+    pub fn device_cmyk(doc: &Document) -> ColorSpace {
+        match doc.output_intent_cmyk() {
+            Some(icc) => ColorSpace::Icc {
+                icc,
+                fallback: Box::new(ColorSpace::Cmyk),
+            },
+            None => ColorSpace::Cmyk,
+        }
+    }
+
     pub fn ncomps(&self) -> usize {
         match self {
             ColorSpace::Gray | ColorSpace::Indexed { .. } | ColorSpace::Pattern(_) => 1,
             ColorSpace::Rgb | ColorSpace::Lab => 3,
             ColorSpace::Cmyk => 4,
+            ColorSpace::Icc { icc, .. } => icc.n,
             ColorSpace::Tint { n, .. } => *n,
         }
     }
@@ -38,6 +251,7 @@ impl ColorSpace {
     pub fn initial(&self) -> Vec<f32> {
         match self {
             ColorSpace::Cmyk => vec![0.0, 0.0, 0.0, 1.0],
+            ColorSpace::Icc { icc, .. } if icc.n == 4 => vec![0.0, 0.0, 0.0, 1.0],
             ColorSpace::Tint { n, .. } => vec![1.0; *n],
             _ => vec![0.0; self.ncomps()],
         }
@@ -53,6 +267,10 @@ impl ColorSpace {
     }
 
     pub fn to_rgb(&self, c: &[f32]) -> [f32; 3] {
+        self.to_rgb_intent(c, RenderIntent::RelativeColorimetric)
+    }
+
+    pub fn to_rgb_intent(&self, c: &[f32], intent: RenderIntent) -> [f32; 3] {
         let g = |i: usize| c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
         match self {
             ColorSpace::Gray => [g(0); 3],
@@ -63,6 +281,9 @@ impl ColorSpace {
                 c.get(1).copied().unwrap_or(0.0),
                 c.get(2).copied().unwrap_or(0.0),
             ),
+            ColorSpace::Icc { icc, fallback } => icc
+                .to_rgb(c, intent)
+                .unwrap_or_else(|| fallback.to_rgb_intent(c, intent)),
             ColorSpace::Indexed {
                 base,
                 hival,
@@ -85,17 +306,17 @@ impl ColorSpace {
                 if n <= 4 {
                     let mut comps = [0.0f32; 4];
                     fill(&mut comps[..n]);
-                    base.to_rgb(&comps[..n])
+                    base.to_rgb_intent(&comps[..n], intent)
                 } else {
                     let mut comps = vec![0.0f32; n];
                     fill(&mut comps);
-                    base.to_rgb(&comps)
+                    base.to_rgb_intent(&comps, intent)
                 }
             }
-            ColorSpace::Tint { n, alt, func } => match func {
+            ColorSpace::Tint { n, alt, func, .. } => match func {
                 Some(f) => {
                     let out = f.eval(&c[..(*n).min(c.len())]);
-                    alt.to_rgb(&out)
+                    alt.to_rgb_intent(&out, intent)
                 }
                 None => {
                     // Sin función usable: la tinta se muestra como gris.
@@ -104,14 +325,18 @@ impl ColorSpace {
                 }
             },
             ColorSpace::Pattern(base) => match base {
-                Some(b) => b.to_rgb(c),
+                Some(b) => b.to_rgb_intent(c, intent),
                 None => [0.5; 3],
             },
         }
     }
 
     pub fn to_rgb8(&self, c: &[f32]) -> [u8; 3] {
-        let [r, g, b] = self.to_rgb(c);
+        self.to_rgb8_intent(c, RenderIntent::RelativeColorimetric)
+    }
+
+    pub fn to_rgb8_intent(&self, c: &[f32], intent: RenderIntent) -> [u8; 3] {
+        let [r, g, b] = self.to_rgb_intent(c, intent);
         [
             (r * 255.0 + 0.5) as u8,
             (g * 255.0 + 0.5) as u8,
@@ -139,7 +364,7 @@ impl ColorSpace {
             Object::Name(n) => match n.as_slice() {
                 b"DeviceGray" | b"G" | b"CalGray" => Some(ColorSpace::Gray),
                 b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(ColorSpace::Rgb),
-                b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::Cmyk),
+                b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::device_cmyk(doc)),
                 b"Pattern" => Some(ColorSpace::Pattern(None)),
                 other => {
                     let res = resources?;
@@ -153,21 +378,27 @@ impl ColorSpace {
                 match kind {
                     b"DeviceGray" | b"CalGray" | b"G" => Some(ColorSpace::Gray),
                     b"DeviceRGB" | b"CalRGB" | b"RGB" => Some(ColorSpace::Rgb),
-                    b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::Cmyk),
+                    b"DeviceCMYK" | b"CMYK" => Some(ColorSpace::device_cmyk(doc)),
                     b"Lab" => Some(ColorSpace::Lab),
                     b"ICCBased" => {
-                        let s = doc.resolve(a.get(1)?).ok()?;
+                        let stream_obj = a.get(1)?;
+                        let s = doc.resolve(stream_obj).ok()?;
                         let d = s.as_dict()?;
-                        if let Some(alt) = d.get(b"Alternate") {
-                            if let Some(cs) = Self::parse_depth(doc, alt, resources, depth + 1) {
-                                return Some(cs);
-                            }
+                        let fallback = d
+                            .get(b"Alternate")
+                            .and_then(|alt| Self::parse_depth(doc, alt, resources, depth + 1))
+                            .unwrap_or_else(|| match d.get_int(b"N") {
+                                Some(1) => ColorSpace::Gray,
+                                Some(4) => ColorSpace::device_cmyk(doc),
+                                _ => ColorSpace::Rgb,
+                            });
+                        if let Some(icc) = doc.icc_profile(stream_obj) {
+                            return Some(ColorSpace::Icc {
+                                icc,
+                                fallback: Box::new(fallback),
+                            });
                         }
-                        match d.get_int(b"N") {
-                            Some(1) => Some(ColorSpace::Gray),
-                            Some(4) => Some(ColorSpace::Cmyk),
-                            _ => Some(ColorSpace::Rgb),
-                        }
+                        Some(fallback)
                     }
                     b"Indexed" | b"I" => {
                         let base = Self::parse_depth(doc, a.get(1)?, resources, depth + 1)?;
@@ -185,17 +416,27 @@ impl ColorSpace {
                         })
                     }
                     b"Separation" | b"DeviceN" => {
-                        let n = if kind == b"Separation" {
-                            1
+                        let names: Vec<Vec<u8>> = if kind == b"Separation" {
+                            vec![a
+                                .get(1)
+                                .and_then(|o| o.as_name())
+                                .unwrap_or(b"")
+                                .to_vec()]
                         } else {
-                            doc.resolve(a.get(1)?).ok()?.as_array()?.len().max(1)
+                            doc.resolve(a.get(1)?)
+                                .ok()?
+                                .as_array()?
+                                .iter()
+                                .map(|o| o.as_name().unwrap_or(b"").to_vec())
+                                .collect()
                         };
-                        // Separation /All = registro (todas las tintas): negro.
+                        let n = names.len().max(1);
                         if kind == b"Separation"
-                            && a.get(1).and_then(|o| o.as_name()) == Some(b"None")
+                            && names.first().map(|v| v.as_slice()) == Some(b"None")
                         {
                             return Some(ColorSpace::Tint {
                                 n,
+                                names,
                                 alt: Box::new(ColorSpace::Gray),
                                 func: None,
                             });
@@ -205,6 +446,7 @@ impl ColorSpace {
                         let func = a.get(3).and_then(|f| Function::parse(doc, f));
                         Some(ColorSpace::Tint {
                             n,
+                            names,
                             alt: Box::new(alt),
                             func,
                         })
@@ -222,13 +464,67 @@ impl ColorSpace {
     }
 }
 
+/// Realistic SWOP/FOGRA-like CMYK to sRGB conversion used when no ICC profile
+/// or `/OutputIntents` profile is embedded (same polynomial approximation used by Poppler).
 pub fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
-    // Conversión simple; un perfil de color real llegará con la gestión ICC.
-    [
-        (1.0 - c) * (1.0 - k),
-        (1.0 - m) * (1.0 - k),
-        (1.0 - y) * (1.0 - k),
-    ]
+    let c1 = 1.0 - c;
+    let m1 = 1.0 - m;
+    let y1 = 1.0 - y;
+    let k1 = 1.0 - k;
+
+    let mut r = 0.0f32;
+    let mut g = 0.0f32;
+    let mut b = 0.0f32;
+
+    // 16-corner trilinear interpolation in CMYK -> sRGB (Poppler GfxDeviceCMYKColorSpace).
+    let x = c1 * m1 * y1 * k1; // 0 0 0 0 (white)
+    r += x;
+    g += x;
+    b += x;
+    let x = c1 * m1 * y1 * k; // 0 0 0 1 (black)
+    r += 0.1373 * x;
+    g += 0.1216 * x;
+    b += 0.1255 * x;
+    let x = c1 * m1 * y * k1; // 0 0 1 0 (yellow)
+    r += x;
+    g += 0.9490 * x;
+    let x = c1 * m1 * y * k; // 0 0 1 1
+    r += 0.1098 * x;
+    g += 0.1020 * x;
+    let x = c1 * m * y1 * k1; // 0 1 0 0 (magenta)
+    r += 0.9255 * x;
+    b += 0.5490 * x;
+    let x = c1 * m * y1 * k; // 0 1 0 1
+    r += 0.1412 * x;
+    let x = c1 * m * y * k1; // 0 1 1 0 (red)
+    r += 0.9294 * x;
+    g += 0.1098 * x;
+    b += 0.1412 * x;
+    let x = c1 * m * y * k; // 0 1 1 1
+    r += 0.1333 * x;
+    let x = c * m1 * y1 * k1; // 1 0 0 0 (cyan)
+    g += 0.6784 * x;
+    b += 0.9373 * x;
+    let x = c * m1 * y1 * k; // 1 0 0 1
+    g += 0.0588 * x;
+    b += 0.1412 * x;
+    let x = c * m1 * y * k1; // 1 0 1 0 (green)
+    g += 0.6510 * x;
+    b += 0.3137 * x;
+    let x = c * m1 * y * k; // 1 0 1 1
+    g += 0.0745 * x;
+    let x = c * m * y1 * k1; // 1 1 0 0 (blue)
+    r += 0.1804 * x;
+    g += 0.1922 * x;
+    b += 0.5725 * x;
+    let x = c * m * y1 * k; // 1 1 0 1
+    b += 0.0078 * x;
+    let x = c * m * y * k1; // 1 1 1 0 (CMY dark)
+    r += 0.2118 * x;
+    g += 0.2119 * x;
+    b += 0.2235 * x;
+
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
 }
 
 fn lab_to_rgb(l: f32, a: f32, b: f32) -> [f32; 3] {

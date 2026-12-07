@@ -6,7 +6,8 @@ use crate::sync::LockExt;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use super::display::{DisplayList, Item, QueryResult};
+use super::color::{cmyk_to_rgb, RenderIntent};
+use super::display::{CmykColor, CmykScene, DisplayList, Item, QueryResult};
 use super::geom::{axis_rect, flatten, BBox, Matrix, Polylines};
 use super::pixmap::{Mask, Pixmap};
 use super::raster::Rasterizer;
@@ -351,6 +352,10 @@ fn paint_leaf(
 /// Pinta `list` en `pix`. `m` lleva de coordenadas de página a píxeles de `pix`
 /// (para un mosaico basta con añadir la traslación al origen del mosaico).
 pub fn paint(list: &DisplayList, m: &Matrix, base: &mut Pixmap) {
+    if let Some(scene) = &list.cmyk {
+        paint_cmyk(list, scene, m, base);
+        return;
+    }
     let (w, h) = (base.width, base.height);
     let scale = m.expansion() as f32;
     let inv = m.invert();
@@ -907,4 +912,494 @@ pub fn render_page_parallel(
         out.blit(&p, x, y);
     }
     out
+}
+
+/// Plate-aware CMYK (+ up to 4 spot inks) rasterizer for pages using overprint (`op`/`OP`/`OPM`)
+/// or CMYK transparency blending (`/Group << /CS /DeviceCMYK >>`).
+fn paint_cmyk(list: &DisplayList, scene: &CmykScene, m: &Matrix, base: &mut Pixmap) {
+    struct CmykLayer {
+        data: Vec<u8>, // w * h * 9: [C, M, Y, K, S0, S1, S2, S3, A]
+        rect: [u32; 4],
+        alpha: f32,
+        blend: transparency::Blend,
+        smask: Option<Arc<transparency::SoftMask>>,
+    }
+
+    #[inline]
+    fn plate_val(c: CmykColor, p: usize) -> u32 {
+        if p < 4 {
+            c.cmyk[p] as u32
+        } else {
+            c.spots[p - 4] as u32
+        }
+    }
+
+    #[inline]
+    fn blend_cmyk_span(
+        buf: &mut [u8],
+        w: u32,
+        clip: &Clip,
+        y: u32,
+        x: u32,
+        covs: &[u8],
+        color: CmykColor,
+        alpha: u32,
+    ) {
+        if color.mask == 0 || y < clip.y0 || y >= clip.y1 {
+            return;
+        }
+        let x0 = x.max(clip.x0);
+        let x1 = (x + covs.len() as u32).min(clip.x1);
+        if x0 >= x1 {
+            return;
+        }
+        let mask_data = clip.mask.as_deref().map(|m| m.data.as_slice());
+        for px in x0..x1 {
+            let cov = covs[(px - x) as usize] as u32;
+            let mut a = (cov * alpha + 127) / 255;
+            if let Some(md) = mask_data {
+                let m = md[(y * w + px) as usize] as u32;
+                a = (a * m + 127) / 255;
+            }
+            if a == 0 {
+                continue;
+            }
+            let o = ((y * w + px) * 9) as usize;
+            let da = buf[o + 8] as u32;
+            let inv = 255 - a;
+            if da == 255 {
+                for p in 0..8 {
+                    if (color.mask & (1 << p)) != 0 {
+                        let sv = plate_val(color, p);
+                        buf[o + p] = ((sv * a + buf[o + p] as u32 * inv + 127) / 255) as u8;
+                    }
+                }
+            } else {
+                let out_a = a + (da * inv + 127) / 255;
+                if out_a > 0 {
+                    let denom = out_a * 255;
+                    let half = denom / 2;
+                    for p in 0..8 {
+                        if (color.mask & (1 << p)) != 0 {
+                            let sv = plate_val(color, p);
+                            let num = sv * a * 255 + buf[o + p] as u32 * da * inv;
+                            buf[o + p] = ((num + half) / denom).min(255) as u8;
+                        }
+                    }
+                    buf[o + 8] = out_a.min(255) as u8;
+                }
+            }
+        }
+    }
+
+    let (w, h) = (base.width, base.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let scale = m.expansion() as f32;
+    let npix = (w as usize) * (h as usize);
+    let mut canvas = vec![0u8; npix * 9];
+    for px in canvas.chunks_exact_mut(9) {
+        px[8] = 255; // opaque paper white
+    }
+    // Tracks pixels whose final sRGB value already lives in `base` (drawn by Image/Shade/Tiling).
+    let mut rgb_valid = vec![0u8; npix];
+    let mut any_rgb_valid = false;
+
+    let flush_cmyk_rect = |canvas: &[u8],
+                           rgb_valid: &mut [u8],
+                           base: &mut Pixmap,
+                           x0: u32,
+                           y0: u32,
+                           x1: u32,
+                           y1: u32| {
+        let nspots = scene.spots.len().min(4);
+        let mut coords: Vec<usize> = Vec::new();
+        let mut cmyk_batch: Vec<u8> = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let pi = (y * w + x) as usize;
+                if rgb_valid[pi] != 0 {
+                    continue;
+                }
+                let px = &canvas[pi * 9..pi * 9 + 9];
+                let mut c = [
+                    px[0] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[2] as f32 / 255.0,
+                    px[3] as f32 / 255.0,
+                ];
+                for s in 0..nspots {
+                    let t = px[4 + s] as f32 / 255.0;
+                    if t > 0.0 {
+                        let alt = scene.spots[s].alt_cmyk;
+                        for ch in 0..4 {
+                            c[ch] = 1.0 - (1.0 - c[ch]) * (1.0 - t * alt[ch]);
+                        }
+                    }
+                }
+                coords.push(pi);
+                for ch in 0..4 {
+                    cmyk_batch.push((c[ch].clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                }
+                rgb_valid[pi] = 1;
+            }
+        }
+        if coords.is_empty() {
+            return;
+        }
+        if let Some(oi) = &scene.output_intent {
+            let mut rgb_buf = vec![0u8; coords.len() * 3];
+            if oi.transform_u8(&cmyk_batch, &mut rgb_buf, RenderIntent::RelativeColorimetric) {
+                for (&pi, rgb) in coords.iter().zip(rgb_buf.chunks_exact(3)) {
+                    let o = pi * 4;
+                    base.data[o] = rgb[0];
+                    base.data[o + 1] = rgb[1];
+                    base.data[o + 2] = rgb[2];
+                    base.data[o + 3] = 255;
+                }
+                return;
+            }
+        }
+        for (&pi, cm) in coords.iter().zip(cmyk_batch.chunks_exact(4)) {
+            let [r, g, b] = cmyk_to_rgb(
+                cm[0] as f32 / 255.0,
+                cm[1] as f32 / 255.0,
+                cm[2] as f32 / 255.0,
+                cm[3] as f32 / 255.0,
+            );
+            let o = pi * 4;
+            base.data[o] = (r * 255.0 + 0.5) as u8;
+            base.data[o + 1] = (g * 255.0 + 0.5) as u8;
+            base.data[o + 2] = (b * 255.0 + 0.5) as u8;
+            base.data[o + 3] = 255;
+        }
+    };
+
+    let mut ras = Rasterizer::new(w, h);
+    let mut stroker = Stroker::new();
+    let mut lines = Polylines::default();
+    let mut dashed = Polylines::default();
+    let mut pattern: Vec<f32> = Vec::new();
+    let mut masks = transparency::MaskCache::default();
+    let mut layers: Vec<CmykLayer> = Vec::new();
+
+    let full = Clip {
+        x0: 0,
+        y0: 0,
+        x1: w,
+        y1: h,
+        mask: None,
+    };
+    let mut clips: Vec<Clip> = Vec::new();
+    let mut cur_clip = full.clone();
+    let mut cur_view = cur_clip.bbox();
+    let mut skip = 0usize;
+
+    for (idx, item) in list.items.iter().enumerate() {
+        if skip > 0 {
+            match item {
+                Item::PushClip { .. } | Item::PushGroup { .. } => skip += 1,
+                Item::PopClip | Item::PopGroup => skip -= 1,
+                _ => {}
+            }
+            continue;
+        }
+
+        let fallback_cmyk = |rgb: [u8; 3]| CmykColor {
+            cmyk: [255 - rgb[0], 255 - rgb[1], 255 - rgb[2], 0],
+            spots: [0; 4],
+            mask: 0xFF,
+        };
+
+        match item {
+            Item::Fill {
+                path,
+                even_odd,
+                color,
+                alpha,
+                bbox,
+            } => {
+                if !bbox.transform(m).expand(1.0).intersects(&cur_view) {
+                    continue;
+                }
+                let cc = scene
+                    .paints
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or_else(|| fallback_cmyk(*color));
+                if cc.mask == 0 {
+                    continue;
+                }
+                lines.clear();
+                flatten(list.path(*path).iter(), m, &mut lines);
+                for (pts, _) in lines.iter() {
+                    if pts.len() > 1 {
+                        ras.add_polygon(pts);
+                    }
+                }
+                let a = (alpha * 255.0) as u32;
+                let dst: &mut [u8] = match layers.last_mut() {
+                    Some(l) => &mut l.data,
+                    None => &mut canvas,
+                };
+                ras.render(*even_odd, |y, x, c| {
+                    blend_cmyk_span(dst, w, &cur_clip, y, x, c, cc, a);
+                });
+            }
+            Item::Stroke {
+                path,
+                style,
+                color,
+                alpha,
+                bbox,
+            } => {
+                let dev_w = style.width * scale;
+                let hw = dev_w.max(1.0) * 0.5;
+                if !bbox.transform(m).expand(hw + 2.0).intersects(&cur_view) {
+                    continue;
+                }
+                let cc = scene
+                    .paints
+                    .get(&idx)
+                    .copied()
+                    .unwrap_or_else(|| fallback_cmyk(*color));
+                if cc.mask == 0 {
+                    continue;
+                }
+                lines.clear();
+                flatten(list.path(*path).iter(), m, &mut lines);
+                let mut use_dash = false;
+                if !style.dash.is_empty() {
+                    pattern.clear();
+                    pattern.extend(style.dash.iter().map(|d| d * scale));
+                    use_dash =
+                        stroke::dash(&lines, &pattern, style.dash_phase * scale, &mut dashed);
+                }
+                let params = StrokeParams {
+                    half_width: hw,
+                    cap: style.cap,
+                    join: style.join,
+                    miter_limit: style.miter_limit,
+                };
+                stroker.stroke(if use_dash { &dashed } else { &lines }, &params, &mut ras);
+                let thin = if dev_w > 0.0 && dev_w < 1.0 {
+                    dev_w.max(0.35)
+                } else {
+                    1.0
+                };
+                let a = (alpha * thin * 255.0) as u32;
+                let dst: &mut [u8] = match layers.last_mut() {
+                    Some(l) => &mut l.data,
+                    None => &mut canvas,
+                };
+                ras.render(false, |y, x, c| {
+                    blend_cmyk_span(dst, w, &cur_clip, y, x, c, cc, a);
+                });
+            }
+            Item::PushGroup {
+                bbox,
+                alpha,
+                blend,
+                smask,
+            } => {
+                let r = cur_clip.intersect(&bbox.transform(m).expand(2.0));
+                if r.is_empty() || *alpha <= 0.0 {
+                    skip = 1;
+                    continue;
+                }
+                layers.push(CmykLayer {
+                    data: vec![0u8; npix * 9],
+                    rect: [r.x0, r.y0, r.x1, r.y1],
+                    alpha: *alpha,
+                    blend: *blend,
+                    smask: smask.clone(),
+                });
+            }
+            Item::PopGroup => {
+                let Some(l) = layers.pop() else { continue };
+                let mask = l.smask.as_ref().map(|sm| masks.get(sm, m, w, h));
+                let dst: &mut [u8] = match layers.last_mut() {
+                    Some(p) => &mut p.data,
+                    None => &mut canvas,
+                };
+                let [x0, y0, x1, y1] = l.rect;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let pi = (y * w + x) as usize;
+                        let o = pi * 9;
+                        let mut sa = (l.data[o + 8] as f32 / 255.0) * l.alpha;
+                        if let Some(mk) = &mask {
+                            sa *= mk[pi] as f32 / 255.0;
+                        }
+                        if sa <= 0.0 {
+                            continue;
+                        }
+                        let da = dst[o + 8] as f32 / 255.0;
+                        let out_a = sa + da * (1.0 - sa);
+                        if out_a <= 0.0 {
+                            continue;
+                        }
+                        for p in 0..8 {
+                            let b_ink = dst[o + p] as f32 / 255.0;
+                            let s_ink = l.data[o + p] as f32 / 255.0;
+                            let blended_ink = if l.blend == transparency::Blend::Normal {
+                                s_ink
+                            } else {
+                                // ISO 32000-1 §11.3.5: subtractive CMYK blending converts ink to
+                                // reflectance (1 - ink), applies the blend mode, and converts back.
+                                (1.0 - l.blend.channel(1.0 - b_ink, 1.0 - s_ink)).clamp(0.0, 1.0)
+                            };
+                            let c_res = (1.0 - sa) * da * b_ink
+                                + sa * (1.0 - da) * s_ink
+                                + sa * da * blended_ink;
+                            dst[o + p] = ((c_res / out_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                        dst[o + 8] = (out_a.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+            }
+            Item::PushClip {
+                path,
+                even_odd,
+                bbox,
+            } => {
+                let dev = bbox.transform(m);
+                if !dev.intersects(&cur_view) {
+                    skip = 1;
+                    continue;
+                }
+                if let Some(r) = axis_rect(list.path(*path).iter(), m) {
+                    let c = cur_clip.intersect(&r);
+                    if c.is_empty() {
+                        skip = 1;
+                    } else {
+                        cur_view = c.bbox();
+                        cur_clip = c.clone();
+                        clips.push(c);
+                    }
+                } else {
+                    let mut bounds = cur_clip.intersect(&dev.expand(1.0));
+                    if bounds.is_empty() {
+                        skip = 1;
+                        continue;
+                    }
+                    let mut new = Mask::new(w, h, 0);
+                    lines.clear();
+                    flatten(list.path(*path).iter(), m, &mut lines);
+                    for (pts, _) in lines.iter() {
+                        if pts.len() > 1 {
+                            ras.add_polygon(pts);
+                        }
+                    }
+                    let parent = cur_clip.mask.as_deref();
+                    ras.render(*even_odd, |y, x, c| {
+                        let o = (y * w + x) as usize;
+                        let dst = &mut new.data[o..o + c.len()];
+                        match parent {
+                            Some(p) => {
+                                let src = &p.data[o..o + c.len()];
+                                for i in 0..c.len() {
+                                    dst[i] = ((c[i] as u32 * src[i] as u32 + 127) / 255) as u8;
+                                }
+                            }
+                            None => dst.copy_from_slice(c),
+                        }
+                    });
+                    bounds.mask = Some(Arc::new(new));
+                    cur_view = bounds.bbox();
+                    cur_clip = bounds.clone();
+                    clips.push(bounds);
+                }
+            }
+            Item::PopClip => {
+                clips.pop();
+                cur_clip = clips.last().cloned().unwrap_or_else(|| full.clone());
+                cur_view = cur_clip.bbox();
+            }
+            Item::Image { bbox, .. } | Item::Shade { bbox, .. } | Item::Tiling { bbox, .. } => {
+                let dev = bbox.transform(m);
+                if !dev.intersects(&cur_view) {
+                    continue;
+                }
+                let r = cur_clip.intersect(&dev.expand(2.0));
+                if r.is_empty() {
+                    continue;
+                }
+                flush_cmyk_rect(&canvas, &mut rgb_valid, base, r.x0, r.y0, r.x1, r.y1);
+                any_rgb_valid = true;
+                paint_leaf(
+                    list,
+                    item,
+                    m,
+                    scale,
+                    1.0,
+                    &cur_view,
+                    None,
+                    &cur_clip,
+                    base,
+                    &mut ras,
+                    &mut lines,
+                    &mut dashed,
+                    &mut stroker,
+                    &mut pattern,
+                );
+            }
+        }
+    }
+
+    if any_rgb_valid {
+        flush_cmyk_rect(&canvas, &mut rgb_valid, base, 0, 0, w, h);
+        return;
+    }
+
+    // Flatten CMYK + spot plates into 4-channel CMYK and convert to sRGB via OutputIntent ICC.
+    let mut cmyk_bytes = vec![0u8; npix * 4];
+    let nspots = scene.spots.len().min(4);
+    for (pi, px) in canvas.chunks_exact(9).enumerate() {
+        let mut c = [
+            px[0] as f32 / 255.0,
+            px[1] as f32 / 255.0,
+            px[2] as f32 / 255.0,
+            px[3] as f32 / 255.0,
+        ];
+        for s in 0..nspots {
+            let t = px[4 + s] as f32 / 255.0;
+            if t > 0.0 {
+                let alt = scene.spots[s].alt_cmyk;
+                for ch in 0..4 {
+                    c[ch] = 1.0 - (1.0 - c[ch]) * (1.0 - t * alt[ch]);
+                }
+            }
+        }
+        let o = pi * 4;
+        for ch in 0..4 {
+            cmyk_bytes[o + ch] = (c[ch].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    }
+
+    if let Some(oi) = &scene.output_intent {
+        let mut rgb_buf = vec![0u8; npix * 3];
+        if oi.transform_u8(&cmyk_bytes, &mut rgb_buf, RenderIntent::RelativeColorimetric) {
+            for (rgb, dst) in rgb_buf.chunks_exact(3).zip(base.data.chunks_exact_mut(4)) {
+                dst[0] = rgb[0];
+                dst[1] = rgb[1];
+                dst[2] = rgb[2];
+                dst[3] = 255;
+            }
+            return;
+        }
+    }
+    for (cm, dst) in cmyk_bytes.chunks_exact(4).zip(base.data.chunks_exact_mut(4)) {
+        let [r, g, b] = cmyk_to_rgb(
+            cm[0] as f32 / 255.0,
+            cm[1] as f32 / 255.0,
+            cm[2] as f32 / 255.0,
+            cm[3] as f32 / 255.0,
+        );
+        dst[0] = (r * 255.0 + 0.5) as u8;
+        dst[1] = (g * 255.0 + 0.5) as u8;
+        dst[2] = (b * 255.0 + 0.5) as u8;
+        dst[3] = 255;
+    }
 }

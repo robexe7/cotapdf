@@ -7,9 +7,8 @@ use std::sync::Arc;
 
 use memchr::memmem;
 
-use super::color::ColorSpace;
-use super::display::PathRef;
-use super::display::{DisplayList, Item, StrokeStyle};
+use super::color::{ColorSpace, RenderIntent};
+use super::display::{CmykColor, CmykScene, DisplayList, Item, PathRef, SpotPlate, StrokeStyle};
 use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt, Seg};
 use super::image;
@@ -71,14 +70,20 @@ struct GState {
     ctm: Matrix,
     fill_cs: ColorSpace,
     stroke_cs: ColorSpace,
+    fill_comps: Vec<f32>,
+    stroke_comps: Vec<f32>,
     fill: [u8; 3],
     stroke: [u8; 3],
     fill_paint: Option<Paint>,
     stroke_paint: Option<Paint>,
     fill_alpha: f32,
     stroke_alpha: f32,
+    op_fill: bool,
+    op_stroke: bool,
+    opm: i64,
     blend: Blend,
     smask: Option<Arc<SoftMask>>,
+    intent: RenderIntent,
     line_width: f64,
     cap: Cap,
     join: Join,
@@ -96,14 +101,20 @@ impl GState {
             ctm,
             fill_cs: ColorSpace::Gray,
             stroke_cs: ColorSpace::Gray,
+            fill_comps: vec![0.0],
+            stroke_comps: vec![0.0],
             fill: [0, 0, 0],
             stroke: [0, 0, 0],
             fill_paint: None,
             stroke_paint: None,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            op_fill: false,
+            op_stroke: false,
+            opm: 0,
             blend: Blend::Normal,
             smask: None,
+            intent: RenderIntent::RelativeColorimetric,
             line_width: 1.0,
             cap: Cap::Butt,
             join: Join::Miter,
@@ -132,6 +143,7 @@ struct PendingImage {
     stream: Stream,
     res: Dict,
     fill: [u8; 3],
+    intent: RenderIntent,
     item: usize,
 }
 
@@ -178,6 +190,14 @@ pub struct Interpreter<'d> {
     cur_op: (usize, usize),
     /// Operación de texto en curso: (operando, operador, tipo, nº de cadena).
     show_ctx: Option<((usize, usize), (usize, usize), u8, usize)>,
+    /// True when the page may use overprint or CMYK transparency blending and we record CmykColor per item.
+    cmyk_track: bool,
+    /// True once overprint or non-Normal CMYK blending was actually emitted on this page.
+    cmyk_used: bool,
+    /// True when the page or an active Form XObject has `/Group << /CS /DeviceCMYK >>`.
+    in_cmyk_group: bool,
+    cmyk_spots: Vec<SpotPlate>,
+    cmyk_paints: HashMap<usize, CmykColor>,
 }
 
 /// Trozo de contenido: stream de origen, inicio y largo en los datos unidos.
@@ -210,6 +230,35 @@ pub fn build_annotations(doc: &Document, page: &Page) -> Result<DisplayList> {
         None => None,
     }
     .unwrap_or_default();
+    let page_cmyk_group = page
+        .dict
+        .get(b"Group")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            let cs = doc.resolve(d.get(b"CS")?).ok()?;
+            Some(cs.as_name() == Some(b"DeviceCMYK"))
+        })
+        .unwrap_or(false);
+    let has_op_gstate = resources
+        .get(b"ExtGState")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            for (_, v) in d.iter() {
+                let Ok(gs) = doc.resolve(v) else { continue };
+                let Some(gd) = gs.as_dict() else { continue };
+                let op = gd.get(b"op").and_then(|o| o.as_bool()).unwrap_or(false);
+                let op_s = gd.get(b"OP").and_then(|o| o.as_bool()).unwrap_or(false);
+                if op || op_s {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        })
+        .unwrap_or(false);
+    it.in_cmyk_group = page_cmyk_group;
+    it.cmyk_track = page_cmyk_group || has_op_gstate;
     it.annotations(page, &resources);
     it.decode_images();
     let open = it.gs.clips;
@@ -233,6 +282,35 @@ fn build_with(doc: &Document, page: &Page, with_text: bool, annots: bool) -> Res
         None => None,
     }
     .unwrap_or_default();
+    let page_cmyk_group = page
+        .dict
+        .get(b"Group")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            let cs = doc.resolve(d.get(b"CS")?).ok()?;
+            Some(cs.as_name() == Some(b"DeviceCMYK"))
+        })
+        .unwrap_or(false);
+    let has_op_gstate = resources
+        .get(b"ExtGState")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            for (_, v) in d.iter() {
+                let Ok(gs) = doc.resolve(v) else { continue };
+                let Some(gd) = gs.as_dict() else { continue };
+                let op = gd.get(b"op").and_then(|o| o.as_bool()).unwrap_or(false);
+                let op_s = gd.get(b"OP").and_then(|o| o.as_bool()).unwrap_or(false);
+                if op || op_s {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        })
+        .unwrap_or(false);
+    it.in_cmyk_group = page_cmyk_group;
+    it.cmyk_track = page_cmyk_group || has_op_gstate;
     let timing = std::env::var_os("MOTOR_TIMING").is_some();
     let t = std::time::Instant::now();
     let (data, segs) = page_contents(doc, page);
@@ -265,6 +343,13 @@ fn build_with(doc: &Document, page: &Page, with_text: bool, annots: bool) -> Res
     for _ in 0..open {
         it.list.items.push(Item::PopClip);
     }
+    if it.cmyk_used {
+        it.list.cmyk = Some(Box::new(CmykScene {
+            spots: it.cmyk_spots,
+            paints: it.cmyk_paints,
+            output_intent: doc.output_intent_cmyk(),
+        }));
+    }
     Ok((it.list, text))
 }
 
@@ -293,6 +378,35 @@ pub fn extract_text(doc: &Document, page: &Page) -> Result<TextPage> {
         None => None,
     }
     .unwrap_or_default();
+    let page_cmyk_group = page
+        .dict
+        .get(b"Group")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            let cs = doc.resolve(d.get(b"CS")?).ok()?;
+            Some(cs.as_name() == Some(b"DeviceCMYK"))
+        })
+        .unwrap_or(false);
+    let has_op_gstate = resources
+        .get(b"ExtGState")
+        .and_then(|g| doc.resolve(g).ok())
+        .and_then(|g| {
+            let d = g.as_dict()?;
+            for (_, v) in d.iter() {
+                let Ok(gs) = doc.resolve(v) else { continue };
+                let Some(gd) = gs.as_dict() else { continue };
+                let op = gd.get(b"op").and_then(|o| o.as_bool()).unwrap_or(false);
+                let op_s = gd.get(b"OP").and_then(|o| o.as_bool()).unwrap_or(false);
+                if op || op_s {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        })
+        .unwrap_or(false);
+    it.in_cmyk_group = page_cmyk_group;
+    it.cmyk_track = page_cmyk_group || has_op_gstate;
     let (data, segs) = page_contents(doc, page);
     it.src = segs;
     it.run(&data, &resources);
@@ -394,6 +508,11 @@ impl<'d> Interpreter<'d> {
             spans: Vec::new(),
             cur_op: (0, 0),
             show_ctx: None,
+            cmyk_track: false,
+            cmyk_used: false,
+            in_cmyk_group: false,
+            cmyk_spots: Vec::new(),
+            cmyk_paints: HashMap::new(),
         }
     }
 
@@ -556,7 +675,16 @@ impl<'d> Interpreter<'d> {
                     self.ext_gstate(name, res);
                 }
             }
-            b"ri" | b"i" => {}
+            b"ri" => {
+                if let Some(intent) = a
+                    .first()
+                    .and_then(|o| o.as_name())
+                    .and_then(RenderIntent::from_name)
+                {
+                    self.gs.intent = intent;
+                }
+            }
+            b"i" => {}
 
             // --- Construcción de trazados ---
             b"m" if a.len() >= 2 => {
@@ -638,45 +766,58 @@ impl<'d> Interpreter<'d> {
             b"g" => {
                 self.gs.fill_paint = None;
                 self.gs.fill_cs = ColorSpace::Gray;
-                self.gs.fill = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
+                let v = n(0) as f32;
+                self.gs.fill_comps = vec![v];
+                self.gs.fill = ColorSpace::Gray.to_rgb8(&[v]);
             }
             b"G" => {
                 self.gs.stroke_paint = None;
                 self.gs.stroke_cs = ColorSpace::Gray;
-                self.gs.stroke = ColorSpace::Gray.to_rgb8(&[n(0) as f32]);
+                let v = n(0) as f32;
+                self.gs.stroke_comps = vec![v];
+                self.gs.stroke = ColorSpace::Gray.to_rgb8(&[v]);
             }
             b"rg" => {
                 self.gs.fill_paint = None;
                 self.gs.fill_cs = ColorSpace::Rgb;
-                self.gs.fill = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
+                let c = [n(0) as f32, n(1) as f32, n(2) as f32];
+                self.gs.fill_comps = c.to_vec();
+                self.gs.fill = ColorSpace::Rgb.to_rgb8(&c);
             }
             b"RG" => {
                 self.gs.stroke_paint = None;
                 self.gs.stroke_cs = ColorSpace::Rgb;
-                self.gs.stroke = ColorSpace::Rgb.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32]);
+                let c = [n(0) as f32, n(1) as f32, n(2) as f32];
+                self.gs.stroke_comps = c.to_vec();
+                self.gs.stroke = ColorSpace::Rgb.to_rgb8(&c);
             }
             b"k" => {
                 self.gs.fill_paint = None;
-                self.gs.fill_cs = ColorSpace::Cmyk;
-                self.gs.fill =
-                    ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+                self.gs.fill_cs = ColorSpace::device_cmyk(self.doc);
+                let c = [n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32];
+                self.gs.fill_comps = c.to_vec();
+                self.gs.fill = self.gs.fill_cs.to_rgb8_intent(&c, self.gs.intent);
             }
             b"K" => {
                 self.gs.stroke_paint = None;
-                self.gs.stroke_cs = ColorSpace::Cmyk;
-                self.gs.stroke =
-                    ColorSpace::Cmyk.to_rgb8(&[n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32]);
+                self.gs.stroke_cs = ColorSpace::device_cmyk(self.doc);
+                let c = [n(0) as f32, n(1) as f32, n(2) as f32, n(3) as f32];
+                self.gs.stroke_comps = c.to_vec();
+                self.gs.stroke = self.gs.stroke_cs.to_rgb8_intent(&c, self.gs.intent);
             }
             b"cs" | b"CS" => {
                 if let Some(o) = a.first() {
                     let cs = ColorSpace::parse(self.doc, o, Some(res)).unwrap_or(ColorSpace::Gray);
-                    let rgb = cs.to_rgb8(&cs.initial());
+                    let init = cs.initial();
+                    let rgb = cs.to_rgb8_intent(&init, self.gs.intent);
                     if op == b"cs" {
                         self.gs.fill_cs = cs;
+                        self.gs.fill_comps = init;
                         self.gs.fill = rgb;
                         self.gs.fill_paint = None;
                     } else {
                         self.gs.stroke_cs = cs;
+                        self.gs.stroke_comps = init;
                         self.gs.stroke = rgb;
                         self.gs.stroke_paint = None;
                     }
@@ -698,7 +839,7 @@ impl<'d> Interpreter<'d> {
                     (ColorSpace::Pattern(base), Some(name)) => {
                         let base_rgb = base
                             .as_ref()
-                            .map(|b| b.to_rgb8(&comps))
+                            .map(|b| b.to_rgb8_intent(&comps, self.gs.intent))
                             .unwrap_or([0, 0, 0]);
                         match self.load_pattern(name, res) {
                             Some(PatDef::Shade(sh, pm)) => {
@@ -716,13 +857,15 @@ impl<'d> Interpreter<'d> {
                         }
                     }
                     (ColorSpace::Pattern(_), None) => ([160, 160, 160], None),
-                    _ => (cs.to_rgb8(&comps), None),
+                    _ => (cs.to_rgb8_intent(&comps, self.gs.intent), None),
                 };
                 if fill {
                     self.gs.fill = rgb;
+                    self.gs.fill_comps = comps;
                     self.gs.fill_paint = paint;
                 } else {
                     self.gs.stroke = rgb;
+                    self.gs.stroke_comps = comps;
                     self.gs.stroke_paint = paint;
                 }
             }
@@ -793,14 +936,14 @@ impl<'d> Interpreter<'d> {
             b"Tj" => {
                 if let Some(s) = a.first().and_then(|o| o.as_string()) {
                     self.set_show_ctx(0, b'j', 0);
-                    self.show(s);
+                    self.show(s, res);
                 }
             }
             b"'" => {
                 self.td(0.0, -self.gs.text.leading);
                 if let Some(s) = a.first().and_then(|o| o.as_string()) {
                     self.set_show_ctx(0, b'\'', 0);
-                    self.show(s);
+                    self.show(s, res);
                 }
             }
             b"\"" if a.len() >= 3 => {
@@ -809,7 +952,7 @@ impl<'d> Interpreter<'d> {
                 self.td(0.0, -self.gs.text.leading);
                 if let Some(s) = a[2].as_string() {
                     self.set_show_ctx(2, b'"', 0);
-                    self.show(s);
+                    self.show(s, res);
                 }
             }
             b"TJ" => {
@@ -820,7 +963,7 @@ impl<'d> Interpreter<'d> {
                             Object::String(s) => {
                                 self.set_show_ctx(0, b'J', elem);
                                 elem += 1;
-                                self.show(s)
+                                self.show(s, res)
                             }
                             o => {
                                 let adj = num(o);
@@ -970,6 +1113,7 @@ impl<'d> Interpreter<'d> {
             self.list.items.push(Item::PopClip);
             return;
         }
+        let item_idx = self.list.items.len();
         self.list.items.push(Item::Fill {
             path,
             even_odd,
@@ -977,6 +1121,9 @@ impl<'d> Interpreter<'d> {
             alpha: self.gs.fill_alpha,
             bbox,
         });
+        if self.cmyk_track {
+            self.record_cmyk(item_idx, true);
+        }
     }
 
     fn emit_stroke(&mut self, path: PathRef, bbox: BBox) {
@@ -1018,6 +1165,7 @@ impl<'d> Interpreter<'d> {
                 s
             }
         };
+        let item_idx = self.list.items.len();
         self.list.items.push(Item::Stroke {
             path,
             style,
@@ -1025,6 +1173,184 @@ impl<'d> Interpreter<'d> {
             alpha: self.gs.stroke_alpha,
             bbox: bbox.expand(grow),
         });
+        if self.cmyk_track {
+            self.record_cmyk(item_idx, false);
+        }
+    }
+
+    /// Computes plate-aware CMYK + spot paint for `item_idx` (ISO 32000-1 §8.6.7).
+    fn record_cmyk(&mut self, item_idx: usize, fill: bool) {
+        let (cs, comps, op, opm, rgb) = if fill {
+            (
+                self.gs.fill_cs.clone(),
+                self.gs.fill_comps.clone(),
+                self.gs.op_fill,
+                self.gs.opm,
+                self.gs.fill,
+            )
+        } else {
+            (
+                self.gs.stroke_cs.clone(),
+                self.gs.stroke_comps.clone(),
+                self.gs.op_stroke,
+                self.gs.opm,
+                self.gs.stroke,
+            )
+        };
+        if op || (self.in_cmyk_group && self.gs.blend != Blend::Normal) {
+            self.cmyk_used = true;
+        }
+        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        let g = |i: usize| comps.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let paint = match &cs {
+            ColorSpace::Cmyk => {
+                let cmyk = [to_u8(g(0)), to_u8(g(1)), to_u8(g(2)), to_u8(g(3))];
+                let mask = if !op {
+                    0xFF
+                } else if opm == 0 {
+                    0x0F
+                } else {
+                    ((cmyk[0] > 0) as u8)
+                        | (((cmyk[1] > 0) as u8) << 1)
+                        | (((cmyk[2] > 0) as u8) << 2)
+                        | (((cmyk[3] > 0) as u8) << 3)
+                };
+                CmykColor {
+                    cmyk,
+                    spots: [0; 4],
+                    mask,
+                }
+            }
+            ColorSpace::Icc { icc, .. } if icc.n == 4 => {
+                let cmyk = [to_u8(g(0)), to_u8(g(1)), to_u8(g(2)), to_u8(g(3))];
+                let mask = if !op {
+                    0xFF
+                } else if opm == 0 {
+                    0x0F
+                } else {
+                    ((cmyk[0] > 0) as u8)
+                        | (((cmyk[1] > 0) as u8) << 1)
+                        | (((cmyk[2] > 0) as u8) << 2)
+                        | (((cmyk[3] > 0) as u8) << 3)
+                };
+                CmykColor {
+                    cmyk,
+                    spots: [0; 4],
+                    mask,
+                }
+            }
+            ColorSpace::Gray => {
+                let k = to_u8(1.0 - g(0));
+                // Per ISO 32000-1 §8.6.7, DeviceGray knocks out C/M/Y even when OPM=1,
+                // while preserving spot colorant plates when op=true.
+                CmykColor {
+                    cmyk: [0, 0, 0, k],
+                    spots: [0; 4],
+                    mask: if op { 0x0F } else { 0xFF },
+                }
+            }
+            ColorSpace::Tint {
+                n,
+                names,
+                alt,
+                func,
+            } => {
+                if names.len() == 1 && names[0] == b"None" {
+                    CmykColor {
+                        cmyk: [0; 4],
+                        spots: [0; 4],
+                        mask: 0,
+                    }
+                } else if names.len() == 1 && names[0] == b"All" {
+                    let t = to_u8(g(0));
+                    CmykColor {
+                        cmyk: [t, t, t, t],
+                        spots: [t; 4],
+                        mask: 0xFF,
+                    }
+                } else {
+                    let mut cmyk = [0u8; 4];
+                    let mut spots = [0u8; 4];
+                    let mut written: u8 = 0;
+                    for (i, name) in names.iter().enumerate() {
+                        let t = g(i);
+                        match name.as_slice() {
+                            b"Cyan" => {
+                                cmyk[0] = to_u8(t);
+                                written |= 1 << 0;
+                            }
+                            b"Magenta" => {
+                                cmyk[1] = to_u8(t);
+                                written |= 1 << 1;
+                            }
+                            b"Yellow" => {
+                                cmyk[2] = to_u8(t);
+                                written |= 1 << 2;
+                            }
+                            b"Black" => {
+                                cmyk[3] = to_u8(t);
+                                written |= 1 << 3;
+                            }
+                            other => {
+                                let sidx = if let Some(pos) =
+                                    self.cmyk_spots.iter().position(|s| s.name == other)
+                                {
+                                    Some(pos)
+                                } else if self.cmyk_spots.len() < 4 {
+                                    let mut probe = vec![0.0f32; *n];
+                                    if i < probe.len() {
+                                        probe[i] = 1.0;
+                                    }
+                                    let alt_cmyk = match func {
+                                        Some(f) => {
+                                            let out = f.eval(&probe);
+                                            if out.len() >= 4 {
+                                                [
+                                                    out[0].clamp(0.0, 1.0),
+                                                    out[1].clamp(0.0, 1.0),
+                                                    out[2].clamp(0.0, 1.0),
+                                                    out[3].clamp(0.0, 1.0),
+                                                ]
+                                            } else {
+                                                let [r, gr, b] = alt.to_rgb(&out);
+                                                [1.0 - r, 1.0 - gr, 1.0 - b, 0.0]
+                                            }
+                                        }
+                                        None => [0.0, 0.0, 0.0, 1.0],
+                                    };
+                                    let idx = self.cmyk_spots.len();
+                                    self.cmyk_spots.push(SpotPlate {
+                                        name: other.to_vec(),
+                                        alt_cmyk,
+                                    });
+                                    Some(idx)
+                                } else {
+                                    None
+                                };
+                                if let Some(idx) = sidx {
+                                    spots[idx] = to_u8(t);
+                                    written |= 1 << (4 + idx);
+                                }
+                            }
+                        }
+                    }
+                    CmykColor {
+                        cmyk,
+                        spots,
+                        mask: if op { written } else { 0xFF },
+                    }
+                }
+            }
+            _ => {
+                // Fallback for RGB / Lab inside a CMYK page: convert to CMY knockout.
+                CmykColor {
+                    cmyk: [255 - rgb[0], 255 - rgb[1], 255 - rgb[2], 0],
+                    spots: [0; 4],
+                    mask: 0xFF,
+                }
+            }
+        };
+        self.cmyk_paints.insert(item_idx, paint);
     }
 
     /// Busca `name` en la categoría `cat` de los recursos.
@@ -1042,12 +1368,31 @@ impl<'d> Interpreter<'d> {
             return;
         };
         let Some(d) = gso.as_dict() else { return };
+        let has_explicit_op_fill = d.get(b"op").is_some();
         for (k, v) in d.iter() {
             let v = match self.doc.resolve(v) {
                 Ok(v) => v,
                 Err(_) => continue,
             };
             match k {
+                b"OP" => {
+                    if let Some(b) = v.as_bool() {
+                        self.gs.op_stroke = b;
+                        if !has_explicit_op_fill {
+                            self.gs.op_fill = b;
+                        }
+                    }
+                }
+                b"op" => {
+                    if let Some(b) = v.as_bool() {
+                        self.gs.op_fill = b;
+                    }
+                }
+                b"OPM" => {
+                    if let Some(m) = v.as_int() {
+                        self.gs.opm = m;
+                    }
+                }
                 b"LW" => self.gs.line_width = v.as_f64().unwrap_or(1.0).abs(),
                 b"LC" => {
                     self.gs.cap = match v.as_int() {
@@ -1097,6 +1442,11 @@ impl<'d> Interpreter<'d> {
                         .iter()
                         .find_map(|n| Blend::from_name(n))
                         .unwrap_or(Blend::Normal);
+                }
+                b"RI" => {
+                    if let Some(intent) = v.as_name().and_then(RenderIntent::from_name) {
+                        self.gs.intent = intent;
+                    }
                 }
                 _ => {}
             }
@@ -1298,6 +1648,9 @@ impl<'d> Interpreter<'d> {
             && !self.hidden()
             && (self.gs.fill_alpha < 1.0 || self.gs.blend != Blend::Normal || self.gs.smask.is_some());
         if open_group {
+            if self.in_cmyk_group && self.gs.blend != Blend::Normal {
+                self.cmyk_used = true;
+            }
             let bbox = d
                 .get(b"BBox")
                 .and_then(|o| o.as_array())
@@ -1619,6 +1972,7 @@ impl<'d> Interpreter<'d> {
             stream: s.clone(),
             res: cs_res,
             fill: self.gs.fill,
+            intent: self.gs.intent,
             item: self.list.items.len(),
         });
         self.list.items.push(Item::Image {
@@ -1639,9 +1993,9 @@ impl<'d> Interpreter<'d> {
         }
         // Agrupa usos de la misma imagen (las máscaras dependen además del color).
         let mut jobs: Vec<(usize, Vec<usize>)> = Vec::new();
-        let mut seen: HashMap<(u32, [u8; 3]), usize> = HashMap::new();
+        let mut seen: HashMap<(u32, [u8; 3], RenderIntent), usize> = HashMap::new();
         for (i, p) in pending.iter().enumerate() {
-            match p.num.map(|n| (n, p.fill)) {
+            match p.num.map(|n| (n, p.fill, p.intent)) {
                 Some(k) => match seen.get(&k) {
                     Some(&j) => jobs[j].1.push(i),
                     None => {
@@ -1666,7 +2020,7 @@ impl<'d> Interpreter<'d> {
                     let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some((first, _)) = jobs.get(j) else { break };
                     let p = &pending[*first];
-                    let r = image::decode(doc, &p.stream, Some(&p.res), p.fill);
+                    let r = image::decode_with_intent(doc, &p.stream, Some(&p.res), p.fill, p.intent);
                     *results[j].lk() = Some(r);
                 });
             }
@@ -1876,7 +2230,7 @@ impl<'d> Interpreter<'d> {
         }
     }
 
-    fn show(&mut self, s: &[u8]) {
+    fn show(&mut self, s: &[u8], res: &Dict) {
         let font = match self.gs.text.font.clone() {
             Some(f) => f,
             None => {
@@ -1914,7 +2268,43 @@ impl<'d> Interpreter<'d> {
             if do_clip {
                 self.has_text_clip = true;
             }
-            if visible || do_clip {
+            if let Some(t3) = &font.type3 {
+                if visible && !self.hidden() && self.depth < MAX_FORM_DEPTH {
+                    if let Some(proc_bytes) = t3.char_procs.get(&code) {
+                        let base = self.stack.len();
+                        self.stack.push(self.gs.clone());
+                        let saved_path = std::mem::take(&mut self.path);
+                        let saved_cur = self.current.take();
+                        let saved_sub = self.subpath_start;
+                        let saved_clip = self.pending_clip.take();
+                        let saved_tm = self.tm;
+                        let saved_tlm = self.tlm;
+                        self.gs.ctm = t3.matrix.then(&trm);
+                        let saved_base = std::mem::replace(&mut self.base_ctm, self.gs.ctm);
+                        self.gs.clips = 0;
+                        self.depth += 1;
+                        let gres = t3.resources.as_ref().unwrap_or(res);
+                        self.run(proc_bytes, gres);
+                        self.depth -= 1;
+                        while self.stack.len() > base + 1 {
+                            self.restore();
+                        }
+                        for _ in 0..self.gs.clips {
+                            self.list.items.push(Item::PopClip);
+                        }
+                        if let Some(prev) = self.stack.pop() {
+                            self.gs = prev;
+                        }
+                        self.base_ctm = saved_base;
+                        self.path = saved_path;
+                        self.current = saved_cur;
+                        self.subpath_start = saved_sub;
+                        self.pending_clip = saved_clip;
+                        self.tm = saved_tm;
+                        self.tlm = saved_tlm;
+                    }
+                }
+            } else if visible || do_clip {
                 if let Some(glyph) = font.glyph(code) {
                     if !glyph.is_empty() {
                         if do_clip {
@@ -1937,11 +2327,9 @@ impl<'d> Interpreter<'d> {
                                 self.emit_fill(path, false, bbox);
                             }
                             if do_stroke {
-                                // El grosor de línea del texto vive en espacio de texto.
-                                let saved = self.gs.ctm;
-                                self.gs.ctm = self.tm.then(&saved);
+                                // Per ISO 32000-1 §9.3.6, text stroke width is in user space (CTM),
+                                // not scaled by the text matrix Tm.
                                 self.emit_stroke(path, bbox);
-                                self.gs.ctm = saved;
                             }
                         }
                     }

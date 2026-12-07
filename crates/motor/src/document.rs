@@ -181,6 +181,10 @@ pub struct Document {
     layers: OnceLock<Vec<Layer>>,
     /// Visibilidad actual de cada capa (número de objeto → visible).
     layer_state: RwLock<HashMap<u32, bool>>,
+    /// Cached parsed ICC profiles keyed by PDF stream object number.
+    icc_profiles: Mutex<HashMap<u32, Option<Arc<crate::render::color::IccProfile>>>>,
+    /// Document-level CMYK `/OutputIntents` ICC profile, lazily loaded once.
+    output_intent_cmyk: OnceLock<Option<Arc<crate::render::color::IccProfile>>>,
 }
 
 /// Una capa del documento (grupo de contenido opcional, OCG).
@@ -267,6 +271,8 @@ impl Document {
             encrypt_num: None,
             layers: OnceLock::new(),
             layer_state: RwLock::new(HashMap::new()),
+            icc_profiles: Mutex::new(HashMap::new()),
+            output_intent_cmyk: OnceLock::new(),
         };
 
         // Cifrado: se prepara antes de leer nada más, para que todo lo que se
@@ -492,6 +498,10 @@ impl Document {
         let Some(d) = r.as_dict() else { return true };
         match d.get_name(b"Type") {
             Some(b"OCMD") => {
+                // ISO 32000-1 §8.11.2.2.2: /VE (visibility expression) overrides /OCGs and /P.
+                if let Some(ve) = d.get(b"VE") {
+                    return self.eval_ve(ve, 0);
+                }
                 let groups: Vec<u32> = match d.get(b"OCGs") {
                     Some(Object::Ref(g)) => vec![g.num],
                     Some(Object::Array(a)) => a
@@ -521,6 +531,37 @@ impl Document {
                 }
             }
             _ => id.map(|r| self.ocg_visible(r.num)).unwrap_or(true),
+        }
+    }
+
+    fn eval_ve(&self, expr: &Object, depth: u32) -> bool {
+        if depth > 32 {
+            return true;
+        }
+        let Ok(r) = self.resolve(expr) else { return true };
+        let Some(arr) = r.as_array() else { return true };
+        let Some(op) = arr.first().and_then(|o| o.as_name()) else {
+            return true;
+        };
+        let eval_arg = |arg: &Object| -> bool {
+            match arg {
+                Object::Ref(id) => {
+                    if let Ok(resolved) = self.get(*id) {
+                        if resolved.as_array().is_some() {
+                            return self.eval_ve(&resolved, depth + 1);
+                        }
+                    }
+                    self.ocg_visible(id.num)
+                }
+                Object::Array(_) => self.eval_ve(arg, depth + 1),
+                _ => true,
+            }
+        };
+        match op {
+            b"Not" => arr.get(1).map(|a| !eval_arg(a)).unwrap_or(true),
+            b"And" => arr[1..].iter().all(eval_arg),
+            b"Or" => arr[1..].iter().any(eval_arg),
+            _ => true,
         }
     }
 
@@ -587,6 +628,71 @@ impl Document {
             .and_then(|o| o.as_objref())
             .ok_or_else(|| Error::invalid("el trailer no tiene /Root"))?;
         self.get(r)
+    }
+
+    /// Loads and caches an ICC profile stream object (from `/ICCBased`), attaching the
+    /// document's CMYK `/OutputIntents` profile for PDF/X soft-proofing when present.
+    pub fn icc_profile(&self, obj: &Object) -> Option<Arc<crate::render::color::IccProfile>> {
+        let oi = self.output_intent_cmyk();
+        self.load_icc_inner(obj, oi, false)
+    }
+
+    fn load_icc_inner(
+        &self,
+        obj: &Object,
+        output_intent: Option<Arc<crate::render::color::IccProfile>>,
+        is_output_intent: bool,
+    ) -> Option<Arc<crate::render::color::IccProfile>> {
+        let key = obj.as_objref().map(|r| r.num);
+        if let Some(k) = key {
+            if let Some(cached) = self.icc_profiles.lk().get(&k) {
+                return cached.clone();
+            }
+        }
+        let parsed = self.resolve(obj).ok().and_then(|o| {
+            let s = o.as_stream()?;
+            let expected_n = s.dict.get_int(b"N").map(|n| n as usize);
+            let bytes = self.decode_stream(s).ok()?;
+            crate::render::color::IccProfile::from_bytes(
+                &bytes,
+                expected_n,
+                output_intent,
+                is_output_intent,
+            )
+        });
+        if let Some(k) = key {
+            self.icc_profiles.lk().insert(k, parsed.clone());
+        }
+        parsed
+    }
+
+    /// Returns the document's 4-channel CMYK `/OutputIntents` `/DestOutputProfile` ICC profile,
+    /// if present (used by PDF/X-3 and PDF/X-4 files to interpret `DeviceCMYK`).
+    pub fn output_intent_cmyk(&self) -> Option<Arc<crate::render::color::IccProfile>> {
+        self.output_intent_cmyk
+            .get_or_init(|| {
+                let cat = self.catalog().ok()?;
+                let oi = cat.as_dict()?.get(b"OutputIntents")?;
+                let oi_resolved = self.resolve(oi).ok()?;
+                let arr = oi_resolved.as_array()?;
+                for item in arr {
+                    let Ok(entry) = self.resolve(item) else {
+                        continue;
+                    };
+                    let Some(d) = entry.as_dict() else { continue };
+                    let Some(dest) = d.get(b"DestOutputProfile") else {
+                        continue;
+                    };
+                    // OutputIntent itself converts directly to sRGB (no recursive soft-proofing).
+                    if let Some(prof) = self.load_icc_inner(dest, None, true) {
+                        if prof.n == 4 {
+                            return Some(prof);
+                        }
+                    }
+                }
+                None
+            })
+            .clone()
     }
 
     // ------------------------------------------------------------------

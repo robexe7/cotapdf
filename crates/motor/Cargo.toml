@@ -19,4 +19,6 @@ sha2 = "0.10"
 zune-jpeg = "0.4"
 # Decodificador JPEG 2000 (Rust puro, MIT/Apache, sin unsafe propio): escaneos y planos de archivo.
 hayro-jpeg2000 = { version = "0.5", default-features = false, features = ["std", "simd"] }
+# Pure-Rust ICC v2/v4 color management (RGB, CMYK, Gray, Lab, CMYK->CMYK, rendering intents).
+moxcms = { version = "0.9", features = ["any_to_any"] }
 memchr = "2"
