@@ -271,8 +271,8 @@ jobs:
           # Generate a minimal valid test PDF
           python3 - <<'PY'
           stream = (
-              b"BT /F1 24 Tf 0.1 0.2 0.5 rg 72 740 Tm (Cota PDF on Linux AppImage!) Tj "
-              b"/F1 13 Tf 0.15 0.15 0.15 rg 72 700 Tm (Rendered cleanly on Ubuntu x86_64 via Xvfb.) Tj ET\n"
+              b"BT /F1 24 Tf 0.1 0.2 0.5 rg 1 0 0 1 72 740 Tm (Cota PDF on Linux AppImage!) Tj "
+              b"/F1 13 Tf 0.15 0.15 0.15 rg 1 0 0 1 72 700 Tm (Rendered cleanly on Ubuntu x86_64 via Xvfb.) Tj ET\n"
               b"0.18 0.45 0.85 RG 2 w 72 680 m 520 680 l S\n"
           )
           objs = [
