@@ -1442,7 +1442,13 @@ impl Viewer {
     /// RectÃ¡ngulo blanco para tapar algo (tapa a la vista; lo de debajo
     /// sigue en el PDF).
     pub fn add_cover(&mut self, page: usize, a: Pt, b: Pt) -> motor::Result<()> {
-        let bytes = motor::annot::add_cover(&self.engine.shared.doc, page, a, b, [1.0, 1.0, 1.0])?;
+        self.add_cover_color(page, a, b, [1.0, 1.0, 1.0])
+    }
+
+    /// Filled visual cover rectangle with a custom RGB fill color (visual cover
+    /// only; underlying PDF content remains intact).
+    pub fn add_cover_color(&mut self, page: usize, a: Pt, b: Pt, rgb: [f32; 3]) -> motor::Result<()> {
+        let bytes = motor::annot::add_cover(&self.engine.shared.doc, page, a, b, rgb)?;
         self.apply_bytes(bytes, Scope::Annotations(vec![page]))
     }
 

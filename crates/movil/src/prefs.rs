@@ -10,9 +10,9 @@ use std::path::Path;
 
 use crate::ui_tablet::{format_hex, parse_hex};
 use crate::{
-    Dock, Ink, DEFAULT_ERASER_WIDTHS, DEFAULT_HL_PALETTE, DEFAULT_HL_WIDTHS, DEFAULT_PEN_PALETTE,
-    DEFAULT_PEN_WIDTHS, DEFAULT_TEXT_SIZES, ERASER_MAX, ERASER_MIN, HL_MAX, HL_MIN, PEN_MAX,
-    PEN_MIN, TEXT_MAX, TEXT_MIN,
+    Dock, Ink, DEFAULT_COVER_PALETTE, DEFAULT_ERASER_WIDTHS, DEFAULT_HL_PALETTE, DEFAULT_HL_WIDTHS,
+    DEFAULT_PEN_PALETTE, DEFAULT_PEN_WIDTHS, DEFAULT_TEXT_SIZES, ERASER_MAX, ERASER_MIN, HL_MAX,
+    HL_MIN, PEN_MAX, PEN_MIN, TEXT_MAX, TEXT_MIN,
 };
 
 const PREFS_FILE: &str = ".cota_prefs.txt";
@@ -25,8 +25,10 @@ pub struct ToolPrefs {
     pub ink: Ink,
     pub pen_palette: [u32; 5],
     pub hl_palette: [u32; 5],
+    pub cover_palette: [u32; 5],
     pub pen_color: usize,
     pub hl_color: usize,
+    pub cover_color: usize,
     pub pen_widths: [f64; 3],
     pub hl_widths: [f64; 3],
     pub eraser_widths: [f64; 3],
@@ -36,6 +38,8 @@ pub struct ToolPrefs {
     pub eraser_width_idx: usize,
     pub text_size_idx: usize,
     pub straight_highlight: bool,
+    /// When true, horizontal swiping switches pages instead of vertical scrolling.
+    pub horizontal_swipe: bool,
     pub dock: Dock,
     /// Optional explicit UI language override persisted alongside tool preferences.
     pub lang: Option<visor_core::i18n::Lang>,
@@ -47,8 +51,10 @@ impl Default for ToolPrefs {
             ink: Ink::Pen,
             pen_palette: DEFAULT_PEN_PALETTE,
             hl_palette: DEFAULT_HL_PALETTE,
+            cover_palette: DEFAULT_COVER_PALETTE,
             pen_color: 0,
             hl_color: 0,
+            cover_color: 0,
             pen_widths: DEFAULT_PEN_WIDTHS,
             hl_widths: DEFAULT_HL_WIDTHS,
             eraser_widths: DEFAULT_ERASER_WIDTHS,
@@ -58,6 +64,7 @@ impl Default for ToolPrefs {
             eraser_width_idx: 1,
             text_size_idx: 1,
             straight_highlight: true,
+            horizontal_swipe: false,
             dock: Dock::Top,
             lang: None,
         }
@@ -116,12 +123,14 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
                     "highlighter" => Ink::Highlighter,
                     "eraser" => Ink::Eraser,
                     "text" => Ink::Text,
+                    "cover" => Ink::Cover,
                     "lasso" => Ink::Lasso,
                     _ => Ink::Pen,
                 };
             }
             "pen_palette" => p.pen_palette = parse_palette(v, DEFAULT_PEN_PALETTE),
             "hl_palette" => p.hl_palette = parse_palette(v, DEFAULT_HL_PALETTE),
+            "cover_palette" => p.cover_palette = parse_palette(v, DEFAULT_COVER_PALETTE),
             "pen_color" => {
                 if let Ok(i) = v.parse::<usize>() {
                     p.pen_color = i.min(4);
@@ -130,6 +139,11 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
             "hl_color" => {
                 if let Ok(i) = v.parse::<usize>() {
                     p.hl_color = i.min(4);
+                }
+            }
+            "cover_color" => {
+                if let Ok(i) = v.parse::<usize>() {
+                    p.cover_color = i.min(4);
                 }
             }
             "pen_widths" => p.pen_widths = parse_widths(v, DEFAULT_PEN_WIDTHS, PEN_MIN, PEN_MAX),
@@ -161,6 +175,9 @@ pub fn load_prefs(dir: &Path) -> ToolPrefs {
             "straight_highlight" => {
                 p.straight_highlight = !matches!(v, "0" | "false" | "no");
             }
+            "horizontal_swipe" => {
+                p.horizontal_swipe = matches!(v, "1" | "true" | "yes");
+            }
             "dock" => {
                 p.dock = match v {
                     "bottom" => Dock::Bottom,
@@ -185,6 +202,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         Ink::Highlighter => "highlighter",
         Ink::Eraser => "eraser",
         Ink::Text => "text",
+        Ink::Cover => "cover",
         Ink::Lasso => "lasso",
     };
     let dock = match p.dock {
@@ -194,6 +212,7 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         Dock::Right => "right",
     };
     let straight = if p.straight_highlight { "true" } else { "false" };
+    let horiz_swipe = if p.horizontal_swipe { "true" } else { "false" };
     let fmt_pal = |a: &[u32; 5]| a.iter().map(|&c| format_hex(c)).collect::<Vec<_>>().join(",");
     let fmt_w = |a: &[f64; 3]| {
         a.iter()
@@ -206,8 +225,10 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
         "ink={ink}\n\
          pen_palette={}\n\
          hl_palette={}\n\
+         cover_palette={}\n\
          pen_color={}\n\
          hl_color={}\n\
+         cover_color={}\n\
          pen_widths={}\n\
          hl_widths={}\n\
          eraser_widths={}\n\
@@ -217,12 +238,15 @@ pub fn save_prefs(dir: &Path, p: &ToolPrefs) {
          eraser_width_idx={}\n\
          text_size_idx={}\n\
          straight_highlight={straight}\n\
+         horizontal_swipe={horiz_swipe}\n\
          dock={dock}\n\
          {lang_line}",
         fmt_pal(&p.pen_palette),
         fmt_pal(&p.hl_palette),
+        fmt_pal(&p.cover_palette),
         p.pen_color,
         p.hl_color,
+        p.cover_color,
         fmt_w(&p.pen_widths),
         fmt_w(&p.hl_widths),
         fmt_w(&p.eraser_widths),

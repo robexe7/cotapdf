@@ -43,10 +43,11 @@ mod ui_tablet;
 use ui_tablet::{
     downscale_thumb, draw_dashed_polyline, draw_dashed_rect, draw_hue_bar, draw_line, draw_sv_square,
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up,
-    icon_back, icon_close, icon_color_wheel, icon_duplicate_page, icon_eraser, icon_fit_page,
-    icon_fit_width, icon_folder, icon_grip, icon_lasso,
+    icon_back, icon_close, icon_color_wheel, icon_cover, icon_duplicate_page, icon_eraser,
+    icon_fit_page, icon_fit_width, icon_folder, icon_grip, icon_lasso,
     icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_search, icon_share,
-    icon_sidebar, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle, stroke_rrect,
+    icon_sidebar, icon_swipe_horiz, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle,
+    stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
     ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
     TOOL_BAR_BG, TOP_BAR_BG,
@@ -141,6 +142,7 @@ enum Button {
     PageMenu,
     Search,
     Share,
+    SwipeMode,
     FitPage,
     FitWidth,
     Back,
@@ -164,6 +166,8 @@ pub enum Ink {
     Pen,
     Highlighter,
     Text,
+    /// Solid filled rectangle (visual cover box; underlying PDF content stays intact).
+    Cover,
     Lasso,
     Eraser,
 }
@@ -277,6 +281,8 @@ enum DragControl {
 pub(crate) const DEFAULT_PEN_PALETTE: [u32; 5] = [0x18191D, 0x1D5CE5, 0xD92D20, 0x168A47, 0x7C3AED];
 /// Colores predeterminados típicos del subrayador (5 ranuras editables con HEX).
 pub(crate) const DEFAULT_HL_PALETTE: [u32; 5] = [0xFFE629, 0x7CF05B, 0xFF80B5, 0x5CE1FF, 0xFFB347];
+/// Default fill colors for solid cover rectangles (white first, plus dark & soft tints).
+pub(crate) const DEFAULT_COVER_PALETTE: [u32; 5] = [0xFFFFFF, 0x18191D, 0xFEF08A, 0xDBEAFE, 0xFEE2E2];
 /// Paleta rápida adicional dentro del selector de color.
 const EXTRA_PEN_SWATCHES: [u32; 10] = [
     0x111827, 0x4B5563, 0x0F766E, 0x2563EB, 0x4F46E5,
@@ -405,8 +411,10 @@ pub struct Screen {
     ink: Ink,
     pen_palette: [u32; 5],
     hl_palette: [u32; 5],
+    cover_palette: [u32; 5],
     pen_color: usize,
     hl_color: usize,
+    cover_color: usize,
     pen_widths: [f64; 3],
     hl_widths: [f64; 3],
     eraser_widths: [f64; 3],
@@ -416,6 +424,8 @@ pub struct Screen {
     eraser_width_idx: usize,
     text_size_idx: usize,
     stroke: Option<(Ink, Vec<(f64, f64)>)>,
+    /// Active single-finger touch ID when dragging a filled Cover rectangle without a stylus.
+    cover_finger: Option<u64>,
     /// Caja de texto pendiente de confirmar desde el teclado nativo.
     pending_text: Option<PendingText>,
     /// Arrastre activo de una caja de texto existente.
@@ -480,6 +490,10 @@ pub struct Screen {
     // --- Subrayador recto automático y barra flotante acoplable ---
     /// Enderezar el subrayador en línea recta (estilo GoodNotes).
     straight_highlight: bool,
+    /// Horizontal page-by-page swipe reading mode (instead of vertical continuous scroll).
+    horizontal_swipe: bool,
+    /// Active single-finger horizontal swipe tracker `(touch_id, start_x, start_y, cur_x, cur_y)`.
+    swipe_drag: Option<(u64, f64, f64, f64, f64)>,
     /// Borde en el que se acopla la barra flotante de herramientas.
     dock: Dock,
     /// Caja actual de la barra flotante de herramientas.
@@ -564,8 +578,10 @@ impl Screen {
             ink: Ink::Pen,
             pen_palette: DEFAULT_PEN_PALETTE,
             hl_palette: DEFAULT_HL_PALETTE,
+            cover_palette: DEFAULT_COVER_PALETTE,
             pen_color: 0,
             hl_color: 0,
+            cover_color: 0,
             pen_widths: DEFAULT_PEN_WIDTHS,
             hl_widths: DEFAULT_HL_WIDTHS,
             eraser_widths: DEFAULT_ERASER_WIDTHS,
@@ -575,6 +591,7 @@ impl Screen {
             eraser_width_idx: 1,
             text_size_idx: 1,
             stroke: None,
+            cover_finger: None,
             pending_text: None,
             text_drag: None,
             text_tap: None,
@@ -614,6 +631,8 @@ impl Screen {
             state_save_at: None,
             bg_saver: BgSaver::new(),
             straight_highlight: true,
+            horizontal_swipe: false,
+            swipe_drag: None,
             dock: Dock::Top,
             palette_rect: None,
             palette_handle_rect: None,
@@ -903,6 +922,7 @@ impl Screen {
     pub fn active_color_u32(&self) -> u32 {
         match self.ink {
             Ink::Highlighter => self.hl_palette[self.hl_color],
+            Ink::Cover => self.cover_palette[self.cover_color],
             _ => self.pen_palette[self.pen_color],
         }
     }
@@ -911,6 +931,7 @@ impl Screen {
         let col = col & 0xFF_FFFF;
         match self.ink {
             Ink::Highlighter => self.hl_palette[self.hl_color] = col,
+            Ink::Cover => self.cover_palette[self.cover_color] = col,
             _ => self.pen_palette[self.pen_color] = col,
         }
     }
@@ -918,7 +939,7 @@ impl Screen {
     /// Grosor/tamaño lógico actual y rango `(min, max)` de la herramienta activa.
     fn active_width_info(&self) -> (f64, f64, f64) {
         match self.ink {
-            Ink::Pen | Ink::Lasso => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
+            Ink::Pen | Ink::Lasso | Ink::Cover => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
             Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
             Ink::Text => (self.text_sizes[self.text_size_idx], TEXT_MIN, TEXT_MAX),
             Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
@@ -931,13 +952,13 @@ impl Screen {
             Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
             Ink::Text => self.text_sizes[self.text_size_idx] = w.clamp(TEXT_MIN, TEXT_MAX),
             Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
-            Ink::Lasso => {}
+            Ink::Lasso | Ink::Cover => {}
         }
     }
 
     fn active_width_presets(&self) -> (&[f64; 3], usize) {
         match self.ink {
-            Ink::Pen | Ink::Lasso => (&self.pen_widths, self.pen_width_idx),
+            Ink::Pen | Ink::Lasso | Ink::Cover => (&self.pen_widths, self.pen_width_idx),
             Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
             Ink::Text => (&self.text_sizes, self.text_size_idx),
             Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
@@ -965,6 +986,23 @@ impl Screen {
         self.straight_highlight
     }
 
+    /// Enables or disables horizontal page-by-page swipe reading mode.
+    pub fn set_horizontal_swipe(&mut self, on: bool) {
+        self.horizontal_swipe = on;
+        self.swipe_drag = None;
+        if on {
+            if let Some(v) = self.viewer.as_mut() {
+                v.fit_page();
+                self.zoomed = false;
+            }
+        }
+        self.persist_prefs();
+    }
+
+    pub fn horizontal_swipe(&self) -> bool {
+        self.horizontal_swipe
+    }
+
     /// Alto de la barra superior (margen de barra de estado + 1 fila limpia).
     /// La barra de herramientas es flotante y acoplable a cualquier borde.
     pub fn bar_height(&self) -> f64 {
@@ -982,8 +1020,10 @@ impl Screen {
         self.ink = p.ink;
         self.pen_palette = p.pen_palette;
         self.hl_palette = p.hl_palette;
+        self.cover_palette = p.cover_palette;
         self.pen_color = p.pen_color;
         self.hl_color = p.hl_color;
+        self.cover_color = p.cover_color;
         self.pen_widths = p.pen_widths;
         self.hl_widths = p.hl_widths;
         self.eraser_widths = p.eraser_widths;
@@ -993,6 +1033,7 @@ impl Screen {
         self.eraser_width_idx = p.eraser_width_idx;
         self.text_size_idx = p.text_size_idx;
         self.straight_highlight = p.straight_highlight;
+        self.horizontal_swipe = p.horizontal_swipe;
         self.dock = p.dock;
         if let Some(lang) = p.lang {
             visor_core::i18n::set_in_memory(lang);
@@ -1008,8 +1049,10 @@ impl Screen {
             ink: self.ink,
             pen_palette: self.pen_palette,
             hl_palette: self.hl_palette,
+            cover_palette: self.cover_palette,
             pen_color: self.pen_color,
             hl_color: self.hl_color,
+            cover_color: self.cover_color,
             pen_widths: self.pen_widths,
             hl_widths: self.hl_widths,
             eraser_widths: self.eraser_widths,
@@ -1019,6 +1062,7 @@ impl Screen {
             eraser_width_idx: self.eraser_width_idx,
             text_size_idx: self.text_size_idx,
             straight_highlight: self.straight_highlight,
+            horizontal_swipe: self.horizontal_swipe,
             dock: self.dock,
             lang: Some(visor_core::i18n::current()),
         };
@@ -1985,6 +2029,7 @@ impl Screen {
                 self.hl_widths[self.hl_width_idx] * self.scale,
                 u32_to_rgb_f32(self.hl_palette[self.hl_color]),
             ),
+            Ink::Cover => (0.0, u32_to_rgb_f32(self.cover_palette[self.cover_color])),
             _ => (
                 self.pen_widths[self.pen_width_idx] * self.scale,
                 u32_to_rgb_f32(self.pen_palette[self.pen_color]),
@@ -2052,6 +2097,26 @@ impl Screen {
     fn paint_stroke(&self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
         let Some((tool, pts)) = &self.stroke else { return };
         if *tool == Ink::Eraser || pts.is_empty() {
+            return;
+        }
+        if *tool == Ink::Cover {
+            let a = pts[0];
+            let b = *pts.last().unwrap_or(&a);
+            let x0 = a.0.min(b.0) as f32;
+            let y0 = (a.1.min(b.1) + bar as f64) as f32;
+            let rw = (a.0 - b.0).abs() as f32;
+            let rh = (a.1 - b.1).abs() as f32;
+            let s = self.scale as f32;
+            let col = self.cover_palette[self.cover_color];
+            let mut cv = Canvas { px: buf, w, h };
+            if rw >= 1.0 && rh >= 1.0 {
+                let cy0 = y0.max(bar as f32);
+                let ch = (y0 + rh - cy0).max(0.0);
+                if ch > 0.0 {
+                    fill_rrect(&mut cv, x0, cy0, rw, ch, 1.5 * s, col, 235);
+                    stroke_rrect(&mut cv, x0, cy0, rw, ch, 1.5 * s, (1.6 * s).max(1.2), ACCENT, 230);
+                }
+            }
             return;
         }
         let (width, _) = self.stroke_style(*tool);
@@ -2981,8 +3046,34 @@ impl Screen {
                     fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, 255);
                     icon_fit_page(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY);
                     self.buttons.push((Button::FitPage, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
-                    rx -= 10.0 * s;
+                    rx -= 6.0 * s;
                 }
+
+                // Horizontal page swipe toggle (available on both phones and tablets).
+                let h_swipe = self.horizontal_swipe;
+                rx -= icon_bw;
+                fill_rrect(
+                    &mut cv,
+                    rx,
+                    y0,
+                    icon_bw,
+                    bh,
+                    9.0 * s,
+                    if h_swipe { ACCENT_SOFT } else { SURFACE_ALT },
+                    255,
+                );
+                if h_swipe {
+                    stroke_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                }
+                icon_swipe_horiz(
+                    &mut cv,
+                    rx + icon_bw * 0.5,
+                    cy,
+                    s,
+                    if h_swipe { ACCENT } else { TEXT_PRIMARY },
+                );
+                self.buttons.push((Button::SwipeMode, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                rx -= 10.0 * s;
 
                 // Selector de página: [‹] [ 3 / 12 ] [›] (tocar la pastilla abre el panel de páginas).
                 let nav_w = 28.0 * s;
@@ -3112,7 +3203,7 @@ impl Screen {
         let undo_m = 34.0 * s;
         let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (5.0 * tool_m + 4.0 * tool_gap) + div_m + undo_pair_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (6.0 * tool_m + 5.0 * tool_gap) + div_m + undo_pair_m;
         if ink == Ink::Lasso {
             let extra = if paste_pill_main > 0.0 { div_m + paste_pill_main } else { 0.0 };
             let total_m = base_m + extra;
@@ -3123,8 +3214,12 @@ impl Screen {
                 (cross, total_m, 0, false)
             };
         }
-        let widths_full = div_m + 3.0 * w_m + 2.0 * w_gap + 4.0 * s + size_pill_main;
-        let widths_compact = div_m + size_pill_main;
+        let widths_full = if ink == Ink::Cover {
+            0.0
+        } else {
+            div_m + 3.0 * w_m + 2.0 * w_gap + 4.0 * s + size_pill_main
+        };
+        let widths_compact = if ink == Ink::Cover { 0.0 } else { div_m + size_pill_main };
 
         let color_len = |n: usize| -> f32 {
             if ink == Ink::Eraser {
@@ -3140,6 +3235,8 @@ impl Screen {
 
         let candidates: &[(usize, bool)] = if ink == Ink::Eraser {
             &[(0, true), (0, false)]
+        } else if ink == Ink::Cover {
+            &[(5, false), (3, false), (1, false), (0, false)]
         } else {
             &[(5, true), (3, true), (1, true), (0, true), (0, false)]
         };
@@ -3236,8 +3333,17 @@ impl Screen {
         let (cur_w, w_min, w_max) = self.active_width_info();
         let pen_col = self.pen_palette[self.pen_color];
         let hl_col = self.hl_palette[self.hl_color];
-        let palette = if ink == Ink::Highlighter { self.hl_palette } else { self.pen_palette };
-        let sel_col = if ink == Ink::Highlighter { self.hl_color } else { self.pen_color };
+        let cover_col = self.cover_palette[self.cover_color];
+        let palette = match ink {
+            Ink::Highlighter => self.hl_palette,
+            Ink::Cover => self.cover_palette,
+            _ => self.pen_palette,
+        };
+        let sel_col = match ink {
+            Ink::Highlighter => self.hl_color,
+            Ink::Cover => self.cover_color,
+            _ => self.pen_color,
+        };
         let (w_presets, sel_w) = {
             let (p, i) = self.active_width_presets();
             (*p, i)
@@ -3361,8 +3467,8 @@ impl Screen {
         };
         cursor += handle_m + handle_gap;
 
-        // 1. Herramientas: Bolígrafo, Subrayador, Caja de texto, Lazo, Borrador.
-        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Lasso, Ink::Eraser] {
+        // 1. Tools: Pen, Highlighter, Text, Filled Cover Rectangle, Lasso, Eraser.
+        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Cover, Ink::Lasso, Ink::Eraser] {
             let active = ink == tool;
             let (bx, by, bw, bh) = item_rect(cursor, tool_m, 36.0 * s);
             fill_rrect(
@@ -3383,6 +3489,7 @@ impl Screen {
                 Ink::Pen => icon_pen(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
                 Ink::Highlighter => icon_highlighter(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, hl_col),
                 Ink::Text => icon_text(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
+                Ink::Cover => icon_cover(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, cover_col),
                 Ink::Lasso => icon_lasso(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
                 Ink::Eraser => icon_eraser(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
             }
@@ -3441,53 +3548,55 @@ impl Screen {
                 cursor += wheel_m;
             }
 
-            // 3. Grosores rápidos + pastilla numérica (deslizador y modo recto del subrayador).
-            draw_div(&mut cv, cursor);
-            cursor += div_m;
+            // 3. Width presets + size pill (skipped for solid Cover rectangles).
+            if ink != Ink::Cover {
+                draw_div(&mut cv, cursor);
+                cursor += div_m;
 
-            if show_dots {
-                for k in 0..3 {
-                    let active = k == sel_w;
-                    let (bx, by, bw, bh) = item_rect(cursor, w_m, 32.0 * s);
-                    fill_rrect(
-                        &mut cv,
-                        bx,
-                        by,
-                        bw,
-                        bh,
-                        9.0 * s,
-                        if active { ACCENT_SOFT } else { SURFACE_ALT },
-                        if active { 255 } else { 140 },
-                    );
-                    if active {
-                        stroke_rrect(&mut cv, bx, by, bw, bh, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
+                if show_dots {
+                    for k in 0..3 {
+                        let active = k == sel_w;
+                        let (bx, by, bw, bh) = item_rect(cursor, w_m, 32.0 * s);
+                        fill_rrect(
+                            &mut cv,
+                            bx,
+                            by,
+                            bw,
+                            bh,
+                            9.0 * s,
+                            if active { ACCENT_SOFT } else { SURFACE_ALT },
+                            if active { 255 } else { 140 },
+                        );
+                        if active {
+                            stroke_rrect(&mut cv, bx, by, bw, bh, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
+                        }
+                        let frac = ((w_presets[k] - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
+                        let dot_r = (2.8 + frac * 6.0) * s;
+                        let cx = bx + bw * 0.5;
+                        let cy = by + bh * 0.5;
+                        if ink == Ink::Eraser {
+                            stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                        } else {
+                            fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                        }
+                        self.palette_buttons
+                            .push((Button::Width(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
+                        cursor += w_m + w_gap;
                     }
-                    let frac = ((w_presets[k] - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
-                    let dot_r = (2.8 + frac * 6.0) * s;
-                    let cx = bx + bw * 0.5;
-                    let cy = by + bh * 0.5;
-                    if ink == Ink::Eraser {
-                        stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
-                    } else {
-                        fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
-                    }
-                    self.palette_buttons
-                        .push((Button::Width(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
-                    cursor += w_m + w_gap;
+                    cursor += 1.0 * s;
                 }
-                cursor += 1.0 * s;
-            }
 
-            let (sx, sy, sw_p, sh_p) = item_rect(cursor, size_pill_main, if horiz { 30.0 * s } else { 36.0 * s });
-            let pr = sw_p.min(sh_p) * 0.5;
-            fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
-            if size_open {
-                stroke_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, (1.3 * s).max(1.0), ACCENT, 255);
+                let (sx, sy, sw_p, sh_p) = item_rect(cursor, size_pill_main, if horiz { 30.0 * s } else { 36.0 * s });
+                let pr = sw_p.min(sh_p) * 0.5;
+                fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                if size_open {
+                    stroke_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, (1.3 * s).max(1.0), ACCENT, 255);
+                }
+                t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
+                self.palette_buttons
+                    .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
+                cursor += size_pill_main;
             }
-            t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
-            self.palette_buttons
-                .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
-            cursor += size_pill_main;
         }
 
         // 4. Deshacer y Rehacer integrados en la paleta de herramientas.
@@ -3612,6 +3721,7 @@ impl Screen {
                 let title = match ink {
                     Ink::Highlighter => visor_core::i18n::pick("Highlighter color", "Color de subrayador", "Markerfarbe", "Couleur du surligneur", "Cor do marca-texto", "Colore evidenziatore"),
                     Ink::Text => visor_core::i18n::pick("Text color", "Color del texto", "Textfarbe", "Couleur du texte", "Cor do texto", "Colore testo"),
+                    Ink::Cover => visor_core::i18n::pick("Fill color", "Color de relleno", "Füllfarbe", "Couleur de remplissage", "Cor de preenchimento", "Colore riempimento"),
                     _ => visor_core::i18n::pick("Pen color", "Color de bolígrafo", "Stiftfarbe", "Couleur du stylo", "Cor da caneta", "Colore penna"),
                 };
                 bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
@@ -3740,7 +3850,7 @@ impl Screen {
 
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Pen | Ink::Lasso => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
+                    Ink::Pen | Ink::Lasso | Ink::Cover => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
                     Ink::Highlighter => visor_core::i18n::pick("Highlighter width", "Grosor del subrayador", "Markerbreite", "Épaisseur du surligneur", "Espessura do marca-texto", "Spessore evidenziatore"),
                     Ink::Text => visor_core::i18n::pick("Text size", "Tamaño del texto", "Textgröße", "Taille du texte", "Tamanho do texto", "Dimensione testo"),
                     Ink::Eraser => visor_core::i18n::pick("Eraser size", "Grosor del borrador", "Radierergröße", "Taille de la gomme", "Tamanho da borracha", "Dimensione gomma"),
@@ -4246,7 +4356,7 @@ impl Screen {
                     Ink::Highlighter => self.hl_width_idx = k.min(2),
                     Ink::Text => self.text_size_idx = k.min(2),
                     Ink::Eraser => self.eraser_width_idx = k.min(2),
-                    Ink::Lasso => {}
+                    Ink::Lasso | Ink::Cover => {}
                 }
                 self.persist_prefs();
             }
@@ -4631,6 +4741,87 @@ impl Screen {
             return (None, r);
         }
         let bar = self.bar_height();
+        // Single-finger drag for filled Cover rectangles (allows phone users without a stylus to place boxes).
+        if self.viewer.is_some() && self.ink == Ink::Cover {
+            match phase {
+                TouchPhase::Started if y >= bar && t >= self.pen_until && self.cover_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
+                    self.fling = None;
+                    self.swipe_drag = None;
+                    self.cover_finger = Some(id);
+                    self.stroke = Some((Ink::Cover, vec![(x, y - bar)]));
+                    self.invalidate_frame();
+                    return (None, true);
+                }
+                TouchPhase::Started if self.cover_finger.is_some_and(|cid| cid != id) => {
+                    // Second finger joined (pinch-zoom): cancel Cover box and fall through to gestures.
+                    self.cover_finger = None;
+                    self.stroke = None;
+                    self.invalidate_frame();
+                }
+                TouchPhase::Moved if self.cover_finger == Some(id) => {
+                    if let Some((_, pts)) = self.stroke.as_mut() {
+                        pts.push((x, y - bar));
+                        self.invalidate_frame();
+                        return (None, true);
+                    }
+                }
+                TouchPhase::Ended if self.cover_finger == Some(id) => {
+                    self.cover_finger = None;
+                    if let Some((_, pts)) = self.stroke.as_mut() {
+                        pts.push((x, y - bar));
+                    }
+                    self.commit_stroke();
+                    self.invalidate_frame();
+                    return (None, true);
+                }
+                TouchPhase::Cancelled if self.cover_finger == Some(id) => {
+                    self.cover_finger = None;
+                    self.stroke = None;
+                    self.invalidate_frame();
+                    return (None, true);
+                }
+                _ => {}
+            }
+        }
+        // Track single-finger drag for horizontal page-by-page swipe mode.
+        let mut swipe_flip: Option<isize> = None;
+        if self.viewer.is_some() && self.horizontal_swipe && !self.zoomed {
+            match phase {
+                TouchPhase::Started if y >= bar && t >= self.pen_until && self.stroke.is_none() => {
+                    if self.swipe_drag.is_none() {
+                        self.swipe_drag = Some((id, x, y - bar, x, y - bar));
+                    } else {
+                        // Multi-touch (pinch-zoom): disable horizontal swipe for this gesture.
+                        self.swipe_drag = None;
+                    }
+                }
+                TouchPhase::Moved => {
+                    if let Some((sid, _, _, cx, cy)) = self.swipe_drag.as_mut() {
+                        if *sid == id {
+                            *cx = x;
+                            *cy = y - bar;
+                        }
+                    }
+                }
+                TouchPhase::Ended => {
+                    if let Some((sid, sx, sy, _, _)) = self.swipe_drag.take() {
+                        if sid == id {
+                            let dx = x - sx;
+                            let dy = (y - bar) - sy;
+                            if dx.abs() >= 48.0 * self.scale && dx.abs() > dy.abs() * 1.25 {
+                                swipe_flip = Some(if dx < 0.0 { 1 } else { -1 });
+                            }
+                        }
+                    }
+                }
+                TouchPhase::Cancelled => {
+                    self.swipe_drag = None;
+                }
+                _ => {}
+            }
+        } else if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.swipe_drag = None;
+        }
         let events = match phase {
             TouchPhase::Started => {
                 self.fling = None;
@@ -4658,6 +4849,29 @@ impl Screen {
                 Vec::new()
             }
         };
+        if let Some(delta) = swipe_flip {
+            self.fling = None;
+            if let Some(v) = self.viewer.as_mut() {
+                let n = v.page_count();
+                if n > 1 {
+                    let cur = v.current_page();
+                    let next = if delta > 0 {
+                        (cur + 1).min(n - 1)
+                    } else {
+                        cur.saturating_sub(1)
+                    };
+                    if next != cur {
+                        v.goto_page(next);
+                        v.fit_page();
+                        self.zoomed = false;
+                        self.show_page_toast();
+                        self.persist_current_page();
+                        self.invalidate_frame();
+                        return (None, true);
+                    }
+                }
+            }
+        }
         let any = !events.is_empty();
         let pinching = self.gestures.pinching();
         if let Some(v) = self.viewer.as_mut() {
@@ -4821,6 +5035,8 @@ impl Screen {
                     self.invalidate_frame();
                     self.eraser_pos = Some((x, y));
                     self.erase(vx, vy);
+                } else if tool == Ink::Cover {
+                    self.invalidate_frame();
                 } else if self.live.drawn_pts > 0 {
                     self.live.dirty_only = true;
                 }
@@ -4894,13 +5110,14 @@ impl Screen {
         }
     }
 
-    /// Borra el trazo de tinta o la caja de texto que toca el borrador en (x, y) de la vista.
+    /// Erases any ink stroke, text box, or filled cover rectangle hit at `(x, y)`.
     fn erase(&mut self, x: f64, y: f64) {
         let r = self.eraser_radius_px();
         let Some(v) = self.viewer.as_mut() else { return };
         let hit = v
             .ink_at(x, y, r)
-            .or_else(|| v.free_text_at(x, y).map(|(p, a)| (p, a.id)));
+            .or_else(|| v.free_text_at(x, y).map(|(p, a)| (p, a.id)))
+            .or_else(|| v.annot_at(x, y).filter(|(_, a)| a.is_cover()).map(|(p, a)| (p, a.id)));
         if let Some((page, id)) = hit {
             match v.delete_annot(page, id) {
                 Ok(()) => self.schedule_autosave(),
@@ -4909,10 +5126,26 @@ impl Screen {
         }
     }
 
-    /// Guarda el trazo terminado como tinta del PDF.
+    /// Commits the completed stroke or filled cover rectangle into the PDF.
     fn commit_stroke(&mut self) {
         let Some((tool, pts)) = self.stroke.take() else { return };
         if matches!(tool, Ink::Eraser | Ink::Lasso) {
+            return;
+        }
+        if tool == Ink::Cover {
+            let Some(&a_sc) = pts.first() else { return };
+            let Some(&b_sc) = pts.last() else { return };
+            let (_, rgb) = self.stroke_style(Ink::Cover);
+            let Some(v) = self.viewer.as_mut() else { return };
+            let Some((page, pa)) = v.page_point(a_sc.0, a_sc.1) else { return };
+            let Some(pb) = v.page_point_on(page, b_sc.0, b_sc.1) else { return };
+            if (pb.x - pa.x).abs().max((pb.y - pa.y).abs()) < 4.0 {
+                return;
+            }
+            match v.add_cover_color(page, pa, pb, rgb) {
+                Ok(()) => self.schedule_autosave(),
+                Err(e) => self.message = Some(format!("Could not draw rectangle: {e}")),
+            }
             return;
         }
         let pts = if tool == Ink::Highlighter && self.straight_highlight {
@@ -5272,8 +5505,11 @@ impl Screen {
         let mut show_toast = false;
         match g {
             Gesture::Pan { dx, dy } => {
-                v.scroll_by(dx, dy);
-                show_toast = true;
+                // In unzoomed horizontal swipe mode, avoid vertical drift during sideways page swipes.
+                if !(self.horizontal_swipe && !self.zoomed) {
+                    v.scroll_by(dx, dy);
+                    show_toast = true;
+                }
             }
             Gesture::Zoom { factor, cx, cy } => {
                 v.zoom_at(factor, cx, cy);
@@ -5281,7 +5517,11 @@ impl Screen {
             }
             Gesture::DoubleTap { x, y } => {
                 if self.zoomed {
-                    v.fit_width();
+                    if self.horizontal_swipe {
+                        v.fit_page();
+                    } else {
+                        v.fit_width();
+                    }
                     self.zoomed = false;
                 } else {
                     v.zoom_at(2.5, x, y);
@@ -5289,8 +5529,25 @@ impl Screen {
                 }
             }
             Gesture::Fling { vx, vy } => {
-                self.fling = Some(Fling::new(vx, vy, t));
-                show_toast = true;
+                if self.horizontal_swipe && !self.zoomed {
+                    if vx.abs() >= 260.0 * self.scale && vx.abs() > vy.abs() * 1.3 {
+                        let n = v.page_count();
+                        let cur = v.current_page();
+                        let next = if vx < 0.0 {
+                            (cur + 1).min(n.saturating_sub(1))
+                        } else {
+                            cur.saturating_sub(1)
+                        };
+                        if next != cur {
+                            v.goto_page(next);
+                            v.fit_page();
+                            show_toast = true;
+                        }
+                    }
+                } else {
+                    self.fling = Some(Fling::new(vx, vy, t));
+                    show_toast = true;
+                }
             }
             Gesture::Tap { .. } | Gesture::LongPress { .. } => {
                 self.message = None;
@@ -5364,6 +5621,12 @@ impl Screen {
                 if self.ink == t {
                     if t == Ink::Lasso {
                         self.popover = None;
+                    } else if t == Ink::Cover {
+                        if matches!(self.popover, Some(Popover::Color { .. })) {
+                            self.popover = None;
+                        } else {
+                            self.open_color_picker();
+                        }
                     } else if matches!(self.popover, Some(Popover::Size)) {
                         self.popover = None;
                     } else {
@@ -5377,6 +5640,12 @@ impl Screen {
                     self.persist_prefs();
                     if t == Ink::Lasso {
                         self.popover = None;
+                    } else if t == Ink::Cover {
+                        if matches!(self.popover, Some(Popover::Size)) {
+                            self.popover = None;
+                        } else if matches!(self.popover, Some(Popover::Color { .. })) {
+                            self.open_color_picker();
+                        }
                     } else if t == Ink::Eraser && matches!(self.popover, Some(Popover::Color { .. })) {
                         self.popover = None;
                     } else if let Some(Popover::Color { .. }) = self.popover {
@@ -5391,14 +5660,22 @@ impl Screen {
                 return None;
             }
             Button::Color(k) => {
-                let already = if self.ink == Ink::Highlighter {
-                    let same = self.hl_color == k;
-                    self.hl_color = k;
-                    same
-                } else {
-                    let same = self.pen_color == k;
-                    self.pen_color = k;
-                    same
+                let already = match self.ink {
+                    Ink::Highlighter => {
+                        let same = self.hl_color == k;
+                        self.hl_color = k;
+                        same
+                    }
+                    Ink::Cover => {
+                        let same = self.cover_color == k;
+                        self.cover_color = k;
+                        same
+                    }
+                    _ => {
+                        let same = self.pen_color == k;
+                        self.pen_color = k;
+                        same
+                    }
                 };
                 if !already {
                     self.persist_prefs();
@@ -5446,7 +5723,7 @@ impl Screen {
                         self.eraser_width_idx = k;
                         s
                     }
-                    Ink::Lasso => false,
+                    Ink::Lasso | Ink::Cover => false,
                 };
                 if !already {
                     self.persist_prefs();
@@ -5468,6 +5745,34 @@ impl Screen {
                 } else {
                     self.open_size_picker();
                 }
+                return None;
+            }
+            Button::SwipeMode => {
+                self.popover = None;
+                let on = !self.horizontal_swipe;
+                self.set_horizontal_swipe(on);
+                self.message = Some(
+                    if on {
+                        visor_core::i18n::pick(
+                            "Horizontal swipe mode",
+                            "Modo horizontal: desliza entre páginas",
+                            "Horizontales Wischen",
+                            "Balayage horizontal",
+                            "Deslizar horizontal",
+                            "Scorrimento orizzontale",
+                        )
+                    } else {
+                        visor_core::i18n::pick(
+                            "Vertical scroll mode",
+                            "Modo scroll vertical",
+                            "Vertikales Scrollen",
+                            "Défilement vertical",
+                            "Rolagem vertical",
+                            "Scorrimento verticale",
+                        )
+                    }
+                    .into(),
+                );
                 return None;
             }
             _ => {}
@@ -7396,6 +7701,127 @@ mod tests {
         let (qx2, qy2) = ((q_r2[0] + q_r2[2]) * 0.5, (q_r2[1] + q_r2[3]) * 0.5);
         s.touch(7, TouchPhase::Started, qx2, qy2);
         assert_eq!(s.touch(7, TouchPhase::Ended, qx2, qy2).0, Some(Action::Remove(dir.join("Matemáticas"))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filled_cover_rectangle_draw_erase_undo_and_persist() {
+        let dir = std::env::temp_dir().join(format!("cota_cover_rect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf_path = dir.join("doc.pdf");
+        std::fs::copy(&src, &pdf_path).unwrap();
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+
+        // Select the filled Cover rectangle tool from the floating toolbar.
+        let cover_btn = s
+            .palette_buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Tool(Ink::Cover))
+            .expect("Cover tool button in toolbar")
+            .1;
+        s.touch(1, TouchPhase::Started, (cover_btn[0] + cover_btn[2]) * 0.5, (cover_btn[1] + cover_btn[3]) * 0.5);
+        assert_eq!(s.ink, Ink::Cover);
+
+        // Drag a filled Cover rectangle with a finger (works on phones without a stylus too).
+        let top = s.bar_height();
+        let (x0, y0, x1, y1) = (260.0, top + 280.0, 520.0, top + 400.0);
+        s.touch(2, TouchPhase::Started, x0, y0);
+        s.touch(2, TouchPhase::Moved, x1, y1);
+        s.touch(2, TouchPhase::Ended, x1, y1);
+
+        let covers = |s: &Screen| {
+            s.viewer
+                .as_ref()
+                .unwrap()
+                .annotations(0)
+                .iter()
+                .filter(|a| a.is_cover() && !a.hidden)
+                .count()
+        };
+        assert_eq!(covers(&s), 1, "finger drag should place a filled Cover rectangle");
+
+        // Eraser removes the Cover rectangle and Undo restores it.
+        s.set_ink(Ink::Eraser);
+        let (cx, cy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
+        s.pen(TouchPhase::Started, cx, cy, false);
+        s.pen(TouchPhase::Ended, cx, cy, false);
+        assert_eq!(covers(&s), 0, "eraser should delete Cover rectangle");
+        s.button(Button::Undo);
+        assert_eq!(covers(&s), 1, "undo should restore Cover rectangle");
+
+        // Tool preference persists across restart.
+        s.set_ink(Ink::Cover);
+        s.close();
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        assert_eq!(s2.ink, Ink::Cover);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn horizontal_page_swipe_navigation_and_persist() {
+        let dir = std::env::temp_dir().join(format!("cota_hswipe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("multi.pdf");
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+            0000000127 00000 n \n0000000202 00000 n \n0000000277 00000 n \n\
+            trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n352\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+        assert!(!s.horizontal_swipe());
+
+        // Toggle horizontal swipe mode via top bar button.
+        let sw_btn = s
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == Button::SwipeMode)
+            .expect("SwipeMode toggle button in top bar")
+            .1;
+        s.touch(1, TouchPhase::Started, (sw_btn[0] + sw_btn[2]) * 0.5, (sw_btn[1] + sw_btn[3]) * 0.5);
+        assert!(s.horizontal_swipe());
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+
+        // Swipe left -> advances to page 2 (index 1).
+        let mid_y = s.bar_height() + 450.0;
+        s.touch(2, TouchPhase::Started, 680.0, mid_y);
+        s.touch(2, TouchPhase::Moved, 450.0, mid_y + 8.0);
+        s.touch(2, TouchPhase::Ended, 220.0, mid_y + 12.0);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 1, "swiping left should move to next page");
+
+        // Swipe right -> returns to page 1 (index 0).
+        s.touch(3, TouchPhase::Started, 220.0, mid_y);
+        s.touch(3, TouchPhase::Moved, 460.0, mid_y - 6.0);
+        s.touch(3, TouchPhase::Ended, 680.0, mid_y - 10.0);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0, "swiping right should return to previous page");
+
+        // Preference persists across restart.
+        s.close();
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        assert!(s2.horizontal_swipe(), "horizontal_swipe preference should persist");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

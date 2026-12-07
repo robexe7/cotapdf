@@ -461,6 +461,27 @@ pub fn icon_fit_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, cx + 2.5 * s, cy + 2.0 * s, cx, cy + 4.2 * s, (1.4 * s).max(1.0), c, 220);
 }
 
+/// Filled rectangle cover icon showing the active fill color inside a crisp frame.
+pub fn icon_cover(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, fill_col: u32) {
+    let w = 14.0 * s;
+    let h = 11.0 * s;
+    let x0 = cx - w * 0.5;
+    let y0 = cy - h * 0.5;
+    fill_rrect(cv, x0, y0, w, h, 2.2 * s, fill_col, 240);
+    stroke_rrect(cv, x0, y0, w, h, 2.2 * s, (1.6 * s).max(1.2), c, 255);
+}
+
+/// Horizontal page swipe mode icon (page outline with left-right swipe arrows).
+pub fn icon_swipe_horiz(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.6 * s).max(1.2);
+    stroke_rrect(cv, cx - 7.5 * s, cy - 6.5 * s, 15.0 * s, 13.0 * s, 2.2 * s, t, c, 230);
+    draw_line(cv, cx - 4.2 * s, cy, cx + 4.2 * s, cy, (1.5 * s).max(1.0), c, 255);
+    draw_line(cv, cx - 2.0 * s, cy - 2.4 * s, cx - 4.4 * s, cy, (1.5 * s).max(1.0), c, 255);
+    draw_line(cv, cx - 2.0 * s, cy + 2.4 * s, cx - 4.4 * s, cy, (1.5 * s).max(1.0), c, 255);
+    draw_line(cv, cx + 2.0 * s, cy - 2.4 * s, cx + 4.4 * s, cy, (1.5 * s).max(1.0), c, 255);
+    draw_line(cv, cx + 2.0 * s, cy + 2.4 * s, cx + 4.4 * s, cy, (1.5 * s).max(1.0), c, 255);
+}
+
 /// Icono de carpeta redondeada (para tarjetas de carpeta y selector de destino).
 pub fn icon_folder(cv: &mut Canvas, cx: f32, cy: f32, s: f32, col: u32) {
     let w = 22.0 * s;
