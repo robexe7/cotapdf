@@ -813,6 +813,15 @@ pub fn annot_actions() -> [(SelAction, &'static str); 2] {
     ]
 }
 
+/// Localized buttons for FreeText annotations (lets users edit text directly).
+pub fn freetext_actions() -> [(SelAction, &'static str); 2] {
+    use crate::i18n::pick;
+    [
+        (SelAction::Edit, pick("Edit", "Editar", "Bearbeiten", "Modifier", "Editar", "Modifica")),
+        (SelAction::Delete, pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina")),
+    ]
+}
+
 pub type IRect = (i32, i32, i32, i32);
 
 /// Barra flotante ya colocada en pantalla.

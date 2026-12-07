@@ -186,3 +186,30 @@ fn tapar_y_cambiar_tamano() {
     assert!(!line.resizable());
     assert!(annot::set_rect(&d, line.id, [0.0, 0.0, 10.0, 10.0]).is_err());
 }
+
+#[test]
+fn edit_free_text_updates_appearance() {
+    let doc = Document::from_bytes(pdf()).unwrap();
+    let b1 = annot::add_free_text(&doc, 0, Pt::new(100.0, 500.0), "Hi", 14.0, [0.0, 0.0, 0.0]).unwrap();
+    let d1 = Document::from_bytes(b1.clone()).unwrap();
+    let ft = annot::list(&d1, 0).unwrap().into_iter().find(|a| a.subtype == "FreeText").unwrap();
+    let old_rect = ft.rect;
+
+    // Update the FreeText annotation with a longer string and verify both /Contents and /AP update.
+    let b2 = annot::set_contents(&d1, ft.id, "Updated much longer text").unwrap();
+    let d2 = Document::from_bytes(b2.clone()).unwrap();
+    let ft2 = annot::list(&d2, 0).unwrap().into_iter().find(|a| a.id == ft.id).unwrap();
+    assert_eq!(ft2.contents, "Updated much longer text");
+    assert!(ft2.rect[2] > old_rect[2] + 40.0, "FreeText rect should expand for longer text");
+
+    // Verify rendered ink appears beyond the old right edge (appearance stream regenerated).
+    let mid_y = ((ft2.rect[1] + ft2.rect[3]) * 0.5) as f32;
+    let has_ink_past_old_right = |bytes: &[u8]| {
+        (0..40).any(|k| {
+            let x = old_rect[2] as f32 + 10.0 + k as f32 * 2.0;
+            (-4..=4).any(|dy| px(bytes, x, mid_y + dy as f32)[0] < 120)
+        })
+    };
+    assert!(!has_ink_past_old_right(&b1), "old FreeText should not render past its initial rect");
+    assert!(has_ink_past_old_right(&b2), "updated FreeText appearance should render past the old rect");
+}

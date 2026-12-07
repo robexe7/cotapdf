@@ -22,7 +22,7 @@ use softbuffer::{Context, Surface};
 use visor_core::ui::{
     draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_toolbar, group_layers, ActionBar,
     draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, annot_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
     ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
@@ -141,8 +141,10 @@ struct App {
     text_target: TextTarget,
     /// Dibujando con el ratón (lápiz o forma): página y puntos en pantalla.
     drawing: Option<(usize, Vec<(f64, f64)>)>,
-    /// Anotación seleccionada (página y datos).
+    /// Selected annotation (page index and metadata).
     annot_sel: Option<(usize, AnnotInfo)>,
+    /// Timestamp and ID of the last annotation click (for double-click editing).
+    last_annot_click: Option<(std::time::Instant, ObjRef)>,
     /// Arrastrando la anotación seleccionada: dónde empezó (pantalla).
     annot_drag: Option<(f64, f64)>,
     /// Marca de texto bajo el clic: se selecciona si el clic no arrastra.
@@ -886,7 +888,26 @@ impl App {
             let r = match target {
                 TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| "Texto añadido"),
                 TextTarget::Note => v.add_note(page, at, &text).map(|_| "Nota añadida"),
-                TextTarget::Comment(id) => v.set_annot_contents(page, id, &text).map(|_| "Comentario guardado"),
+                TextTarget::Comment(id) => {
+                    let is_free = self.annot_sel.as_ref().is_some_and(|(_, a)| a.id == id && a.subtype == "FreeText");
+                    if is_free && text.trim().is_empty() {
+                        self.annot_sel = None;
+                        v.delete_annot(page, id).map(|_| {
+                            visor_core::i18n::pick("Deleted", "Borrado", "Gelöscht", "Supprimé", "Excluído", "Eliminato")
+                        })
+                    } else {
+                        let res = v.set_annot_contents(page, id, &text);
+                        if res.is_ok() {
+                            // Refresh selected annotation cache so bounds and text stay in sync.
+                            if let Some(updated) = v.annotations(page).iter().find(|a| a.id == id).cloned() {
+                                self.annot_sel = Some((page, updated));
+                            }
+                        }
+                        res.map(|_| {
+                            visor_core::i18n::pick("Saved", "Guardado", "Gespeichert", "Enregistré", "Salvo", "Salvato")
+                        })
+                    }
+                }
                 TextTarget::Calibrate(_) => return,
             };
             let msg = match r {
@@ -1011,12 +1032,13 @@ impl App {
         *self.status.lk() = Some(msg);
     }
 
-    /// Escribir el comentario de la anotación seleccionada.
+    /// Edits the text or comment of the currently selected annotation.
     fn comment_selected_annot(&mut self) {
         let (Some((page, a)), Some(v)) = (self.annot_sel.clone(), self.viewer.as_ref()) else { return };
         let Some(b) = v.page_rect_box(page, a.rect) else { return };
         let at = Pt::new(a.rect[0] as f32, a.rect[1] as f32);
-        self.text_input = Some((page, at, (b.0, b.3 + 12.0 * self.scale() as f64), TextEdit::new(a.contents.clone())));
+        let pos = if a.subtype == "FreeText" { (b.0, b.1) } else { (b.0, b.3 + 12.0 * self.scale() as f64) };
+        self.text_input = Some((page, at, pos, TextEdit::new(a.contents.clone())));
         self.text_target = TextTarget::Comment(a.id);
     }
 
@@ -1465,9 +1487,16 @@ impl App {
                 _ => {}
             }
         }
-        // Anotación seleccionada: Supr la borra, Esc la suelta.
+        // Selected annotation: Enter/F2 edits FreeText, Delete removes it, Esc clears selection.
         if self.annot_sel.is_some() && !ctrl {
             match key.as_ref() {
+                Key::Named(NamedKey::Enter | NamedKey::F2)
+                    if self.annot_sel.as_ref().is_some_and(|(_, a)| a.subtype == "FreeText") =>
+                {
+                    self.comment_selected_annot();
+                    self.redraw();
+                    return;
+                }
                 Key::Named(NamedKey::Delete | NamedKey::Backspace) => {
                     self.delete_selected_annot();
                     self.redraw();
@@ -1727,6 +1756,11 @@ impl App {
     fn sel_action(&mut self, a: SelAction) {
         match a {
             SelAction::Comment => {
+                self.comment_selected_annot();
+                self.redraw();
+                return;
+            }
+            SelAction::Edit if self.annot_sel.as_ref().is_some_and(|(_, an)| an.subtype == "FreeText") => {
                 self.comment_selected_annot();
                 self.redraw();
                 return;
@@ -2387,7 +2421,14 @@ impl App {
                         let hint = match self.text_target {
                             TextTarget::Free => visor_core::i18n::pick("Shift+Enter: new line · Enter: place · Esc: cancel", "Mayús+Intro: nueva línea · Intro: colocar · Esc: cancelar", "Umschalt+Eingabe: neue Zeile · Eingabe: platzieren · Esc: abbrechen", "Maj+Entrée : nouvelle ligne · Entrée : placer · Échap : annuler", "Shift+Enter: nova linha · Enter: inserir · Esc: cancelar", "Maiusc+Invio: nuova riga · Invio: inserisci · Esc: annulla"),
                             TextTarget::Note => visor_core::i18n::pick("Note · Shift+Enter: new line · Enter: save · Esc: cancel", "Nota · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Notiz · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Note · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Nota · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Nota · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla"),
-                            TextTarget::Comment(_) => visor_core::i18n::pick("Comment · Shift+Enter: new line · Enter: save · Esc: cancel", "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Kommentar · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Commentaire · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Comentário · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Commento · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla"),
+                            TextTarget::Comment(id) => {
+                                let is_free = self.annot_sel.as_ref().is_some_and(|(_, a)| a.id == id && a.subtype == "FreeText");
+                                if is_free {
+                                    visor_core::i18n::pick("Edit text · Shift+Enter: new line · Enter: save · Esc: cancel", "Editar texto · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Text bearbeiten · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Modifier le texte · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Editar texto · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Modifica testo · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla")
+                                } else {
+                                    visor_core::i18n::pick("Comment · Shift+Enter: new line · Enter: save · Esc: cancel", "Comentario · Mayús+Intro: nueva línea · Intro: guardar · Esc: cancelar", "Kommentar · Umschalt+Eingabe: neue Zeile · Eingabe: speichern · Esc: abbrechen", "Commentaire · Maj+Entrée : nouvelle ligne · Entrée : enregistrer · Échap : annuler", "Comentário · Shift+Enter: nova linha · Enter: salvar · Esc: cancelar", "Commento · Maiusc+Invio: nuova riga · Invio: salva · Esc: annulla")
+                                }
+                            }
                             TextTarget::Calibrate(_) => visor_core::i18n::pick("Actual length? (e.g. 3.5 m · 350 cm · 1:50) · Enter", "¿Cuánto mide en realidad? (3,5 m · 350 cm · 1:50) · Intro", "Tatsächliche Länge? (z. B. 3,5 m · 350 cm · 1:50) · Eingabe", "Longueur réelle ? (3,5 m · 350 cm · 1:50) · Entrée", "Medida real? (3,5 m · 350 cm · 1:50) · Enter", "Misura reale? (3,5 m · 350 cm · 1:50) · Invio"),
                         };
                         self.editor_box = Some(draw_inline_editor_at(
@@ -2728,7 +2769,7 @@ impl App {
                             draw_annot_frame(&mut cv, b, a.resizable(), scale);
                             if self.annot_drag.is_none() && self.annot_resize.is_none() && self.text_input.is_none() && sel_box.is_none() {
                                 if let Some(t) = self.ui_text.as_mut() {
-                                    let items = annot_actions();
+                                    let items = if a.subtype == "FreeText" { freetext_actions() } else { annot_actions() };
                                     let bar = ActionBar::layout_items(t, &items, b, (vw as i32, vh as i32), scale);
                                     bar.draw(&mut cv, t, local, scale);
                                     self.action_bar = Some(bar);
@@ -3267,6 +3308,19 @@ impl App {
                             if self.text_input.is_some() {
                                 self.commit_text_input();
                             }
+                            if !note {
+                                if let Some(hit) = self
+                                    .viewer
+                                    .as_ref()
+                                    .and_then(|v| v.annot_at(lx, ly))
+                                    .filter(|(_, a)| a.subtype == "FreeText")
+                                {
+                                    self.annot_sel = Some(hit);
+                                    self.comment_selected_annot();
+                                    self.redraw();
+                                    return;
+                                }
+                            }
                             if let Some((page, at)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
                                 self.text_input = Some((page, at, (lx, ly), TextEdit::default()));
                                 self.text_target = if note { TextTarget::Note } else { TextTarget::Free };
@@ -3505,16 +3559,27 @@ impl App {
                         .then(|| self.viewer.as_ref().and_then(|v| v.annot_at(lx, ly)))
                         .flatten();
                     match hit {
-                        // Sobre una nota, forma o dibujo: seleccionarla (y arrastrar la mueve).
+                        // Note, FreeText, shape, or ink: select (drag to move; double-click FreeText to edit).
                         Some(h) if !is_text_markup(&h.1.subtype) => {
                             if let Some(v) = self.viewer.as_mut() {
                                 v.clear_selection();
                             }
+                            let now = std::time::Instant::now();
+                            let is_double = h.1.subtype == "FreeText"
+                                && self.last_annot_click.is_some_and(|(t, id)| {
+                                    id == h.1.id && now.duration_since(t) <= std::time::Duration::from_millis(400)
+                                });
+                            self.last_annot_click = if is_double { None } else { Some((now, h.1.id)) };
                             self.annot_sel = Some(h);
-                            self.annot_drag = Some((lx, ly));
                             self.markup_click = None;
                             self.drag_select = false;
                             self.drag_view = false;
+                            if is_double {
+                                self.annot_drag = None;
+                                self.comment_selected_annot();
+                            } else {
+                                self.annot_drag = Some((lx, ly));
+                            }
                         }
                         other => {
                             self.annot_sel = None;
@@ -3611,6 +3676,7 @@ fn main() {
         text_target: TextTarget::Free,
         drawing: None,
         annot_sel: None,
+        last_annot_click: None,
         annot_drag: None,
         markup_click: None,
         hover_annot: None,

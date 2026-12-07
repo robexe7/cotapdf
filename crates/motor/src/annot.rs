@@ -227,18 +227,16 @@ pub(crate) fn base_annot(subtype: &[u8], rect: [f64; 4], rgb: [f32; 3], page_id:
     a
 }
 
-/// Escribe texto en la página (anotación de texto libre, como una máquina de
-/// escribir): `at` es la esquina superior izquierda, `size` en puntos.
-pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64, rgb: [f32; 3]) -> Result<Vec<u8>> {
-    if text.trim().is_empty() {
-        return Err(Error::invalid("no hay texto"));
-    }
-    if doc.is_encrypted() {
-        return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
-    }
-    let pg = doc.page(page)?;
+/// Builds the bounding rect and appearance XObject stream for a FreeText annotation.
+fn build_free_text_ap(
+    x0: f64,
+    y1: f64,
+    max_w: f64,
+    text: &str,
+    size: f64,
+    rgb: [f32; 3],
+) -> ([f64; 4], Object) {
     let clean = text.replace('\r', "");
-    let max_w = (pg.crop_box.x1 - at.x as f64 - 12.0).max(120.0);
     let mut lines: Vec<String> = Vec::new();
     for para in clean.split('\n') {
         if para.is_empty() || crate::forms::text_width(para, size) <= max_w {
@@ -268,7 +266,6 @@ pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64,
         .fold(0.0f64, f64::max)
         + 4.0;
     let h = lead * lines.len().max(1) as f64 + 2.0;
-    let (x0, y1) = (at.x as f64, at.y as f64);
     let rect = [x0, y1 - h, x0 + w, y1];
     let color = format!("{:.3} {:.3} {:.3}", rgb[0], rgb[1], rgb[2]);
     let mut c = Vec::new();
@@ -293,9 +290,49 @@ pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64,
     fonts.insert(b"Helv".to_vec(), Object::Dict(helv));
     let mut res = Dict::new();
     res.insert(b"Font".to_vec(), Object::Dict(fonts));
+    (rect, appearance(rect, &c, res))
+}
+
+/// Parses font size and RGB color from a FreeText `/DA` string (e.g. `"/Helv 12 Tf 0.000 0.000 0.000 rg"`).
+fn parse_free_text_da(da: &str) -> (f64, [f32; 3]) {
+    let toks: Vec<&str> = da.split_whitespace().collect();
+    let mut size = 12.0f64;
+    let mut rgb = [0.0f32, 0.0, 0.0];
+    for i in 0..toks.len() {
+        if toks[i] == "Tf" && i >= 1 {
+            if let Ok(v) = toks[i - 1].parse::<f64>() {
+                if v.is_finite() && v > 1.0 && v < 200.0 {
+                    size = v;
+                }
+            }
+        } else if toks[i] == "rg" && i >= 3 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                toks[i - 3].parse::<f32>(),
+                toks[i - 2].parse::<f32>(),
+                toks[i - 1].parse::<f32>(),
+            ) {
+                rgb = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+            }
+        }
+    }
+    (size, rgb)
+}
+
+/// Writes free text onto a page (`at` is top-left corner, `size` in points).
+pub fn add_free_text(doc: &Document, page: usize, at: Pt, text: &str, size: f64, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    if text.trim().is_empty() {
+        return Err(Error::invalid("no hay texto"));
+    }
+    if doc.is_encrypted() {
+        return Err(Error::Unsupported("modificar PDFs cifrados (todavía)".into()));
+    }
+    let pg = doc.page(page)?;
+    let max_w = (pg.crop_box.x1 - at.x as f64 - 12.0).max(120.0);
+    let (rect, ap_obj) = build_free_text_ap(at.x as f64, at.y as f64, max_w, text, size, rgb);
+    let color = format!("{:.3} {:.3} {:.3}", rgb[0], rgb[1], rgb[2]);
 
     let mut up = Update::new(doc);
-    let ap = up.add(appearance(rect, &c, res));
+    let ap = up.add(ap_obj);
     let mut a = base_annot(b"FreeText", rect, rgb, pg.id);
     a.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
     a.insert(b"DA".to_vec(), Object::String(format!("/Helv {size} Tf {color} rg").into_bytes()));
@@ -701,13 +738,38 @@ pub fn translate(doc: &Document, id: ObjRef, dx: f64, dy: f64) -> Result<Vec<u8>
     up.apply(doc)
 }
 
-/// Cambia el comentario (/Contents) de una anotación.
+/// Updates an annotation's `/Contents` (and regenerates `/AP` + `/Rect` for `FreeText` boxes).
 pub fn set_contents(doc: &Document, id: ObjRef, text: &str) -> Result<Vec<u8>> {
     writable(doc)?;
     let obj = doc.get(id)?;
     let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
-    d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
     let mut up = Update::new(doc);
+    d.insert(b"Contents".to_vec(), Object::String(crate::forms::pdf_text(text)));
+    if d.get_name(b"Subtype") == Some(b"FreeText") {
+        let old_rect = d.get(b"Rect").and_then(|o| doc.resolve(o).ok()).and_then(|o| {
+            let a = o.as_array()?;
+            if a.len() == 4 {
+                Some([a[0].as_f64()?, a[1].as_f64()?, a[2].as_f64()?, a[3].as_f64()?])
+            } else {
+                None
+            }
+        });
+        if let Some(old_rect) = old_rect {
+            let da_str = d
+                .get(b"DA")
+                .and_then(|o| doc.resolve(o).ok())
+                .and_then(|o| o.as_string().map(|b| String::from_utf8_lossy(b).into_owned()))
+                .unwrap_or_default();
+            let (size, rgb) = parse_free_text_da(&da_str);
+            let x0 = old_rect[0].min(old_rect[2]);
+            let y1 = old_rect[1].max(old_rect[3]);
+            let max_w = (old_rect[2] - old_rect[0]).abs().max(420.0);
+            let (new_rect, ap_obj) = build_free_text_ap(x0, y1, max_w, text, size, rgb);
+            let ap = up.add(ap_obj);
+            d.insert(b"Rect".to_vec(), Object::Array(new_rect.iter().map(|&v| real(v)).collect()));
+            set_ap(&mut d, ap);
+        }
+    }
     up.set(id, Object::Dict(d));
     up.apply(doc)
 }
