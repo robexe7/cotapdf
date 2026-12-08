@@ -376,37 +376,31 @@ pub fn main(app: AndroidApp) {
                     match platform.save_to_original(&path) {
                         Ok(true) => {
                             if explicit {
-                                screen.set_message(
-                                    visor_core::i18n::pick(
-                                        "Saved to original file",
-                                        "Guardado en el archivo original",
-                                        "In Originaldatei gespeichert",
-                                        "Enregistré dans le fichier d'origine",
-                                        "Salvo no arquivo original",
-                                        "Salvato nel file originale",
-                                    )
-                                    .into(),
-                                );
+                                screen.set_message(visor_core::i18n::pick(
+                                    "Saved to original file",
+                                    "Guardado en el archivo original",
+                                    "In Originaldatei gespeichert",
+                                    "Enregistré dans le fichier d'origine",
+                                    "Salvo no arquivo original",
+                                    "Salvato nel file originale",
+                                ));
                             }
                         }
                         Ok(false) => {
                             if explicit {
-                                screen.set_message(
-                                    visor_core::i18n::pick(
-                                        "Saved in library",
-                                        "Guardado en la biblioteca",
-                                        "In der Bibliothek gespeichert",
-                                        "Enregistré dans la bibliothèque",
-                                        "Salvo na biblioteca",
-                                        "Salvato nella libreria",
-                                    )
-                                    .into(),
-                                );
+                                screen.set_message(visor_core::i18n::pick(
+                                    "Saved in library",
+                                    "Guardado en la biblioteca",
+                                    "In der Bibliothek gespeichert",
+                                    "Enregistré dans la bibliothèque",
+                                    "Salvo na biblioteca",
+                                    "Salvato nella libreria",
+                                ));
                             }
                         }
                         Err(e) => {
                             if explicit {
-                                screen.set_message(format!("{e}"));
+                                screen.set_message(e);
                             }
                         }
                     }
