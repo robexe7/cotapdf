@@ -20,11 +20,13 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_style_bar, draw_tab_bar,
-    draw_toolbar_at, draw_welcome, group_layers, ActionBar, AnnotStyle, draw_scroll_bubble, BarButton, BarHits,
-    Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box,
-    draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, StyleBar, StyleHit, TabBar, TabHit,
-    TabItem, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
+    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_style_bar,
+    draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, group_layers, ActionBar, AnnotStyle, ColorPickerLayout,
+    ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, PickerDrag,
+    Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag,
+    IRect, Menu, PadButton, SelAction, StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, annot_actions,
+    freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, ANNOT_PALETTE, COVER_PALETTE,
+    DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
@@ -92,6 +94,8 @@ struct App {
     active_tab: usize,
     tab_bar: Option<TabBar>,
     style_bar: Option<StyleBar>,
+    color_picker: Option<ColorPickerState>,
+    color_picker_layout: Option<ColorPickerLayout>,
     annot_style: AnnotStyle,
     active_password: String,
     disk_stamp: Option<(std::time::SystemTime, u64)>,
@@ -435,6 +439,8 @@ impl App {
         self.measure_menu = None;
         self.measure_edit = None;
         self.settings_menu = None;
+        self.color_picker = None;
+        self.color_picker_layout = None;
         self.group_input = None;
         self.area_pts = None;
         self.snap = None;
@@ -1309,8 +1315,8 @@ impl App {
             return;
         }
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
-        let draw_rgb = self.annot_style.draw_swatch().stroke;
-        let draw_w = self.annot_style.draw_width_pt();
+        let draw_rgb = self.annot_style.draw_stroke_rgb();
+        let draw_w = self.annot_style.draw_width_pt;
         let cover_rgb = self.annot_style.cover_rgb().1;
         let r = match place {
             Place::Cover if pts.len() >= 2 => {
@@ -1728,6 +1734,51 @@ impl App {
             self.redraw();
             return;
         }
+        // Custom HSV / #HEX color & width picker popover: capture hex typing and Esc/Enter.
+        if self.color_picker.is_some() {
+            match key.as_ref() {
+                Key::Named(NamedKey::Escape | NamedKey::Enter) => {
+                    self.color_picker = None;
+                    self.color_picker_layout = None;
+                }
+                Key::Named(NamedKey::Backspace) => {
+                    let applied = self
+                        .color_picker
+                        .as_mut()
+                        .and_then(|p| p.backspace_hex().map(|c| (p.target, c)));
+                    if let Some((target, col)) = applied {
+                        self.apply_picker_color(target, col);
+                    }
+                }
+                Key::Character("v" | "V") if ctrl => {
+                    if let Some(clip) = get_clipboard_text() {
+                        let applied = self
+                            .color_picker
+                            .as_mut()
+                            .and_then(|p| p.paste_hex(&clip).map(|c| (p.target, c)));
+                        if let Some((target, col)) = applied {
+                            self.apply_picker_color(target, col);
+                        }
+                    }
+                }
+                Key::Character(s) if !ctrl => {
+                    let mut applied = None;
+                    if let Some(p) = self.color_picker.as_mut() {
+                        for ch in s.chars() {
+                            if let Some(c) = p.push_hex_char(ch) {
+                                applied = Some((p.target, c));
+                            }
+                        }
+                    }
+                    if let Some((target, col)) = applied {
+                        self.apply_picker_color(target, col);
+                    }
+                }
+                _ => {}
+            }
+            self.redraw();
+            return;
+        }
         // Escribiendo el grupo de las medidas.
         if let Some((what, mut text)) = self.group_input.take() {
             if ctrl && !ctrl_edit_key(&key.as_ref()) {
@@ -2116,16 +2167,87 @@ impl App {
 }
 
 impl App {
+    fn apply_picker_color(&mut self, target: StyleTarget, col: u32) {
+        match target {
+            StyleTarget::Markup => self.annot_style.markup_color = col,
+            StyleTarget::Draw => self.annot_style.draw_color = col,
+            StyleTarget::Cover => self.annot_style.cover_color = col,
+        }
+    }
+
+    fn toggle_color_picker(&mut self, target: StyleTarget, anchor: IRect) {
+        if self.color_picker.as_ref().is_some_and(|p| p.target == target) {
+            self.color_picker = None;
+            self.color_picker_layout = None;
+            return;
+        }
+        let col = match target {
+            StyleTarget::Markup => self.annot_style.markup_color,
+            StyleTarget::Draw => self.annot_style.draw_color,
+            StyleTarget::Cover => self.annot_style.cover_color,
+        };
+        self.color_picker = Some(ColorPickerState::open(target, col, anchor));
+    }
+
+    fn apply_picker_drag(&mut self, lx: f64, ly: f64) {
+        let Some(layout) = self.color_picker_layout else { return };
+        let Some(p) = self.color_picker.as_mut() else { return };
+        let Some(drag) = p.dragging else { return };
+        let target = p.target;
+        match drag {
+            PickerDrag::Sv => {
+                let (s, v) = layout.sv_at(lx, ly);
+                p.sat = s;
+                p.val = v;
+                let col = p.current_color();
+                p.hex_buf = format_hex(col);
+                p.hex_fresh = false;
+                self.apply_picker_color(target, col);
+            }
+            PickerDrag::Hue => {
+                p.hue = layout.hue_at(lx);
+                let col = p.current_color();
+                p.hex_buf = format_hex(col);
+                p.hex_fresh = false;
+                self.apply_picker_color(target, col);
+            }
+            PickerDrag::Width => {
+                if let Some(t) = layout.width_t_at(lx) {
+                    match target {
+                        StyleTarget::Markup => {
+                            self.annot_style.markup_width_scale = ((0.5 + t * 2.0) * 20.0).round() / 20.0;
+                        }
+                        StyleTarget::Draw => {
+                            self.annot_style.draw_width_pt = ((0.5 + t * 11.5) * 10.0).round() / 10.0;
+                        }
+                        StyleTarget::Cover => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// Ejecuta una acción de la barra flotante.
     fn sel_action(&mut self, a: SelAction) {
         match a {
             SelAction::SetColor(idx) => {
-                self.annot_style.markup_color = idx;
+                let hex = ANNOT_PALETTE[idx.min(ANNOT_PALETTE.len() - 1)].hex;
+                self.annot_style.markup_color = hex;
+                if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Markup) {
+                    p.set_from_u32(hex);
+                }
+                self.redraw();
+                return;
+            }
+            SelAction::OpenCustomColor => {
+                if let Some(anchor) = self.action_bar.as_ref().map(|b| b.rect) {
+                    self.toggle_color_picker(StyleTarget::Markup, anchor);
+                }
                 self.redraw();
                 return;
             }
             SelAction::SetWidth(wi) => {
-                self.annot_style.markup_width = wi;
+                self.annot_style.markup_width_scale = MARKUP_WIDTH_PRESETS[wi.min(MARKUP_WIDTH_PRESETS.len() - 1)];
                 self.redraw();
                 return;
             }
@@ -2146,18 +2268,24 @@ impl App {
             }
             _ => {}
         }
+        self.color_picker = None;
+        self.color_picker_layout = None;
         let style = self.annot_style;
         let Some(v) = self.viewer.as_mut() else { return };
         match a {
-            SelAction::Comment | SelAction::Delete | SelAction::SetColor(_) | SelAction::SetWidth(_) => {}
+            SelAction::Comment
+            | SelAction::Delete
+            | SelAction::SetColor(_)
+            | SelAction::OpenCustomColor
+            | SelAction::SetWidth(_) => {}
             SelAction::Underline | SelAction::StrikeOut => {
                 let (kind, done) = if a == SelAction::Underline {
                     (Markup::Underline, "Subrayado")
                 } else {
                     (Markup::StrikeOut, "Tachado")
                 };
-                let rgb = style.markup_swatch().stroke;
-                let wscale = style.markup_width_scale();
+                let rgb = style.markup_stroke_rgb();
+                let wscale = style.markup_width_scale;
                 let msg = match v.markup_selection_styled(kind, rgb, wscale) {
                     Ok(()) => format!("{done}. Ctrl+Z deshace, Ctrl+S guarda"),
                     Err(e) => format!("No se pudo marcar: {e}"),
@@ -2182,7 +2310,7 @@ impl App {
                 }
             }
             SelAction::Highlight => {
-                let rgb = style.markup_swatch().highlight;
+                let rgb = style.markup_highlight_rgb();
                 let msg = match v.markup_selection_styled(Markup::Highlight, rgb, 1.0) {
                     Ok(()) => "Resaltado. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
                     Err(e) => format!("No se pudo resaltar: {e}"),
@@ -2726,6 +2854,7 @@ impl App {
                 }
                 self.action_bar = None;
                 self.style_bar = None;
+                self.color_picker_layout = None;
                 self.editor_box = None;
                 self.top_bar = None;
                 self.badge_rect = None;
@@ -3000,8 +3129,8 @@ impl App {
                     }
                     // Live stroke or shape preview using the active annotation style.
                     if let (Some((_, pts)), Some(v), Some(place)) = (&self.drawing, self.viewer.as_ref(), self.place) {
-                        let draw_pt = self.annot_style.draw_width_pt();
-                        let draw_col = self.annot_style.draw_swatch().hex;
+                        let draw_pt = self.annot_style.draw_width_pt;
+                        let draw_col = self.annot_style.draw_color;
                         let cover_col = self.annot_style.cover_rgb().0;
                         let w = (draw_pt * v.zoom()) as f32;
                         let f: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
@@ -3060,13 +3189,16 @@ impl App {
                         && self.text_input.is_none()
                         && self.viewer.is_some()
                     {
-                        self.style_bar = Some(draw_style_bar(
-                            &mut cv,
-                            self.annot_style,
-                            self.place == Some(Place::Cover),
-                            local,
-                            scale,
-                        ));
+                        if let Some(t) = self.ui_text.as_mut() {
+                            self.style_bar = Some(draw_style_bar(
+                                &mut cv,
+                                t,
+                                self.annot_style,
+                                self.place == Some(Place::Cover),
+                                local,
+                                scale,
+                            ));
+                        }
                     }
                     // Firma siguiendo al ratón antes de colocarla.
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
@@ -3207,6 +3339,20 @@ impl App {
                             if let Some(b) = v.page_rect_box(*page, a.rect) {
                                 draw_note_popup(&mut cv, t, b, &a.author, &a.contents, scale);
                             }
+                        }
+                    }
+                    // Custom HSV / #HEX color & continuous width popover (above floating bars).
+                    if let (Some(picker), Some(t)) = (&self.color_picker, self.ui_text.as_mut()) {
+                        let keep = match picker.target {
+                            StyleTarget::Markup => sel_box.is_some(),
+                            StyleTarget::Draw => matches!(self.place, Some(Place::Pen | Place::Shape(_))),
+                            StyleTarget::Cover => self.place == Some(Place::Cover),
+                        };
+                        if keep {
+                            self.color_picker_layout =
+                                Some(draw_color_picker(&mut cv, t, picker, self.annot_style, local, scale));
+                        } else {
+                            self.color_picker = None;
                         }
                     }
                 }
@@ -3435,6 +3581,14 @@ impl App {
                     self.redraw();
                 }
             }
+            WindowEvent::CursorMoved { position, .. }
+                if self.color_picker.as_ref().is_some_and(|p| p.dragging.is_some()) =>
+            {
+                self.mouse = position;
+                let (lx, ly) = self.local();
+                self.apply_picker_drag(lx, ly);
+                self.redraw();
+            }
             WindowEvent::CursorMoved { position, .. } if self.pad.is_some() => {
                 self.mouse = position;
                 if self.pad_drawing {
@@ -3553,6 +3707,7 @@ impl App {
                 // Barras y paneles que reaccionan al ratón: repintar.
                 if self.action_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.color_picker_layout.is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || position.y < z.top as f64 + 40.0
                     || self.mouse.y < z.top as f64 + 40.0
@@ -3783,25 +3938,78 @@ impl App {
                         return;
                     }
                 }
-                // Floating drawing style bar (color swatches + stroke width pills).
-                if left_down && self.in_view() {
-                    if let Some(sb) = self.style_bar.as_ref() {
-                        if sb.contains(lx, ly) {
-                            if let Some(hit) = sb.hit(lx, ly) {
-                                match hit {
-                                    StyleHit::Color(i) => {
-                                        if self.place == Some(Place::Cover) {
-                                            self.annot_style.cover_color = i;
-                                        } else {
-                                            self.annot_style.draw_color = i;
-                                        }
-                                    }
-                                    StyleHit::Width(w) => self.annot_style.draw_width = w,
-                                }
-                                self.redraw();
-                            }
+                // Custom HSV / #HEX color & width popover mouse handling.
+                if !pressed && button == MouseButton::Left {
+                    if self.color_picker.as_mut().is_some_and(|p| p.dragging.take().is_some()) {
+                        self.redraw();
+                        return;
+                    }
+                }
+                if left_down {
+                    if let Some(layout) = self.color_picker_layout {
+                        if layout.hit_close(lx, ly) {
+                            self.color_picker = None;
+                            self.color_picker_layout = None;
+                            self.redraw();
                             return;
                         }
+                        if layout.contains(lx, ly) {
+                            if let Some(drag) = layout.hit_drag(lx, ly) {
+                                if let Some(p) = self.color_picker.as_mut() {
+                                    p.dragging = Some(drag);
+                                }
+                                self.apply_picker_drag(lx, ly);
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        // Clicking outside the popover dismisses it cleanly unless toggling via StyleBar/ActionBar.
+                        let on_bars = self.style_bar.as_ref().is_some_and(|b| b.contains(lx, ly))
+                            || self.action_bar.as_ref().is_some_and(|b| b.contains(lx, ly));
+                        if !on_bars {
+                            self.color_picker = None;
+                            self.color_picker_layout = None;
+                            self.redraw();
+                        }
+                    }
+                }
+                // Floating drawing style bar (color swatches, custom HSV/HEX wheel, stroke width pills).
+                if left_down && self.in_view() {
+                    if let Some((rect, hit)) = self
+                        .style_bar
+                        .as_ref()
+                        .filter(|sb| sb.contains(lx, ly))
+                        .map(|sb| (sb.rect, sb.hit(lx, ly)))
+                    {
+                        if let Some(hit) = hit {
+                            let is_cover = self.place == Some(Place::Cover);
+                            match hit {
+                                StyleHit::Color(i) => {
+                                    if is_cover {
+                                        let hex = COVER_PALETTE[i.min(COVER_PALETTE.len() - 1)].0;
+                                        self.annot_style.cover_color = hex;
+                                        if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Cover) {
+                                            p.set_from_u32(hex);
+                                        }
+                                    } else {
+                                        let hex = ANNOT_PALETTE[i.min(ANNOT_PALETTE.len() - 1)].hex;
+                                        self.annot_style.draw_color = hex;
+                                        if let Some(p) = self.color_picker.as_mut().filter(|p| p.target == StyleTarget::Draw) {
+                                            p.set_from_u32(hex);
+                                        }
+                                    }
+                                }
+                                StyleHit::CustomColor => {
+                                    let target = if is_cover { StyleTarget::Cover } else { StyleTarget::Draw };
+                                    self.toggle_color_picker(target, rect);
+                                }
+                                StyleHit::Width(w) => {
+                                    self.annot_style.draw_width_pt = DRAW_WIDTH_PRESETS[w.min(DRAW_WIDTH_PRESETS.len() - 1)];
+                                }
+                            }
+                            self.redraw();
+                        }
+                        return;
                     }
                 }
                 // Colocar texto o firma con un clic en la página.
@@ -4134,6 +4342,8 @@ fn main() {
         active_tab: 0,
         tab_bar: None,
         style_bar: None,
+        color_picker: None,
+        color_picker_layout: None,
         annot_style: AnnotStyle::default(),
         active_password: String::new(),
         disk_stamp: None,

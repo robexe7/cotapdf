@@ -875,60 +875,174 @@ pub const COVER_PALETTE: [(u32, [f32; 3]); 4] = [
     (0x111827, [0.07, 0.09, 0.15]),
 ];
 
-/// Active annotation style (color + line thickness preset) for desktop markup and drawing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Active annotation style (arbitrary `0xRRGGBB` color + continuous width) for
+/// desktop text markups, freehand pen, geometric shapes, and cover boxes.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AnnotStyle {
-    /// Color index in `ANNOT_PALETTE` for text markups (default 0 = Yellow).
-    pub markup_color: usize,
-    /// Width preset index (`0 = S`, `1 = M`, `2 = L`) for underline / strikeout.
-    pub markup_width: usize,
-    /// Color index in `ANNOT_PALETTE` for pen & shapes (default 5 = Red).
-    pub draw_color: usize,
-    /// Width preset index (`0 = S`, `1 = M`, `2 = L`) for pen & shapes.
-    pub draw_width: usize,
-    /// Color index in `COVER_PALETTE` for cover boxes (default 0 = White).
-    pub cover_color: usize,
+    /// Active `0xRRGGBB` color for text markups (default Yellow `#FCD34D`).
+    pub markup_color: u32,
+    /// Continuous thickness multiplier (`0.5..=2.5`) for underline / strikeout.
+    pub markup_width_scale: f64,
+    /// Active `0xRRGGBB` color for pen & shapes (default Red `#F87171`).
+    pub draw_color: u32,
+    /// Continuous stroke width in PDF points (`0.5..=12.0`) for pen & shapes.
+    pub draw_width_pt: f64,
+    /// Active `0xRRGGBB` fill color for cover boxes (default White `#FFFFFF`).
+    pub cover_color: u32,
 }
 
 impl Default for AnnotStyle {
     fn default() -> Self {
         Self {
-            markup_color: 0,
-            markup_width: 1,
-            draw_color: 5,
-            draw_width: 1,
-            cover_color: 0,
+            markup_color: ANNOT_PALETTE[0].hex,
+            markup_width_scale: 1.05,
+            draw_color: ANNOT_PALETTE[5].hex,
+            draw_width_pt: 2.0,
+            cover_color: COVER_PALETTE[0].0,
         }
     }
 }
 
+/// Quick preset multipliers for text markup width (`S`, `M`, `L`).
+pub const MARKUP_WIDTH_PRESETS: [f64; 3] = [0.7, 1.05, 1.75];
+/// Quick preset widths in PDF points for drawing & shapes (`S`, `M`, `L`).
+pub const DRAW_WIDTH_PRESETS: [f64; 3] = [1.1, 2.0, 3.8];
+
 impl AnnotStyle {
-    pub fn markup_swatch(self) -> SwatchColor {
-        ANNOT_PALETTE[self.markup_color.min(ANNOT_PALETTE.len() - 1)]
-    }
-
-    pub fn markup_width_scale(self) -> f64 {
-        match self.markup_width {
-            0 => 0.7,
-            1 => 1.05,
-            _ => 1.75,
+    pub fn markup_highlight_rgb(self) -> [f32; 3] {
+        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.markup_color) {
+            return p.highlight;
         }
+        u32_to_rgb_f32(self.markup_color)
     }
 
-    pub fn draw_swatch(self) -> SwatchColor {
-        ANNOT_PALETTE[self.draw_color.min(ANNOT_PALETTE.len() - 1)]
-    }
-
-    pub fn draw_width_pt(self) -> f64 {
-        match self.draw_width {
-            0 => 1.1,
-            1 => 2.0,
-            _ => 3.8,
+    pub fn markup_stroke_rgb(self) -> [f32; 3] {
+        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.markup_color) {
+            return p.stroke;
         }
+        u32_to_rgb_f32(self.markup_color)
+    }
+
+    pub fn draw_stroke_rgb(self) -> [f32; 3] {
+        if let Some(p) = ANNOT_PALETTE.iter().find(|p| p.hex == self.draw_color) {
+            return p.stroke;
+        }
+        u32_to_rgb_f32(self.draw_color)
     }
 
     pub fn cover_rgb(self) -> (u32, [f32; 3]) {
-        COVER_PALETTE[self.cover_color.min(COVER_PALETTE.len() - 1)]
+        if let Some(&p) = COVER_PALETTE.iter().find(|(h, _)| *h == self.cover_color) {
+            return p;
+        }
+        (self.cover_color, u32_to_rgb_f32(self.cover_color))
+    }
+
+    pub fn markup_width_preset(self) -> Option<usize> {
+        MARKUP_WIDTH_PRESETS
+            .iter()
+            .position(|&w| (w - self.markup_width_scale).abs() < 0.08)
+    }
+
+    pub fn draw_width_preset(self) -> Option<usize> {
+        DRAW_WIDTH_PRESETS
+            .iter()
+            .position(|&w| (w - self.draw_width_pt).abs() < 0.15)
+    }
+}
+
+/// HSV (`h` in `0..360`, `s` and `v` in `0..=1`) to `0xRRGGBB`.
+pub fn hsv_to_u32(h: f32, s: f32, v: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let to8 = |f: f32| ((f + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (to8(r) << 16) | (to8(g) << 8) | to8(b)
+}
+
+/// `0xRRGGBB` to HSV (`h` in `0..360`, `s` and `v` in `0..=1`).
+pub fn u32_to_hsv(col: u32) -> (f32, f32, f32) {
+    let r = ((col >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((col >> 8) & 0xFF) as f32 / 255.0;
+    let b = (col & 0xFF) as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d < 1e-6 {
+        0.0
+    } else if (max - r).abs() < 1e-6 {
+        60.0 * (((g - b) / d).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-6 {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let s = if max < 1e-6 { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+pub fn u32_to_rgb_f32(col: u32) -> [f32; 3] {
+    [
+        ((col >> 16) & 0xFF) as f32 / 255.0,
+        ((col >> 8) & 0xFF) as f32 / 255.0,
+        (col & 0xFF) as f32 / 255.0,
+    ]
+}
+
+pub fn format_hex(col: u32) -> String {
+    format!("{:06X}", col & 0xFF_FFFF)
+}
+
+pub fn parse_hex(s: &str) -> Option<u32> {
+    let clean = s.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        u32::from_str_radix(clean, 16).ok()
+    } else if clean.len() == 3 {
+        let mut chars = clean.chars();
+        let r = chars.next()?.to_digit(16)?;
+        let g = chars.next()?.to_digit(16)?;
+        let b = chars.next()?.to_digit(16)?;
+        Some(((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+    } else {
+        None
+    }
+}
+
+/// Antialiased rainbow ring icon for opening the custom HSV/HEX color picker.
+fn draw_color_wheel_icon(cv: &mut Canvas, cx: f32, cy: f32, r: f32) {
+    let outer = r + 1.0;
+    let inner = (r * 0.44).max(1.5);
+    let x0 = ((cx - outer).floor() as i32).max(0);
+    let y0 = ((cy - outer).floor() as i32).max(0);
+    let x1 = ((cx + outer).ceil() as i32).min(cv.w as i32);
+    let y1 = ((cy + outer).ceil() as i32).min(cv.h as i32);
+    for py in y0..y1 {
+        let dy = py as f32 + 0.5 - cy;
+        for px in x0..x1 {
+            let dx = px as f32 + 0.5 - cx;
+            let d = dx.hypot(dy);
+            let cov_out = (r + 0.5 - d).clamp(0.0, 1.0);
+            let cov_in = (d - inner + 0.5).clamp(0.0, 1.0);
+            let cov = cov_out.min(cov_in);
+            if cov > 0.0 {
+                let mut deg = dy.atan2(dx).to_degrees();
+                if deg < 0.0 {
+                    deg += 360.0;
+                }
+                let col = hsv_to_u32(deg, 0.92, 0.98);
+                cv.blend(px, py, (cov * 255.0 + 0.5) as u8, col);
+            }
+        }
     }
 }
 
@@ -943,6 +1057,8 @@ pub enum SelAction {
     StrikeOut,
     /// Select markup color index from `ANNOT_PALETTE`.
     SetColor(usize),
+    /// Open custom HSV/HEX color + fine width popover.
+    OpenCustomColor,
     /// Select markup width preset (`0 = S`, `1 = M`, `2 = L`).
     SetWidth(usize),
     /// Sobre una anotación seleccionada: escribir su comentario.
@@ -1030,7 +1146,8 @@ impl ActionBar {
         let dot_step = (24.0 * scale) as i32;
         let width_btn_w = (28.0 * scale) as i32;
         let sep_w = (14.0 * scale) as i32;
-        let style_w = ANNOT_PALETTE.len() as i32 * dot_step + sep_w + 3 * width_btn_w + inner * 2;
+        // 7 preset swatches + 1 custom HSV/HEX color wheel + divider + 3 width buttons
+        let style_w = (ANNOT_PALETTE.len() as i32 + 1) * dot_step + sep_w + 3 * width_btn_w + inner * 2;
         let row1_w: i32 = widths.iter().sum::<i32>() + inner * 2;
         let w = row1_w.max(style_w);
         let gap = (8.0 * scale) as i32;
@@ -1054,7 +1171,8 @@ impl ActionBar {
             style_items.push((SelAction::SetColor(i), (sx, sy0, sx + dot_step, sy1)));
             sx += dot_step;
         }
-        sx += sep_w;
+        style_items.push((SelAction::OpenCustomColor, (sx, sy0, sx + dot_step, sy1)));
+        sx += dot_step + sep_w;
         for wi in 0..3 {
             style_items.push((SelAction::SetWidth(wi), (sx, sy0, sx + width_btn_w, sy1)));
             sx += width_btn_w;
@@ -1148,11 +1266,8 @@ impl ActionBar {
             if let Some(col) = swatch(*a, self.style) {
                 let s = (10.0 * scale) as i32;
                 let yy = (r.1 + r.3) / 2 - s / 2;
-                let lt = match self.style.map(|st| st.markup_width).unwrap_or(1) {
-                    0 => (1.5 * scale).max(1.0) as i32,
-                    1 => (2.3 * scale).max(2.0) as i32,
-                    _ => (3.5 * scale).max(3.0) as i32,
-                };
+                let ws = self.style.map(|st| st.markup_width_scale).unwrap_or(1.05);
+                let lt = ((2.2 * ws as f32) * scale).round().clamp(1.0, 5.0 * scale) as i32;
                 match a {
                     SelAction::Highlight => cv.rrect(tx, yy as f32, tx + s as f32, (yy + s) as f32, 2.5 * scale, col),
                     SelAction::Underline => cv.fill(tx as i32, yy + s - lt, tx as i32 + s, yy + s, col),
@@ -1165,22 +1280,23 @@ impl ActionBar {
         }
         if let (Some(dy), Some(style)) = (self.divider_y, self.style) {
             cv.fill(x0 + (8.0 * scale) as i32, dy, x1 - (8.0 * scale) as i32, dy + 1, EDGE);
-            // Draw vertical separator between color dots and width pills.
+            // Draw vertical separator between custom color wheel and width pills.
             if let (Some((_, last_col)), Some((_, first_w))) = (
-                self.style_items.get(ANNOT_PALETTE.len() - 1),
                 self.style_items.get(ANNOT_PALETTE.len()),
+                self.style_items.get(ANNOT_PALETTE.len() + 1),
             ) {
                 let sx = (last_col.2 + first_w.0) / 2;
                 cv.fill(sx, last_col.1 + (4.0 * scale) as i32, sx + 1, last_col.3 - (4.0 * scale) as i32, EDGE);
             }
+            let is_custom = !ANNOT_PALETTE.iter().any(|p| p.hex == style.markup_color);
             for &(act, r) in &self.style_items {
                 let over = hit == Some(act);
                 let cx = (r.0 + r.2) as f32 * 0.5;
                 let cy = (r.1 + r.3) as f32 * 0.5;
                 match act {
                     SelAction::SetColor(idx) => {
-                        let active = style.markup_color == idx;
                         let hex = ANNOT_PALETTE[idx].hex;
+                        let active = style.markup_color == hex;
                         if active {
                             cv.circle(cx, cy, 8.2 * scale, 0xFFFFFF);
                             cv.circle(cx, cy, 6.7 * scale, BG);
@@ -1191,8 +1307,20 @@ impl ActionBar {
                         }
                         cv.circle(cx, cy, if active { 5.4 * scale } else { 5.8 * scale }, hex);
                     }
+                    SelAction::OpenCustomColor => {
+                        if is_custom {
+                            cv.circle(cx, cy, 8.4 * scale, 0xFFFFFF);
+                            cv.circle(cx, cy, 7.0 * scale, BG);
+                        } else if over {
+                            cv.circle(cx, cy, 8.4 * scale, HOVER);
+                        }
+                        draw_color_wheel_icon(cv, cx, cy, 6.4 * scale);
+                        if is_custom {
+                            cv.circle(cx, cy, 2.7 * scale, style.markup_color);
+                        }
+                    }
                     SelAction::SetWidth(wi) => {
-                        let active = style.markup_width == wi;
+                        let active = style.markup_width_preset() == Some(wi);
                         if active {
                             cv.rrect_framed(
                                 r.0 as f32 + 1.0,
@@ -1238,9 +1366,8 @@ impl ActionBar {
 /// Color swatch shown inside text-markup buttons of `ActionBar`.
 fn swatch(a: SelAction, style: Option<AnnotStyle>) -> Option<u32> {
     if let Some(st) = style {
-        let hex = st.markup_swatch().hex;
         return match a {
-            SelAction::Highlight | SelAction::Underline | SelAction::StrikeOut => Some(hex),
+            SelAction::Highlight | SelAction::Underline | SelAction::StrikeOut => Some(st.markup_color),
             _ => None,
         };
     }
@@ -1257,6 +1384,7 @@ fn swatch(a: SelAction, style: Option<AnnotStyle>) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StyleHit {
     Color(usize),
+    CustomColor,
     Width(usize),
 }
 
@@ -1282,10 +1410,10 @@ impl StyleBar {
 }
 
 /// Draws a sleek floating style pill centered at the top of the document canvas
-/// for selecting annotation color and stroke width (`cover_mode = true` shows
-/// cover/whiteout fill colors without stroke width buttons).
+/// for selecting annotation color (presets + HSV/HEX wheel) and stroke width.
 pub fn draw_style_bar(
     cv: &mut Canvas,
+    text: &mut Text,
     style: AnnotStyle,
     cover_mode: bool,
     mouse: Option<(f64, f64)>,
@@ -1296,13 +1424,15 @@ pub fn draw_style_bar(
     } else {
         ANNOT_PALETTE.iter().map(|c| c.hex).collect()
     };
-    let active_color = if cover_mode { style.cover_color } else { style.draw_color };
+    let active_hex = if cover_mode { style.cover_color } else { style.draw_color };
+    let is_custom = !colors.contains(&active_hex);
     let pad = (8.0 * scale) as i32;
     let dot_step = (26.0 * scale) as i32;
     let sep_w = if cover_mode { 0 } else { (14.0 * scale) as i32 };
     let wbtn = if cover_mode { 0 } else { (28.0 * scale) as i32 };
+    let val_w = if cover_mode { 0 } else { (42.0 * scale) as i32 };
     let h = (36.0 * scale) as i32;
-    let w = pad * 2 + colors.len() as i32 * dot_step + sep_w + 3 * wbtn;
+    let w = pad * 2 + (colors.len() as i32 + 1) * dot_step + sep_w + 3 * wbtn + val_w;
     let x0 = ((cv.w as i32 - w) / 2).max(8);
     let y0 = (10.0 * scale) as i32;
     let rect = (x0, y0, x0 + w, y0 + h);
@@ -1319,7 +1449,7 @@ pub fn draw_style_bar(
             mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
         });
         let cx = (r.0 + r.2) as f32 * 0.5;
-        let active = active_color == i;
+        let active = active_hex == hex;
         if active {
             cv.circle(cx, cy, 8.8 * scale, ACCENT);
             cv.circle(cx, cy, 7.2 * scale, SURFACE_DARK);
@@ -1333,6 +1463,28 @@ pub fn draw_style_bar(
         x += dot_step;
     }
 
+    // Rainbow color wheel button for custom HSV / #HEX + fine width slider.
+    {
+        let r = (x, y0 + (4.0 * scale) as i32, x + dot_step, y0 + h - (4.0 * scale) as i32);
+        let over = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+        });
+        let cx = (r.0 + r.2) as f32 * 0.5;
+        if is_custom {
+            cv.circle(cx, cy, 9.0 * scale, ACCENT);
+            cv.circle(cx, cy, 7.5 * scale, SURFACE_DARK);
+        } else if over {
+            cv.circle(cx, cy, 9.0 * scale, HOVER);
+        }
+        draw_color_wheel_icon(cv, cx, cy, 6.8 * scale);
+        if is_custom {
+            cv.circle(cx, cy, 2.9 * scale, active_hex);
+        }
+        items.push((StyleHit::CustomColor, r));
+        x += dot_step;
+    }
+
     if !cover_mode {
         let sx = x + sep_w / 2;
         cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
@@ -1343,7 +1495,7 @@ pub fn draw_style_bar(
                 let (mx, my) = (mx as i32, my as i32);
                 mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
             });
-            let active = style.draw_width == wi;
+            let active = style.draw_width_preset() == Some(wi);
             if active {
                 cv.rrect_framed(
                     r.0 as f32 + 1.0,
@@ -1374,9 +1526,398 @@ pub fn draw_style_bar(
             items.push((StyleHit::Width(wi), r));
             x += wbtn;
         }
+        // Width readout pill (clickable to open the custom color & fine width slider popover).
+        let vr = (x + (2.0 * scale) as i32, y0 + (4.0 * scale) as i32, x + val_w, y0 + h - (4.0 * scale) as i32);
+        let over_v = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= vr.0 && mx < vr.2 && my >= vr.1 && my < vr.3
+        });
+        if over_v {
+            cv.rrect(vr.0 as f32, vr.1 as f32, vr.2 as f32, vr.3 as f32, 6.0 * scale, HOVER);
+        }
+        let lbl = format!("{:.1}pt", style.draw_width_pt);
+        let sz = 11.0 * scale;
+        let lw = text.width(&lbl, sz);
+        text.draw(cv, (vr.0 + vr.2) as f32 * 0.5 - lw * 0.5, cy + sz * 0.35, &lbl, sz, DIM);
+        items.push((StyleHit::CustomColor, vr));
     }
 
     StyleBar { rect, items }
+}
+
+/// Target category edited by the custom HSV / HEX color & width popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleTarget {
+    Markup,
+    Draw,
+    Cover,
+}
+
+/// Which slider inside `ColorPicker` is currently being dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerDrag {
+    Sv,
+    Hue,
+    Width,
+}
+
+/// Interactive state for the desktop HSV + `#HEX` + continuous width popover.
+#[derive(Clone, Debug)]
+pub struct ColorPickerState {
+    pub target: StyleTarget,
+    pub hue: f32,
+    pub sat: f32,
+    pub val: f32,
+    pub hex_buf: String,
+    /// First typed character replaces the initial hex string cleanly.
+    pub hex_fresh: bool,
+    /// Anchor rectangle in document viewport coordinates (e.g. `StyleBar` or `ActionBar`).
+    pub anchor: IRect,
+    pub dragging: Option<PickerDrag>,
+}
+
+impl ColorPickerState {
+    pub fn open(target: StyleTarget, col: u32, anchor: IRect) -> Self {
+        let (hue, sat, val) = u32_to_hsv(col);
+        Self {
+            target,
+            hue,
+            sat,
+            val,
+            hex_buf: format_hex(col),
+            hex_fresh: true,
+            anchor,
+            dragging: None,
+        }
+    }
+
+    pub fn current_color(&self) -> u32 {
+        hsv_to_u32(self.hue, self.sat, self.val)
+    }
+
+    pub fn set_from_u32(&mut self, col: u32) {
+        let (h, s, v) = u32_to_hsv(col);
+        self.hue = h;
+        self.sat = s;
+        self.val = v;
+        self.hex_buf = format_hex(col);
+        self.hex_fresh = false;
+    }
+
+    /// Handles a typed character in the `#HEX` field; returns `Some(color)` when
+    /// the buffer parses as a valid 3- or 6-digit hex color.
+    pub fn push_hex_char(&mut self, ch: char) -> Option<u32> {
+        if !ch.is_ascii_hexdigit() {
+            return None;
+        }
+        if self.hex_fresh {
+            self.hex_buf.clear();
+            self.hex_fresh = false;
+        }
+        if self.hex_buf.len() < 6 {
+            self.hex_buf.push(ch.to_ascii_uppercase());
+        }
+        let col = parse_hex(&self.hex_buf)?;
+        let (h, s, v) = u32_to_hsv(col);
+        self.hue = h;
+        self.sat = s;
+        self.val = v;
+        Some(col)
+    }
+
+    pub fn backspace_hex(&mut self) -> Option<u32> {
+        self.hex_fresh = false;
+        self.hex_buf.pop();
+        let col = parse_hex(&self.hex_buf)?;
+        let (h, s, v) = u32_to_hsv(col);
+        self.hue = h;
+        self.sat = s;
+        self.val = v;
+        Some(col)
+    }
+
+    pub fn paste_hex(&mut self, text: &str) -> Option<u32> {
+        let clean: String = text
+            .trim()
+            .trim_start_matches('#')
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(6)
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if clean.is_empty() {
+            return None;
+        }
+        self.hex_buf = clean;
+        self.hex_fresh = false;
+        let col = parse_hex(&self.hex_buf)?;
+        let (h, s, v) = u32_to_hsv(col);
+        self.hue = h;
+        self.sat = s;
+        self.val = v;
+        Some(col)
+    }
+}
+
+/// Rendered layout geometry for `ColorPickerState` hit-testing and smooth dragging.
+#[derive(Clone, Copy, Debug)]
+pub struct ColorPickerLayout {
+    pub rect: IRect,
+    pub sv_rect: IRect,
+    pub hue_rect: IRect,
+    pub width_rect: Option<IRect>,
+    pub close_rect: IRect,
+}
+
+impl ColorPickerLayout {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn hit_drag(&self, x: f64, y: f64) -> Option<PickerDrag> {
+        let (ix, iy) = (x as i32, y as i32);
+        let in_r = |r: IRect| ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3;
+        if in_r(self.sv_rect) {
+            return Some(PickerDrag::Sv);
+        }
+        if in_r(self.hue_rect) {
+            return Some(PickerDrag::Hue);
+        }
+        if self.width_rect.is_some_and(in_r) {
+            return Some(PickerDrag::Width);
+        }
+        None
+    }
+
+    pub fn hit_close(&self, x: f64, y: f64) -> bool {
+        let (ix, iy) = (x as i32, y as i32);
+        ix >= self.close_rect.0 && ix < self.close_rect.2 && iy >= self.close_rect.1 && iy < self.close_rect.3
+    }
+
+    /// Maps `(x, y)` inside `sv_rect` to clamped `(sat, val)` in `0..=1`.
+    pub fn sv_at(&self, x: f64, y: f64) -> (f32, f32) {
+        let r = self.sv_rect;
+        let s = ((x as f32 - r.0 as f32) / (r.2 - r.0).max(1) as f32).clamp(0.0, 1.0);
+        let v = (1.0 - (y as f32 - r.1 as f32) / (r.3 - r.1).max(1) as f32).clamp(0.0, 1.0);
+        (s, v)
+    }
+
+    /// Maps `x` inside `hue_rect` to clamped hue in `0..360`.
+    pub fn hue_at(&self, x: f64) -> f32 {
+        let r = self.hue_rect;
+        ((x as f32 - r.0 as f32) / (r.2 - r.0).max(1) as f32).clamp(0.0, 0.999) * 360.0
+    }
+
+    /// Maps `x` inside `width_rect` to normalized slider fraction `0..=1`.
+    pub fn width_t_at(&self, x: f64) -> Option<f64> {
+        let r = self.width_rect?;
+        Some(((x - r.0 as f64) / (r.2 - r.0).max(1) as f64).clamp(0.0, 1.0))
+    }
+}
+
+/// Draws the 2D Saturation/Value gradient square for `hue`.
+fn draw_sv_square(cv: &mut Canvas, r: IRect, hue: f32) {
+    let x0 = r.0.max(0);
+    let y0 = r.1.max(0);
+    let x1 = r.2.min(cv.w as i32);
+    let y1 = r.3.min(cv.h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let hue_col = hsv_to_u32(hue, 1.0, 1.0);
+    let (hr, hg, hb) = (
+        ((hue_col >> 16) & 0xFF) as f32,
+        ((hue_col >> 8) & 0xFF) as f32,
+        (hue_col & 0xFF) as f32,
+    );
+    let inv_w = 1.0 / (x1 - x0).max(1) as f32;
+    let inv_h = 1.0 / (y1 - y0).max(1) as f32;
+    for py in y0..y1 {
+        let v = 1.0 - (py - y0) as f32 * inv_h;
+        let row = &mut cv.px[py as usize * cv.w + x0 as usize..py as usize * cv.w + x1 as usize];
+        for (i, p) in row.iter_mut().enumerate() {
+            let s = i as f32 * inv_w;
+            let rr = ((255.0 + (hr - 255.0) * s) * v).round() as u32;
+            let gg = ((255.0 + (hg - 255.0) * s) * v).round() as u32;
+            let bb = ((255.0 + (hb - 255.0) * s) * v).round() as u32;
+            *p = (rr << 16) | (gg << 8) | bb;
+        }
+    }
+}
+
+/// Draws a horizontal rainbow Hue slider bar (`0..360`).
+fn draw_hue_bar(cv: &mut Canvas, r: IRect) {
+    let x0 = r.0.max(0);
+    let y0 = r.1.max(0);
+    let x1 = r.2.min(cv.w as i32);
+    let y1 = r.3.min(cv.h as i32);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let span = (x1 - x0).max(1) as f32;
+    let cols: Vec<u32> = (0..(x1 - x0))
+        .map(|i| hsv_to_u32(i as f32 / span * 360.0, 1.0, 1.0))
+        .collect();
+    for py in y0..y1 {
+        cv.px[py as usize * cv.w + x0 as usize..py as usize * cv.w + x1 as usize].copy_from_slice(&cols);
+    }
+}
+
+/// Draws the floating custom HSV + `#HEX` color & continuous width slider popover.
+pub fn draw_color_picker(
+    cv: &mut Canvas,
+    text: &mut Text,
+    picker: &ColorPickerState,
+    style: AnnotStyle,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> ColorPickerLayout {
+    use crate::i18n::pick;
+    let has_width = picker.target != StyleTarget::Cover;
+    let pad = (12.0 * scale) as i32;
+    let w = (224.0 * scale) as i32;
+    let header_h = (26.0 * scale) as i32;
+    let sv_h = (118.0 * scale) as i32;
+    let hue_h = (14.0 * scale) as i32;
+    let hex_h = (30.0 * scale) as i32;
+    let width_sec_h = if has_width { (48.0 * scale) as i32 } else { 0 };
+    let gap = (10.0 * scale) as i32;
+    let h = pad + header_h + sv_h + gap + hue_h + gap + hex_h + width_sec_h + pad;
+
+    let ax = (picker.anchor.0 + picker.anchor.2) / 2;
+    let x0 = (ax - w / 2).clamp(8, (cv.w as i32 - w - 8).max(8));
+    let mut y0 = picker.anchor.3 + (8.0 * scale) as i32;
+    if y0 + h > cv.h as i32 - 8 {
+        y0 = (picker.anchor.1 - h - (8.0 * scale) as i32).max(8);
+    }
+    let rect = (x0, y0, x0 + w, y0 + h);
+
+    cv.rrect_framed(x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32, 11.0 * scale, BG, BORDER);
+
+    // Header title + close '×' button.
+    let title = pick("Color & Width", "Color y grosor", "Farbe & Stärke", "Couleur et épaisseur", "Cor e espessura", "Colore e spessore");
+    let title_sz = 12.5 * scale;
+    text.draw(cv, (x0 + pad) as f32, (y0 + pad) as f32 + title_sz * 0.9, title, title_sz, TEXT);
+
+    let close_sz = (20.0 * scale) as i32;
+    let close_rect = (x0 + w - pad - close_sz, y0 + pad - (2.0 * scale) as i32, x0 + w - pad, y0 + pad - (2.0 * scale) as i32 + close_sz);
+    let over_close = mouse.is_some_and(|(mx, my)| {
+        let (ix, iy) = (mx as i32, my as i32);
+        ix >= close_rect.0 && ix < close_rect.2 && iy >= close_rect.1 && iy < close_rect.3
+    });
+    if over_close {
+        cv.rrect(close_rect.0 as f32, close_rect.1 as f32, close_rect.2 as f32, close_rect.3 as f32, 5.0 * scale, HOVER);
+    }
+    let (ccx, ccy) = ((close_rect.0 + close_rect.2) as f32 * 0.5, (close_rect.1 + close_rect.3) as f32 * 0.5);
+    let cd = 3.8 * scale;
+    draw_stroke(cv, &[(ccx - cd, ccy - cd), (ccx + cd, ccy + cd)], (1.4 * scale).max(1.1), if over_close { TEXT } else { DIM });
+    draw_stroke(cv, &[(ccx + cd, ccy - cd), (ccx - cd, ccy + cd)], (1.4 * scale).max(1.1), if over_close { TEXT } else { DIM });
+
+    // 1. Saturation / Value square.
+    let sv_y = y0 + pad + header_h;
+    let sv_rect = (x0 + pad, sv_y, x0 + w - pad, sv_y + sv_h);
+    draw_sv_square(cv, sv_rect, picker.hue);
+    frame(cv, sv_rect.0 as f32, sv_rect.1 as f32, sv_rect.2 as f32, sv_rect.3 as f32, 1.0, BORDER);
+    let svx = sv_rect.0 as f32 + picker.sat * (sv_rect.2 - sv_rect.0) as f32;
+    let svy = sv_rect.1 as f32 + (1.0 - picker.val) * (sv_rect.3 - sv_rect.1) as f32;
+    cv.circle(svx, svy, 6.5 * scale, 0x000000);
+    cv.circle(svx, svy, 5.2 * scale, 0xFFFFFF);
+    cv.circle(svx, svy, 3.4 * scale, picker.current_color());
+
+    // 2. Hue rainbow slider bar.
+    let hue_y = sv_rect.3 + gap;
+    let hue_rect = (x0 + pad, hue_y, x0 + w - pad, hue_y + hue_h);
+    draw_hue_bar(cv, hue_rect);
+    frame(cv, hue_rect.0 as f32, hue_rect.1 as f32, hue_rect.2 as f32, hue_rect.3 as f32, 1.0, BORDER);
+    let hx = hue_rect.0 as f32 + (picker.hue / 360.0) * (hue_rect.2 - hue_rect.0) as f32;
+    let hy = (hue_rect.1 + hue_rect.3) as f32 * 0.5;
+    cv.circle(hx, hy, 7.2 * scale, 0x000000);
+    cv.circle(hx, hy, 5.8 * scale, 0xFFFFFF);
+    cv.circle(hx, hy, 3.8 * scale, hsv_to_u32(picker.hue, 1.0, 1.0));
+
+    // 3. Live color swatch + `#HEX` keyboard input field.
+    let hex_y = hue_rect.3 + gap;
+    let sw_sz = hex_h;
+    let cur_col = picker.current_color();
+    cv.rrect_framed(
+        (x0 + pad) as f32,
+        hex_y as f32,
+        (x0 + pad + sw_sz) as f32,
+        (hex_y + sw_sz) as f32,
+        6.0 * scale,
+        cur_col,
+        BORDER,
+    );
+    let fx0 = (x0 + pad + sw_sz + (8.0 * scale) as i32) as f32;
+    let fx1 = (x0 + w - pad) as f32;
+    let valid = parse_hex(&picker.hex_buf).is_some();
+    cv.rrect_framed(
+        fx0,
+        hex_y as f32,
+        fx1,
+        (hex_y + hex_h) as f32,
+        6.0 * scale,
+        0x14171D,
+        if valid { ACCENT } else { 0xE05252 },
+    );
+    let hex_sz = 13.0 * scale;
+    let hex_base = hex_y as f32 + hex_h as f32 * 0.5 + hex_sz * 0.36;
+    text.draw(cv, fx0 + 9.0 * scale, hex_base, "#", hex_sz, DIM);
+    let hx_off = fx0 + 9.0 * scale + text.width("#", hex_sz) + 2.0 * scale;
+    let shown_hex = format!("{}|", picker.hex_buf);
+    text.draw(cv, hx_off, hex_base, &shown_hex, hex_sz, TEXT);
+
+    // 4. Continuous width slider (for Markup & Draw modes).
+    let width_rect = if has_width {
+        let wy0 = hex_y + hex_h + gap;
+        cv.fill(x0 + pad, wy0, x0 + w - pad, wy0 + 1, EDGE);
+        let (label, val_txt, t) = match picker.target {
+            StyleTarget::Markup => {
+                let t = ((style.markup_width_scale - 0.5) / 2.0).clamp(0.0, 1.0) as f32;
+                (
+                    pick("Thickness", "Grosor", "Stärke", "Épaisseur", "Espessura", "Spessore"),
+                    format!("{:.1}×", style.markup_width_scale),
+                    t,
+                )
+            }
+            _ => {
+                let t = ((style.draw_width_pt - 0.5) / 11.5).clamp(0.0, 1.0) as f32;
+                (
+                    pick("Stroke width", "Grosor", "Strichstärke", "Épaisseur", "Espessura", "Spessore"),
+                    format!("{:.1} pt", style.draw_width_pt),
+                    t,
+                )
+            }
+        };
+        let lsz = 11.5 * scale;
+        let ly = wy0 as f32 + 16.0 * scale;
+        text.draw(cv, (x0 + pad) as f32, ly, label, lsz, DIM);
+        let vw_px = text.width(&val_txt, lsz);
+        text.draw(cv, (x0 + w - pad) as f32 - vw_px, ly, &val_txt, lsz, TEXT);
+
+        let track_y = wy0 + (26.0 * scale) as i32;
+        let track_h = (16.0 * scale) as i32;
+        let tr = (x0 + pad, track_y, x0 + w - pad, track_y + track_h);
+        let tcy = (tr.1 + tr.3) as f32 * 0.5;
+        let bar_h = 4.0 * scale;
+        cv.rrect(tr.0 as f32, tcy - bar_h * 0.5, tr.2 as f32, tcy + bar_h * 0.5, bar_h * 0.5, 0x323846);
+        let kx = tr.0 as f32 + t * (tr.2 - tr.0) as f32;
+        cv.rrect(tr.0 as f32, tcy - bar_h * 0.5, kx, tcy + bar_h * 0.5, bar_h * 0.5, ACCENT);
+        cv.circle(kx, tcy, 6.5 * scale, 0xFFFFFF);
+        cv.circle(kx, tcy, 4.0 * scale, ACCENT);
+        Some(tr)
+    } else {
+        None
+    };
+
+    ColorPickerLayout {
+        rect,
+        sv_rect,
+        hue_rect,
+        width_rect,
+        close_rect,
+    }
 }
 
 /// Marco de una anotación seleccionada, con tiradores en las esquinas.

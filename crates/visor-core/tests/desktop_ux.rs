@@ -10,8 +10,9 @@ use visor_core::motor::annot::{add_markup_styled, list, Markup, Shape};
 use visor_core::motor::render::geom::Pt;
 use visor_core::motor::Document;
 use visor_core::ui::{
-    draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, ActionBar, AnnotStyle, Canvas, SelAction, StyleHit,
-    TabBar, TabHit, TabItem, Text, Tool, ToolbarState, ANNOT_PALETTE,
+    draw_color_picker, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, hsv_to_u32, parse_hex,
+    u32_to_hsv, ActionBar, AnnotStyle, Canvas, ColorPickerState, PickerDrag, SelAction, StyleHit, StyleTarget, TabBar,
+    TabHit, TabItem, Text, Tool, ToolbarState, ANNOT_PALETTE,
 };
 use visor_core::Viewer;
 
@@ -254,28 +255,63 @@ fn action_bar_and_style_bar_hit_testing() {
     // Row 2 contains color swatches and width pills inside `ab.rect`.
     let row2_y = (ab.rect.3 - 15) as f64;
     let mut saw_color = false;
+    let mut saw_custom = false;
     let mut saw_width = false;
     for x in ab.rect.0..ab.rect.2 {
         match ab.hit(x as f64, row2_y) {
             Some(SelAction::SetColor(_)) => saw_color = true,
+            Some(SelAction::OpenCustomColor) => saw_custom = true,
             Some(SelAction::SetWidth(_)) => saw_width = true,
             _ => {}
         }
     }
-    assert!(saw_color && saw_width);
+    assert!(saw_color && saw_custom && saw_width);
 
-    let sb = draw_style_bar(&mut cv, style, false, None, 1.0);
+    let sb = draw_style_bar(&mut cv, &mut text, style, false, None, 1.0);
     let cy = ((sb.rect.1 + sb.rect.3) / 2) as f64;
     let mut sb_color = false;
+    let mut sb_custom = false;
     let mut sb_width = false;
     for x in sb.rect.0..sb.rect.2 {
         match sb.hit(x as f64, cy) {
             Some(StyleHit::Color(_)) => sb_color = true,
+            Some(StyleHit::CustomColor) => sb_custom = true,
             Some(StyleHit::Width(_)) => sb_width = true,
             None => {}
         }
     }
-    assert!(sb_color && sb_width);
+    assert!(sb_color && sb_custom && sb_width);
+
+    // Test HSV <-> RGB <-> HEX roundtrip and live typing/pasting in ColorPickerState.
+    assert_eq!(parse_hex("#FF6B00"), Some(0xFF6B00));
+    assert_eq!(parse_hex("0af"), Some(0x00AAFF));
+    let (hh, ss, vv) = u32_to_hsv(0x7C3AED);
+    let back = hsv_to_u32(hh, ss, vv);
+    assert_eq!(format_hex(back), "7C3AED");
+
+    let mut picker = ColorPickerState::open(StyleTarget::Draw, 0xF87171, sb.rect);
+    assert_eq!(picker.paste_hex("#00C2A8"), Some(0x00C2A8));
+    assert_eq!(picker.hex_buf, "00C2A8");
+    let layout = draw_color_picker(&mut cv, &mut text, &picker, style, None, 1.0);
+    assert_eq!(
+        layout.hit_drag(
+            ((layout.sv_rect.0 + layout.sv_rect.2) / 2) as f64,
+            ((layout.sv_rect.1 + layout.sv_rect.3) / 2) as f64
+        ),
+        Some(PickerDrag::Sv)
+    );
+    assert_eq!(
+        layout.hit_drag(
+            ((layout.hue_rect.0 + layout.hue_rect.2) / 2) as f64,
+            ((layout.hue_rect.1 + layout.hue_rect.3) / 2) as f64
+        ),
+        Some(PickerDrag::Hue)
+    );
+    let wr = layout.width_rect.expect("draw picker has width slider");
+    assert_eq!(
+        layout.hit_drag(((wr.0 + wr.2) / 2) as f64, ((wr.1 + wr.3) / 2) as f64),
+        Some(PickerDrag::Width)
+    );
 }
 
 #[test]
@@ -301,30 +337,32 @@ fn render_visual_preview() {
         text.draw(&mut cv, 420.0, (top + 142) as f32, "Auto-reloads instantly when pdflatex finishes compiling while keeping", 15.0, 0x374151);
         text.draw(&mut cv, 420.0, (top + 166) as f32, "your exact scroll offset and zoom level untouched.", 15.0, 0x374151);
         // Simulated selected text highlight
-        cv.fill(420, (top + 286) as i32, 760, (top + 308) as i32, 0xCBE0FF);
-        text.draw(&mut cv, 420.0, (top + 302) as f32, "Custom highlight, underline & strikeout styles", 16.0, 0x111827);
-        // Simulated colored highlight & thick underline examples
-        cv.fill(420, (top + 356) as i32, 700, (top + 378) as i32, 0x8CF0A6);
-        text.draw(&mut cv, 420.0, (top + 372) as f32, "Green highlight with Multiply blending", 15.0, 0x111827);
-        text.draw(&mut cv, 420.0, (top + 412) as f32, "Thick vivid blue underline annotation", 15.0, 0x111827);
-        cv.fill(420, (top + 416) as i32, 680, (top + 420) as i32, 0x2670E6);
+        cv.fill(420, (top + 430) as i32, 760, (top + 452) as i32, 0xCBE0FF);
+        text.draw(&mut cv, 420.0, (top + 446) as f32, "Custom highlight, underline & strikeout styles", 16.0, 0x111827);
+        // Simulated custom HEX highlight & thick underline examples
+        cv.fill(420, (top + 498) as i32, 720, (top + 520) as i32, 0xC4B5FD);
+        text.draw(&mut cv, 420.0, (top + 514) as f32, "Custom #7C3AED lavender highlight + Multiply", 15.0, 0x111827);
+        text.draw(&mut cv, 420.0, (top + 554) as f32, "Thick vivid teal #00A896 underline annotation", 15.0, 0x111827);
+        cv.fill(420, (top + 558) as i32, 710, (top + 562) as i32, 0x00A896);
     }
 
-    // Draw floating StyleBar & styled ActionBar inside the document viewport.
+    // Draw floating StyleBar, open HSV/HEX ColorPicker, and styled ActionBar.
     {
         let vh = h - top;
         let mut view = vec![0u32; w * vh];
         view.copy_from_slice(&px[top * w..]);
         let mut vcv = Canvas { px: &mut view, w, h: vh };
         let style = AnnotStyle {
-            markup_color: 1, // Green
-            markup_width: 2, // Thick
-            draw_color: 2,   // Blue
-            draw_width: 1,   // Medium
-            cover_color: 0,
+            markup_color: 0x00A896, // Custom HEX teal
+            markup_width_scale: 1.75,
+            draw_color: 0x7C3AED,   // Custom HEX purple
+            draw_width_pt: 4.5,
+            cover_color: 0xFFFFFF,
         };
-        let _ = draw_style_bar(&mut vcv, style, false, None, 1.0);
-        let ab = ActionBar::layout_styled(&text, (420.0, 286.0, 760.0, 308.0), (w as i32, vh as i32), style, 1.0);
+        let sb = draw_style_bar(&mut vcv, &mut text, style, false, None, 1.0);
+        let picker = ColorPickerState::open(StyleTarget::Draw, style.draw_color, sb.rect);
+        let _ = draw_color_picker(&mut vcv, &mut text, &picker, style, None, 1.0);
+        let ab = ActionBar::layout_styled(&text, (420.0, 430.0, 760.0, 452.0), (w as i32, vh as i32), style, 1.0);
         ab.draw(&mut vcv, &mut text, None, 1.0);
         px[top * w..].copy_from_slice(&view);
     }
