@@ -627,9 +627,9 @@ impl AnnotInfo {
     }
 
     /// Whether the annotation can be resized by dragging its bounding handles
-    /// (rectangles, ellipses, and ink/signature annotations).
+    /// (rectangles, ellipses, ink/signatures, and image stamps).
     pub fn resizable(&self) -> bool {
-        matches!(self.subtype.as_str(), "Square" | "Circle" | "Ink")
+        matches!(self.subtype.as_str(), "Square" | "Circle" | "Ink" | "Stamp")
     }
 
     /// Rectángulo para tapar.
@@ -842,6 +842,313 @@ fn box_shape(ellipse: bool, b: [f64; 4], stroke: Option<([f32; 3], f64)>, fill: 
     c
 }
 
+/// Decoded raster image (PNG or JPEG) ready for preview and embedding into a PDF.
+#[derive(Clone, Debug)]
+pub struct ImageData {
+    pub width: u32,
+    pub height: u32,
+    /// Tight row-major RGBA pixels (`width * height * 4` bytes).
+    pub rgba: Vec<u8>,
+    /// Original JPEG bytes when the input is an RGB JPEG (embedded directly with
+    /// `/DCTDecode` without re-encoding).
+    pub raw_jpeg: Option<Vec<u8>>,
+}
+
+/// Decodes a PNG or JPEG image from raw file bytes into `ImageData`.
+pub fn decode_image(bytes: &[u8]) -> Result<ImageData> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        decode_png(bytes)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        decode_jpeg(bytes)
+    } else {
+        Err(Error::Unsupported("only PNG and JPEG images are supported".into()))
+    }
+}
+
+fn decode_jpeg(bytes: &[u8]) -> Result<ImageData> {
+    let mut dec = zune_jpeg::JpegDecoder::new(bytes);
+    dec.decode_headers()
+        .map_err(|e| Error::invalid(format!("invalid JPEG: {e:?}")))?;
+    let (w, h) = dec
+        .dimensions()
+        .ok_or_else(|| Error::invalid("JPEG missing dimensions"))?;
+    let cs = dec.get_output_colorspace();
+    let pixels = dec
+        .decode()
+        .map_err(|e| Error::invalid(format!("JPEG decode error: {e:?}")))?;
+    let count = w * h;
+    let mut rgba = Vec::with_capacity(count * 4);
+    let mut can_embed_raw = false;
+    match cs {
+        Some(zune_jpeg::zune_core::colorspace::ColorSpace::RGB) if pixels.len() >= count * 3 => {
+            can_embed_raw = true;
+            for c in pixels[..count * 3].chunks_exact(3) {
+                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+            }
+        }
+        Some(zune_jpeg::zune_core::colorspace::ColorSpace::Luma) if pixels.len() >= count => {
+            for &g in &pixels[..count] {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        Some(zune_jpeg::zune_core::colorspace::ColorSpace::RGBA) if pixels.len() >= count * 4 => {
+            rgba.extend_from_slice(&pixels[..count * 4]);
+        }
+        _ if pixels.len() >= count * 4 => {
+            // CMYK fallback conversion to RGB.
+            for c in pixels[..count * 4].chunks_exact(4) {
+                let k = c[3] as u32;
+                let r = ((255 - c[0] as u32) * (255 - k) / 255) as u8;
+                let g = ((255 - c[1] as u32) * (255 - k) / 255) as u8;
+                let b = ((255 - c[2] as u32) * (255 - k) / 255) as u8;
+                rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        _ => return Err(Error::invalid("unsupported JPEG pixel format")),
+    }
+    Ok(ImageData {
+        width: w as u32,
+        height: h as u32,
+        rgba,
+        raw_jpeg: can_embed_raw.then(|| bytes.to_vec()),
+    })
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let (a, b, c) = (a as i32, b as i32, c as i32);
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+fn decode_png(bytes: &[u8]) -> Result<ImageData> {
+    use std::io::Read;
+    let mut pos = 8usize;
+    let (mut w, mut h) = (0u32, 0u32);
+    let (mut bit_depth, mut color_type, mut interlace) = (0u8, 0u8, 0u8);
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(len);
+        if data_end + 4 > bytes.len() {
+            break;
+        }
+        let chunk = &bytes[data_start..data_end];
+        match kind {
+            b"IHDR" if chunk.len() >= 13 => {
+                w = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
+                h = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
+                bit_depth = chunk[8];
+                color_type = chunk[9];
+                interlace = chunk[12];
+            }
+            b"PLTE" => {
+                for rgb in chunk.chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => trns.extend_from_slice(chunk),
+            b"IDAT" => idat.extend_from_slice(chunk),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = data_end + 4;
+    }
+    if w == 0 || h == 0 || w > 16384 || h > 16384 {
+        return Err(Error::invalid("invalid PNG dimensions"));
+    }
+    if interlace != 0 {
+        return Err(Error::Unsupported("interlaced PNG images are not supported yet".into()));
+    }
+    if !matches!(bit_depth, 8 | 16) || (color_type == 3 && bit_depth != 8) {
+        return Err(Error::Unsupported(format!(
+            "unsupported PNG bit depth {bit_depth} / color type {color_type}"
+        )));
+    }
+    let samples_per_px: usize = match color_type {
+        0 => 1, // Gray
+        2 => 3, // RGB
+        3 => 1, // Indexed
+        4 => 2, // Gray + Alpha
+        6 => 4, // RGBA
+        _ => return Err(Error::Unsupported(format!("unsupported PNG color type {color_type}"))),
+    };
+    let bpp = samples_per_px * (bit_depth as usize / 8);
+    let stride = w as usize * bpp;
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(idat.as_slice())
+        .read_to_end(&mut raw)
+        .map_err(|e| Error::invalid(format!("PNG inflate error: {e}")))?;
+    if raw.len() < h as usize * (stride + 1) {
+        return Err(Error::invalid("truncated PNG image data"));
+    }
+    let mut prev = vec![0u8; stride];
+    let mut cur = vec![0u8; stride];
+    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+    let trns_gray = (color_type == 0 && trns.len() >= 2).then(|| {
+        if bit_depth == 16 { trns[0] } else { trns[1] }
+    });
+    let trns_rgb = (color_type == 2 && trns.len() >= 6).then(|| {
+        if bit_depth == 16 { [trns[0], trns[2], trns[4]] } else { [trns[1], trns[3], trns[5]] }
+    });
+
+    for y in 0..h as usize {
+        let row_in = &raw[y * (stride + 1)..(y + 1) * (stride + 1)];
+        let filter = row_in[0];
+        let src = &row_in[1..];
+        for i in 0..stride {
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            cur[i] = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add(((a as u16 + b as u16) >> 1) as u8),
+                4 => src[i].wrapping_add(paeth(a, b, c)),
+                _ => return Err(Error::invalid(format!("invalid PNG filter {filter}"))),
+            };
+        }
+        let step = bit_depth as usize / 8;
+        for x in 0..w as usize {
+            let o = x * bpp;
+            match color_type {
+                0 => {
+                    let g = cur[o];
+                    let a = if trns_gray == Some(g) { 0 } else { 255 };
+                    rgba.extend_from_slice(&[g, g, g, a]);
+                }
+                2 => {
+                    let rgb = [cur[o], cur[o + step], cur[o + 2 * step]];
+                    let a = if trns_rgb == Some(rgb) { 0 } else { 255 };
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+                }
+                3 => {
+                    let idx = cur[o] as usize;
+                    let rgb = palette.get(idx).copied().unwrap_or([0, 0, 0]);
+                    let a = trns.get(idx).copied().unwrap_or(255);
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], a]);
+                }
+                4 => {
+                    let g = cur[o];
+                    let a = cur[o + step];
+                    rgba.extend_from_slice(&[g, g, g, a]);
+                }
+                6 => {
+                    rgba.extend_from_slice(&[cur[o], cur[o + step], cur[o + 2 * step], cur[o + 3 * step]]);
+                }
+                _ => {}
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    Ok(ImageData {
+        width: w,
+        height: h,
+        rgba,
+        raw_jpeg: None,
+    })
+}
+
+/// Inserts a PNG or JPEG image as a movable, resizable `/Stamp` annotation on
+/// `page` inside `rect` (PDF page coordinates `[x0, y0, x1, y1]`). Preserves
+/// alpha transparency via a `/SMask` stream for PNG images.
+pub fn add_image(doc: &Document, page: usize, rect: [f64; 4], img: &ImageData) -> Result<Vec<u8>> {
+    writable(doc)?;
+    if img.width == 0 || img.height == 0 {
+        return Err(Error::invalid("empty image"));
+    }
+    let pg = doc.page(page)?;
+    let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
+    if rect[2] - rect[0] < 4.0 || rect[3] - rect[1] < 4.0 {
+        return Err(Error::invalid("image rectangle too small"));
+    }
+    let mut up = Update::new(doc);
+
+    let img_ref = if let Some(jpg) = &img.raw_jpeg {
+        let mut d = Dict::new();
+        d.insert(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
+        d.insert(b"Subtype".to_vec(), Object::Name(b"Image".to_vec()));
+        d.insert(b"Width".to_vec(), Object::Int(img.width as i64));
+        d.insert(b"Height".to_vec(), Object::Int(img.height as i64));
+        d.insert(b"ColorSpace".to_vec(), Object::Name(b"DeviceRGB".to_vec()));
+        d.insert(b"BitsPerComponent".to_vec(), Object::Int(8));
+        d.insert(b"Filter".to_vec(), Object::Name(b"DCTDecode".to_vec()));
+        d.insert(b"Length".to_vec(), Object::Int(jpg.len() as i64));
+        up.add(Object::Stream(crate::object::Stream {
+            dict: d,
+            data: crate::object::StreamData::Owned(jpg.clone().into()),
+            owner: None,
+        }))
+    } else {
+        let px_count = (img.width as usize) * (img.height as usize);
+        if img.rgba.len() < px_count * 4 {
+            return Err(Error::invalid("truncated RGBA buffer"));
+        }
+        let mut rgb = Vec::with_capacity(px_count * 3);
+        let mut alpha = Vec::with_capacity(px_count);
+        let mut has_alpha = false;
+        for px in img.rgba[..px_count * 4].chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+            alpha.push(px[3]);
+            if px[3] < 255 {
+                has_alpha = true;
+            }
+        }
+        let smask_ref = if has_alpha {
+            let mut sd = Dict::new();
+            sd.insert(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
+            sd.insert(b"Subtype".to_vec(), Object::Name(b"Image".to_vec()));
+            sd.insert(b"Width".to_vec(), Object::Int(img.width as i64));
+            sd.insert(b"Height".to_vec(), Object::Int(img.height as i64));
+            sd.insert(b"ColorSpace".to_vec(), Object::Name(b"DeviceGray".to_vec()));
+            sd.insert(b"BitsPerComponent".to_vec(), Object::Int(8));
+            Some(up.add(new_stream(Some(&sd), &alpha)))
+        } else {
+            None
+        };
+        let mut d = Dict::new();
+        d.insert(b"Type".to_vec(), Object::Name(b"XObject".to_vec()));
+        d.insert(b"Subtype".to_vec(), Object::Name(b"Image".to_vec()));
+        d.insert(b"Width".to_vec(), Object::Int(img.width as i64));
+        d.insert(b"Height".to_vec(), Object::Int(img.height as i64));
+        d.insert(b"ColorSpace".to_vec(), Object::Name(b"DeviceRGB".to_vec()));
+        d.insert(b"BitsPerComponent".to_vec(), Object::Int(8));
+        if let Some(sm) = smask_ref {
+            d.insert(b"SMask".to_vec(), Object::Ref(sm));
+        }
+        up.add(new_stream(Some(&d), &rgb))
+    };
+
+    // Unit-square Form XObject (/BBox [0 0 1 1]) so PDF viewers automatically map
+    // the image to any moved or resized /Rect without re-encoding.
+    let mut xobjs = Dict::new();
+    xobjs.insert(b"Im0".to_vec(), Object::Ref(img_ref));
+    let mut res = Dict::new();
+    res.insert(b"XObject".to_vec(), Object::Dict(xobjs));
+    let ap = up.add(appearance([0.0, 0.0, 1.0, 1.0], b"q 1 0 0 1 0 0 cm /Im0 Do Q\n", res));
+
+    let mut a = base_annot(b"Stamp", rect, [1.0, 1.0, 1.0], pg.id);
+    a.insert(b"Name".to_vec(), Object::Name(b"Draft".to_vec()));
+    a.insert(b"Subj".to_vec(), Object::String(b"Image".to_vec()));
+    set_ap(&mut a, ap);
+    let annot = up.add(Object::Dict(a));
+    attach(doc, &mut up, page, annot)?;
+    up.apply(doc)
+}
+
 /// Asunto (/Subj) de los rectángulos para tapar.
 pub const COVER_SUBJECT: &str = "Tapar";
 
@@ -1006,6 +1313,16 @@ pub fn set_rect(doc: &Document, id: ObjRef, rect: [f64; 4]) -> Result<Vec<u8>> {
         bs.insert(b"W".to_vec(), real(new_w));
         d.insert(b"BS".to_vec(), Object::Dict(bs));
         set_ap(&mut d, ap);
+        up.set(id, Object::Dict(d));
+        return up.apply(doc);
+    }
+
+    if d.get_name(b"Subtype") == Some(b"Stamp") {
+        if rect[2] - rect[0] < 4.0 || rect[3] - rect[1] < 4.0 {
+            return Err(Error::invalid("image is too small"));
+        }
+        let mut up = Update::new(doc);
+        d.insert(b"Rect".to_vec(), Object::Array(rect.iter().map(|&v| real(v)).collect()));
         up.set(id, Object::Dict(d));
         return up.apply(doc);
     }

@@ -45,7 +45,7 @@ use ui_tablet::{
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up,
     icon_back, icon_close, icon_color_wheel, icon_cover, icon_duplicate_page, icon_eraser,
     icon_fit_page, icon_fit_width, icon_folder, icon_grip, icon_lasso,
-    icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_search, icon_share,
+    icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_save, icon_search, icon_share,
     icon_sidebar, icon_swipe_horiz, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle,
     stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
@@ -111,6 +111,14 @@ pub trait Platform {
     fn share(&mut self, _path: &Path) -> Result<(), String> {
         Err("Compartir PDF está disponible en Android".into())
     }
+    /// Writes an edited library copy back to its linked original SAF document
+    /// on Android. Returns `Ok(true)` if synced, `Ok(false)` if no source URI
+    /// is linked, or `Err` if the source is read-only.
+    fn save_to_original(&mut self, _path: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Removes any linked source URI when deleting a file from the library.
+    fn forget_original(&mut self, _path: &Path) {}
     /// Abre un cuadro nativo con teclado para buscar texto en el PDF.
     fn search(&mut self, _initial: &str) -> Result<(), String> {
         Err("El buscador con teclado nativo está disponible en Android".into())
@@ -141,6 +149,7 @@ enum Button {
     Sidebar,
     PageMenu,
     Search,
+    Save,
     Share,
     SwipeMode,
     FitPage,
@@ -530,6 +539,8 @@ pub struct Screen {
     lasso_menu_rect: Option<[f64; 4]>,
     /// Botones interactivos de la pastilla flotante del Lazo.
     lasso_menu_hits: Vec<(LassoAction, [f64; 4])>,
+    /// Library PDF path whose saved edits should be synced back to its original SAF URI.
+    pending_original_sync: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -649,6 +660,7 @@ impl Screen {
             lasso_clip: None,
             lasso_menu_rect: None,
             lasso_menu_hits: Vec::new(),
+            pending_original_sync: None,
         }
     }
 
@@ -1501,6 +1513,7 @@ impl Screen {
                     if let Some(v) = self.viewer.as_mut() {
                         v.mark_saved_rev(done.rev, backup);
                     }
+                    self.pending_original_sync = Some(done.path);
                 }
                 Err(e) => last_err = Some(e),
             }
@@ -1572,7 +1585,21 @@ impl Screen {
         if !v.is_dirty() || !self.library.as_ref().is_some_and(|d| p.starts_with(d)) {
             return None;
         }
-        v.save_to(p).err().map(|e| format!("No se pudo guardar: {e}"))
+        match v.save_to(p) {
+            Ok(()) => {
+                self.pending_original_sync = Some(p.clone());
+                None
+            }
+            Err(e) => Some(format!("No se pudo guardar: {e}")),
+        }
+    }
+
+    pub fn take_original_sync(&mut self) -> Option<PathBuf> {
+        self.pending_original_sync.take()
+    }
+
+    pub fn restore_original_sync(&mut self, path: PathBuf) {
+        self.pending_original_sync = Some(path);
     }
 
     /// Cierra el documento (guardando lo pintado y la página actual) y vuelve a la biblioteca.
@@ -2996,8 +3023,14 @@ impl Screen {
                 self.buttons.push((Button::PageMenu, pgr));
                 lx += pg_w + 8.0 * s;
 
-                // Botón compartir / exportar el PDF anotado.
+                // Save back to original file + Share / export buttons.
                 if can_share {
+                    let sv_w = 36.0 * s;
+                    fill_rrect(&mut cv, lx, y0, sv_w, bh, 9.0 * s, SURFACE_ALT, 255);
+                    icon_save(&mut cv, lx + sv_w * 0.5, cy, s, TEXT_PRIMARY);
+                    self.buttons.push((Button::Save, [lx as f64, y0 as f64, (lx + sv_w) as f64, (y0 + bh) as f64]));
+                    lx += sv_w + 6.0 * s;
+
                     let sh_w = 36.0 * s;
                     fill_rrect(&mut cv, lx, y0, sh_w, bh, 9.0 * s, SURFACE_ALT, 255);
                     icon_share(&mut cv, lx + sh_w * 0.5, cy, s, TEXT_PRIMARY);
@@ -5586,6 +5619,9 @@ impl Screen {
         }
         if b == Button::Back {
             self.close();
+            if let Some(path) = self.pending_original_sync.take() {
+                return Some(Action::SaveOriginal { path, explicit: false });
+            }
             return None;
         }
         match b {
@@ -5608,6 +5644,18 @@ impl Screen {
                 self.confirm_delete_page = None;
                 self.search_input_open = true;
                 return Some(Action::Search(self.search_query.clone().unwrap_or_default()));
+            }
+            Button::Save => {
+                self.popover = None;
+                if let Some(e) = self.save() {
+                    self.message = Some(e);
+                    return None;
+                }
+                self.pending_original_sync = None;
+                return self
+                    .doc_path
+                    .clone()
+                    .map(|path| Action::SaveOriginal { path, explicit: true });
             }
             Button::Share => {
                 self.popover = None;
@@ -5973,6 +6021,7 @@ pub enum Action {
     EditText { initial: String, allow_delete: bool },
     Search(String),
     Share(PathBuf),
+    SaveOriginal { path: PathBuf, explicit: bool },
 }
 
 /// "12,3 MB".
@@ -6114,6 +6163,13 @@ impl App {
             Action::Share(p) => {
                 if let Err(e) = self.platform.share(&p) {
                     self.screen.set_message(e);
+                }
+            }
+            Action::SaveOriginal { path, explicit } => {
+                if let Err(e) = self.platform.save_to_original(&path) {
+                    if explicit {
+                        self.screen.set_message(e);
+                    }
                 }
             }
         }
@@ -7803,6 +7859,26 @@ mod tests {
         s.touch(1, TouchPhase::Started, (sw_btn[0] + sw_btn[2]) * 0.5, (sw_btn[1] + sw_btn[3]) * 0.5);
         assert!(s.horizontal_swipe());
         assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+        // Save button emits Action::SaveOriginal { explicit: true }.
+        let save_btn = s
+            .buttons
+            .iter()
+            .find(|(b, _)| *b == Button::Save)
+            .expect("Save button in top bar")
+            .1;
+        let (save_act, _) = s.touch(
+            9,
+            TouchPhase::Started,
+            (save_btn[0] + save_btn[2]) * 0.5,
+            (save_btn[1] + save_btn[3]) * 0.5,
+        );
+        assert_eq!(
+            save_act,
+            Some(Action::SaveOriginal {
+                path: pdf_path.clone(),
+                explicit: true
+            })
+        );
 
         // Swipe left -> advances to page 2 (index 1).
         let mid_y = s.bar_height() + 450.0;

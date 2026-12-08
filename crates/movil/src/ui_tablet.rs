@@ -631,6 +631,25 @@ pub fn icon_close(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, cx + d, cy - d, cx - d, cy + d, t, c, 255);
 }
 
+/// Crisp outline floppy-save icon for saving back to the original PDF file.
+pub fn icon_save(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.6 * s).max(1.2);
+    let d = 6.8 * s;
+    let bevel = 3.2 * s;
+    draw_line(cv, cx - d, cy - d, cx + d - bevel, cy - d, t, c, 255);
+    draw_line(cv, cx + d - bevel, cy - d, cx + d, cy - d + bevel, t, c, 255);
+    draw_line(cv, cx + d, cy - d + bevel, cx + d, cy + d, t, c, 255);
+    draw_line(cv, cx + d, cy + d, cx - d, cy + d, t, c, 255);
+    draw_line(cv, cx - d, cy + d, cx - d, cy - d, t, c, 255);
+    // Top shutter + bottom label box
+    draw_line(cv, cx - d * 0.5, cy - d, cx - d * 0.5, cy - d * 0.28, t * 0.9, c, 255);
+    draw_line(cv, cx - d * 0.5, cy - d * 0.28, cx + d * 0.35, cy - d * 0.28, t * 0.9, c, 255);
+    draw_line(cv, cx + d * 0.35, cy - d * 0.28, cx + d * 0.35, cy - d, t * 0.9, c, 255);
+    draw_line(cv, cx - d * 0.55, cy + d, cx - d * 0.55, cy + d * 0.18, t * 0.9, c, 255);
+    draw_line(cv, cx - d * 0.55, cy + d * 0.18, cx + d * 0.55, cy + d * 0.18, t * 0.9, c, 255);
+    draw_line(cv, cx + d * 0.55, cy + d * 0.18, cx + d * 0.55, cy + d, t * 0.9, c, 255);
+}
+
 // ----------------------------------------------------------------------
 // Conversión de color HSV / RGB / HEX
 // ----------------------------------------------------------------------

@@ -496,6 +496,107 @@ impl Viewer {
         }
     }
 
+    /// Selects the word under screen coordinates `(sx, sy)` (for double-click selection).
+    pub fn select_word_at(&mut self, sx: f64, sy: f64) -> bool {
+        let Some((page, p)) = self.page_point(sx, sy) else {
+            return false;
+        };
+        let Some(t) = self.texts.get(page) else {
+            return false;
+        };
+        let Some(idx) = t.char_near(p, 0.5) else {
+            return false;
+        };
+        if idx >= t.chars.len() {
+            return false;
+        }
+        let line = t.chars[idx].line;
+        let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-' || c == '\'' || c == '’';
+        let target_word = is_word(t.chars[idx].c);
+        let mut a = idx;
+        while a > 0
+            && t.chars[a - 1].line == line
+            && t.chars[a - 1].c != '\n'
+            && is_word(t.chars[a - 1].c) == target_word
+            && (!target_word || !t.chars[a - 1].c.is_whitespace())
+        {
+            if !target_word && t.chars[a - 1].c.is_whitespace() != t.chars[idx].c.is_whitespace() {
+                break;
+            }
+            a -= 1;
+        }
+        let mut b = idx + 1;
+        while b < t.chars.len()
+            && t.chars[b].line == line
+            && t.chars[b].c != '\n'
+            && is_word(t.chars[b].c) == target_word
+            && (!target_word || !t.chars[b].c.is_whitespace())
+        {
+            if !target_word && t.chars[b].c.is_whitespace() != t.chars[idx].c.is_whitespace() {
+                break;
+            }
+            b += 1;
+        }
+        if a < b {
+            self.selection = Some(Selection {
+                anchor: (page, a),
+                head: (page, b),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the text line `(page, start_char, end_char, screen_box)` under
+    /// screen coordinates `(sx, sy)` for 1-click existing text editing.
+    pub fn text_line_at(&self, sx: f64, sy: f64) -> Option<(usize, usize, usize, (f64, f64, f64, f64))> {
+        let (page, p) = self.page_point(sx, sy)?;
+        let t = self.texts.get(page)?;
+        let idx = t.char_near(p, 0.7)?;
+        if idx >= t.chars.len() {
+            return None;
+        }
+        let line = t.chars[idx].line;
+        let mut a = idx;
+        while a > 0 && t.chars[a - 1].line == line && t.chars[a - 1].c != '\n' {
+            a -= 1;
+        }
+        let mut b = idx + 1;
+        while b < t.chars.len() && t.chars[b].line == line && t.chars[b].c != '\n' {
+            b += 1;
+        }
+        while a < b && t.chars[a].c.is_whitespace() {
+            a += 1;
+        }
+        while b > a && t.chars[b - 1].c.is_whitespace() {
+            b -= 1;
+        }
+        if a >= b {
+            return None;
+        }
+        let mut bx: Option<(f64, f64, f64, f64)> = None;
+        for q in t.range_quads(a, b) {
+            if let Some(r) = self.screen_box(page, &q) {
+                bx = Some(match bx {
+                    None => r,
+                    Some(o) => (o.0.min(r.0), o.1.min(r.1), o.2.max(r.2), o.3.max(r.3)),
+                });
+            }
+        }
+        Some((page, a, b, bx?))
+    }
+
+    /// Selects the entire text line under `(sx, sy)` and returns its editable text.
+    pub fn select_line_at(&mut self, sx: f64, sy: f64) -> Option<String> {
+        let (page, a, b, _) = self.text_line_at(sx, sy)?;
+        self.selection = Some(Selection {
+            anchor: (page, a),
+            head: (page, b),
+        });
+        self.editable_selection()
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection = None;
     }
@@ -1223,6 +1324,12 @@ impl Viewer {
     /// AÃ±ade trazos (una firma) en coordenadas de la pÃ¡gina.
     pub fn add_ink(&mut self, page: usize, strokes: &[Vec<Pt>], width: f64) -> motor::Result<()> {
         let b = motor::annot::add_ink(&self.engine.shared.doc, page, strokes, width, [0.06, 0.12, 0.35])?;
+        self.apply_bytes(b, Scope::Annotations(vec![page]))
+    }
+
+    /// Inserts a PNG or JPEG image into `page` at `rect` (PDF page coordinates).
+    pub fn add_image(&mut self, page: usize, rect: [f64; 4], img: &motor::annot::ImageData) -> motor::Result<()> {
+        let b = motor::annot::add_image(&self.engine.shared.doc, page, rect, img)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 

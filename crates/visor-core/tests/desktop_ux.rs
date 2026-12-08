@@ -6,14 +6,14 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use visor_core::motor::annot::{add_markup_styled, list, Markup, Shape};
+use visor_core::motor::annot::{add_markup_styled, decode_image, list, Markup, Shape};
 use visor_core::motor::render::geom::Pt;
 use visor_core::motor::Document;
 use visor_core::ui::{
-    draw_color_picker, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex,
-    hsv_to_u32, parse_hex, u32_to_hsv, ActionBar, AnnotStyle, Canvas, ColorPickerState, PadButton, PickerDrag,
-    SelAction, SignBarHit, SignPad, StyleHit, StyleTarget, TabBar, TabHit, TabItem, Text, Tool, ToolbarState,
-    ANNOT_PALETTE,
+    draw_color_picker, draw_inline_editor_at, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at,
+    draw_welcome, format_hex, hsv_to_u32, parse_hex, u32_to_hsv, ActionBar, AnnotStyle, Canvas, ColorPickerState,
+    EditorAction, PadButton, PickerDrag, SelAction, SignBarHit, SignPad, StyleHit, StyleTarget, TabBar, TabHit,
+    TabItem, Text, Tool, ToolbarState, ANNOT_PALETTE,
 };
 use visor_core::Viewer;
 
@@ -364,36 +364,120 @@ fn sign_pad_localized_and_sign_bar_hit_testing() {
     let pad = SignPad::new(w as i32, h as i32, 1.0);
     pad.draw(&mut cv, &mut text, None, 1.0);
     let mut saw_clear = false;
+    let mut saw_pad_img = false;
     let mut saw_cancel = false;
     let mut saw_accept = false;
     for y in (0..h).step_by(6) {
         for x in (0..w).step_by(6) {
             match pad.hit(x as f64, y as f64) {
                 Some(PadButton::Clear) => saw_clear = true,
+                Some(PadButton::ImportImage) => saw_pad_img = true,
                 Some(PadButton::Cancel) => saw_cancel = true,
                 Some(PadButton::Accept) => saw_accept = true,
                 None => {}
             }
         }
     }
-    assert!(saw_clear && saw_cancel && saw_accept);
+    assert!(saw_clear && saw_pad_img && saw_cancel && saw_accept);
 
     let sb = draw_sign_bar(&mut cv, &mut text, 150.0, None, 1.0);
     let cy = ((sb.rect.1 + sb.rect.3) / 2) as f64;
     let mut saw_small = false;
     let mut saw_large = false;
     let mut saw_redraw = false;
+    let mut saw_img = false;
     let mut saw_del = false;
     for x in sb.rect.0..sb.rect.2 {
         match sb.hit(x as f64, cy) {
             Some(SignBarHit::Smaller) => saw_small = true,
             Some(SignBarHit::Larger) => saw_large = true,
             Some(SignBarHit::Redraw) => saw_redraw = true,
+            Some(SignBarHit::ImportImage) => saw_img = true,
             Some(SignBarHit::DeleteSaved) => saw_del = true,
             None => {}
         }
     }
-    assert!(saw_small && saw_large && saw_redraw && saw_del);
+    assert!(saw_small && saw_large && saw_redraw && saw_img && saw_del);
+
+    // Inline editor action pill exposes clickable Apply and Cancel buttons.
+    let eb = draw_inline_editor_at(&mut cv, &mut text, (120.0, 200.0, 320.0, 224.0), "Hello", 5, None, "Enter · Esc", 1.0);
+    let mut saw_apply = false;
+    let mut saw_cancel = false;
+    for y in (225..275).step_by(3) {
+        for x in (110..380).step_by(4) {
+            match eb.hit_action(x as f64, y as f64) {
+                Some(EditorAction::Apply) => saw_apply = true,
+                Some(EditorAction::Cancel) => saw_cancel = true,
+                None => {}
+            }
+        }
+    }
+    assert!(saw_apply && saw_cancel);
+}
+
+#[test]
+fn png_image_decode_insert_and_resize() {
+    // Build a 16x16 RGBA PNG with transparent edges and a solid red center.
+    let mut pm = visor_core::motor::render::Pixmap::new(16, 16);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            let o = ((y * 16 + x) * 4) as usize;
+            if (4..12).contains(&x) && (4..12).contains(&y) {
+                pm.data[o..o + 4].copy_from_slice(&[220, 40, 40, 255]);
+            } else {
+                pm.data[o..o + 4].copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    let png_bytes = pm.encode_png();
+    let img = decode_image(&png_bytes).unwrap();
+    assert_eq!((img.width, img.height), (16, 16));
+    assert_eq!(img.rgba[3], 0, "corner pixel should remain transparent");
+    let center = ((8 * 16 + 8) * 4) as usize;
+    assert_eq!(&img.rgba[center..center + 4], &[220, 40, 40, 255]);
+
+    let path = temp_pdf_path("image_stamp");
+    std::fs::write(&path, build_pdf(&["Image insert page"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    v.add_image(0, [100.0, 300.0, 220.0, 420.0], &img).unwrap();
+    let annots = v.annotations(0);
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].subtype, "Stamp");
+    assert!(annots[0].resizable());
+
+    v.resize_annot(0, annots[0].id, [150.0, 250.0, 350.0, 450.0]).unwrap();
+    let after = v.annotations(0);
+    assert!((after[0].rect[0] - 150.0).abs() < 0.05);
+    assert!((after[0].rect[2] - 350.0).abs() < 0.05);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn edit_text_line_and_word_selection() {
+    let path = temp_pdf_path("edit_text_ux");
+    std::fs::write(&path, build_pdf(&["Hello Cota PDF editor"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 800 * 1000];
+    let _ = v.render(&mut fb, 800, 1000);
+    // Give background render/text extraction a brief moment if needed, or load via search/select.
+    let mut screen_pt = None;
+    for _ in 0..40 {
+        let _ = v.render(&mut fb, 800, 1000);
+        if let Some((sx, sy)) = v.page_to_screen(0, Pt::new(110.0, 705.0)) {
+            if v.text_line_at(sx, sy).is_some() {
+                screen_pt = Some((sx, sy));
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if let Some((sx, sy)) = screen_pt {
+        assert!(v.select_word_at(sx, sy));
+        let line_text = v.select_line_at(sx, sy).expect("editable line text");
+        assert!(line_text.contains("Hello"), "got: {line_text}");
+    }
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]

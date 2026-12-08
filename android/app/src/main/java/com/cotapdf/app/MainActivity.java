@@ -4,6 +4,7 @@ import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Insets;
 import android.net.Uri;
@@ -22,9 +23,11 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Map;
 
 /**
  * La ventana de Cota PDF en Android. Todo lo de la app está en Rust
@@ -484,6 +487,11 @@ public class MainActivity extends NativeActivity {
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("application/pdf");
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            i.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            );
             try {
                 startActivityForResult(i, IMPORTAR);
             } catch (Exception e) {
@@ -596,10 +604,121 @@ public class MainActivity extends NativeActivity {
         return name;
     }
 
+    private SharedPreferences sourcePrefs() {
+        return getSharedPreferences("cota_source_uris", MODE_PRIVATE);
+    }
+
+    private void tryPersistUri(Uri uri) {
+        if (uri == null) {
+            return;
+        }
+        try {
+            getContentResolver().takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            );
+        } catch (Exception ignored) {
+            try {
+                getContentResolver().takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                );
+            } catch (Exception ignored2) {
+            }
+        }
+    }
+
+    private void rememberSourceUri(File dest, Uri uri) {
+        if (dest == null || uri == null) {
+            return;
+        }
+        try {
+            sourcePrefs().edit().putString(dest.getCanonicalPath(), uri.toString()).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Removes the stored source URI mapping when a library copy is deleted. */
+    public void olvidarOriginal(final String ruta) {
+        if (ruta == null) {
+            return;
+        }
+        try {
+            String key = new File(ruta).getCanonicalPath();
+            sourcePrefs().edit().remove(key).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * Writes the edited library PDF back to its original SAF content:// URI in
+     * its original folder with its original filename.
+     * Returns "" if no source URI is linked, "OK" on success, or "E:<msg>" on error.
+     */
+    public String guardarEnOriginal(final String ruta) {
+        if (ruta == null || ruta.isEmpty()) {
+            return "";
+        }
+        try {
+            File src = new File(ruta);
+            if (!src.isFile()) {
+                return "";
+            }
+            String key = src.getCanonicalPath();
+            String uriStr = sourcePrefs().getString(key, null);
+            if (uriStr == null || uriStr.isEmpty()) {
+                return "";
+            }
+            Uri uri = Uri.parse(uriStr);
+            OutputStream out = null;
+            try {
+                out = getContentResolver().openOutputStream(uri, "wt");
+            } catch (Exception ignored) {
+                out = getContentResolver().openOutputStream(uri, "w");
+            }
+            if (out == null) {
+                return "E:Original file is read-only";
+            }
+            try (InputStream in = new FileInputStream(src); OutputStream dst = out) {
+                byte[] buf = new byte[1 << 16];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    dst.write(buf, 0, n);
+                }
+                dst.flush();
+            }
+            return "OK";
+        } catch (SecurityException se) {
+            return "E:Original file is read-only";
+        } catch (Exception e) {
+            return "E:" + e.getMessage();
+        }
+    }
+
+    private File findLinkedLibraryFile(Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        String target = uri.toString();
+        Map<String, ?> all = sourcePrefs().getAll();
+        for (Map.Entry<String, ?> entry : all.entrySet()) {
+            if (target.equals(entry.getValue())) {
+                File f = new File(entry.getKey());
+                if (f.isFile()) {
+                    return f;
+                }
+            }
+        }
+        return null;
+    }
+
     private String copy(Uri uri, File dir) throws Exception {
+        tryPersistUri(uri);
         dir.mkdirs();
         String name = displayName(uri);
-        File tmp = new File(dir, "." + name + ".importando");
+        File linked = findLinkedLibraryFile(uri);
+        File targetDir = (linked != null && linked.getParentFile() != null) ? linked.getParentFile() : dir;
+        File tmp = new File(targetDir, "." + name + ".importando");
         long size = 0;
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream out = new FileOutputStream(tmp)) {
@@ -613,10 +732,21 @@ public class MainActivity extends NativeActivity {
                 size += n;
             }
         }
+        // Reopening the exact same linked source URI refreshes the existing library copy in place.
+        if (linked != null) {
+            if (tmp.renameTo(linked)) {
+                rememberSourceUri(linked, uri);
+                return linked.getAbsolutePath();
+            }
+            tmp.delete();
+            rememberSourceUri(linked, uri);
+            return linked.getAbsolutePath();
+        }
         // El mismo fichero ya importado (mismo nombre y tamaño): se reutiliza.
         File dest = new File(dir, name);
         if (dest.exists() && dest.length() == size) {
             tmp.delete();
+            rememberSourceUri(dest, uri);
             return dest.getAbsolutePath();
         }
         String base = name.substring(0, name.length() - 4);
@@ -627,6 +757,7 @@ public class MainActivity extends NativeActivity {
             tmp.delete();
             throw new Exception("no se pudo guardar");
         }
+        rememberSourceUri(dest, uri);
         return dest.getAbsolutePath();
     }
 }

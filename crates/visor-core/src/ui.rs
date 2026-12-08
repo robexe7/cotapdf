@@ -2070,6 +2070,50 @@ pub fn draw_inline_editor_hint(
     draw_inline_editor_at(cv, text, sel, value, value.len(), None, hint, scale)
 }
 
+/// Blits an RGBA image scaled into `(x0, y0, x1, y1)` with alpha blending
+/// (for live cursor previews of inserted images and image signatures).
+pub fn draw_rgba_preview(
+    cv: &mut Canvas,
+    rgba: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rect: (f32, f32, f32, f32),
+    opacity: u8,
+) {
+    if img_w == 0 || img_h == 0 || rgba.len() < (img_w as usize * img_h as usize * 4) {
+        return;
+    }
+    let (x0, y0, x1, y1) = rect;
+    let rw = (x1 - x0).max(1.0);
+    let rh = (y1 - y0).max(1.0);
+    let ix0 = (x0.floor() as i32).clamp(0, cv.w as i32);
+    let iy0 = (y0.floor() as i32).clamp(0, cv.h as i32);
+    let ix1 = (x1.ceil() as i32).clamp(0, cv.w as i32);
+    let iy1 = (y1.ceil() as i32).clamp(0, cv.h as i32);
+    let op = opacity as u32;
+    for py in iy0..iy1 {
+        let sy = (((py as f32 + 0.5 - y0) / rh) * img_h as f32) as i32;
+        let sy = sy.clamp(0, img_h as i32 - 1) as usize;
+        for px in ix0..ix1 {
+            let sx = (((px as f32 + 0.5 - x0) / rw) * img_w as f32) as i32;
+            let sx = sx.clamp(0, img_w as i32 - 1) as usize;
+            let o = (sy * img_w as usize + sx) * 4;
+            let a = (rgba[o + 3] as u32 * op / 255) as u8;
+            if a > 0 {
+                let col = ((rgba[o] as u32) << 16) | ((rgba[o + 1] as u32) << 8) | (rgba[o + 2] as u32);
+                cv.blend(px, py, a, col);
+            }
+        }
+    }
+}
+
+/// Clickable action pill buttons rendered underneath `EditorBox`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorAction {
+    Apply,
+    Cancel,
+}
+
 /// Dónde quedó dibujado un campo de edición: para saber en qué letra cae
 /// un clic del ratón.
 #[derive(Clone, Debug)]
@@ -2081,12 +2125,26 @@ pub struct EditorBox {
     top: f32,
     size: f32,
     lead: f32,
+    apply_rect: IRect,
+    cancel_rect: IRect,
 }
 
 impl EditorBox {
     pub fn contains(&self, x: f64, y: f64) -> bool {
         let (x, y) = (x as i32, y as i32);
         x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn hit_action(&self, x: f64, y: f64) -> Option<EditorAction> {
+        let (x, y) = (x as i32, y as i32);
+        let in_r = |r: IRect| x >= r.0 && x < r.2 && y >= r.1 && y < r.3;
+        if in_r(self.apply_rect) {
+            Some(EditorAction::Apply)
+        } else if in_r(self.cancel_rect) {
+            Some(EditorAction::Cancel)
+        } else {
+            None
+        }
     }
 
     /// Posición (índice en bytes de `value`) más cercana al punto (x, y).
@@ -2148,8 +2206,17 @@ pub fn draw_inline_editor_at(
     let h = one + lead * (lines.len() - 1) as f32;
     let (bx0, by0, bx1, by1) = (x0 as i32, y0 as i32, (x0 + w) as i32, (y0 + h) as i32);
     let b = (2.0 * scale).max(1.0) as i32;
-    cv.fill(bx0 - b, by0 - b, bx1 + b, by1 + b, ACCENT);
-    cv.fill(bx0, by0, bx1, by1, 0xFFFFFF);
+    // Soft shadow + rounded input box with crisp accent border.
+    cv.rrect(
+        (bx0 - b) as f32 + 2.0 * scale,
+        (by0 - b) as f32 + 3.0 * scale,
+        (bx1 + b) as f32 + 2.0 * scale,
+        (by1 + b) as f32 + 3.0 * scale,
+        6.0 * scale,
+        0x14171E,
+    );
+    cv.rrect((bx0 - b) as f32, (by0 - b) as f32, (bx1 + b) as f32, (by1 + b) as f32, 6.0 * scale, ACCENT);
+    cv.rrect(bx0 as f32, by0 as f32, bx1 as f32, by1 as f32, 4.5 * scale, 0xFFFFFF);
     let first_base = y0 + one / 2.0 + size * 0.36;
     // Línea y columna del cursor.
     let cursor = cursor.min(value.len());
@@ -2185,26 +2252,44 @@ pub fn draw_inline_editor_at(
         (base + size * 0.2) as i32,
         ACCENT,
     );
-    // Ayuda debajo.
-    let hs = 11.5 * scale;
-    let hw = text.width(hint, hs);
-    let hy0 = by1 + b + (4.0 * scale) as i32;
-    let hy1 = hy0 + (20.0 * scale) as i32;
-    cv.fill(
-        bx0 - b,
-        hy0,
-        bx0 - b + hw as i32 + (12.0 * scale) as i32,
-        hy1,
-        BG,
+    // Compact modern action bar underneath: Apply + Cancel buttons + concise hint.
+    use crate::i18n::pick;
+    let apply_lbl = pick("Apply", "Aplicar", "Anwenden", "Appliquer", "Aplicar", "Applica");
+    let cancel_lbl = pick("Cancel", "Cancelar", "Abbrechen", "Annuler", "Cancelar", "Annulla");
+    let bsz = 11.5 * scale;
+    let bpad = (9.0 * scale) as i32;
+    let aw = text.width(apply_lbl, bsz) as i32 + bpad * 2;
+    let cw = text.width(cancel_lbl, bsz) as i32 + bpad * 2;
+    let hw = text.width(hint, bsz) as i32;
+    let bar_pad = (5.0 * scale) as i32;
+    let bar_h = (28.0 * scale) as i32;
+    let gap = (6.0 * scale) as i32;
+    let bar_w = bar_pad * 2 + aw + gap + cw + if hw > 0 { gap * 2 + hw } else { 0 };
+    let hy0 = (by1 + b + (6.0 * scale) as i32).min(cv.h as i32 - bar_h - 4);
+    let hx0 = (bx0 - b).clamp(4, (cv.w as i32 - bar_w - 4).max(4));
+    cv.rrect_framed(
+        hx0 as f32,
+        hy0 as f32,
+        (hx0 + bar_w) as f32,
+        (hy0 + bar_h) as f32,
+        7.0 * scale,
+        SURFACE_DARK,
+        BORDER,
     );
-    text.draw(
-        cv,
-        bx0 as f32 - b as f32 + 6.0 * scale,
-        hy1 as f32 - 6.0 * scale,
-        hint,
-        hs,
-        TEXT,
-    );
+    let btn_y0 = hy0 + (4.0 * scale) as i32;
+    let btn_y1 = hy0 + bar_h - (4.0 * scale) as i32;
+    let bbase = (btn_y0 + btn_y1) as f32 * 0.5 + bsz * 0.35;
+    let apply_rect = (hx0 + bar_pad, btn_y0, hx0 + bar_pad + aw, btn_y1);
+    cv.rrect(apply_rect.0 as f32, apply_rect.1 as f32, apply_rect.2 as f32, apply_rect.3 as f32, 5.0 * scale, ACCENT);
+    text.draw(cv, (apply_rect.0 + bpad) as f32, bbase, apply_lbl, bsz, 0xFFFFFF);
+
+    let cancel_rect = (apply_rect.2 + gap, btn_y0, apply_rect.2 + gap + cw, btn_y1);
+    cv.rrect(cancel_rect.0 as f32, cancel_rect.1 as f32, cancel_rect.2 as f32, cancel_rect.3 as f32, 5.0 * scale, BUTTON);
+    text.draw(cv, (cancel_rect.0 + bpad) as f32, bbase, cancel_lbl, bsz, TEXT);
+
+    if hw > 0 {
+        text.draw(cv, (cancel_rect.2 + gap * 2) as f32, bbase, hint, bsz, DIM);
+    }
     EditorBox {
         rect: (bx0 - b, by0 - b, bx1 + b, by1 + b),
         x: x0 + pad,
@@ -2212,6 +2297,8 @@ pub fn draw_inline_editor_at(
         top: first_base - size * 0.85 - (lead - size) / 2.0,
         size,
         lead,
+        apply_rect,
+        cancel_rect,
     }
 }
 
@@ -2234,7 +2321,9 @@ pub enum Tool {
     FitPage,
     FitWidth,
     AddText,
+    EditText,
     Sign,
+    Image,
     Note,
     Pen,
     Rect,
@@ -2266,7 +2355,9 @@ impl Tool {
             Tool::FitPage => pick("Fit page (Cmd+0)", "Página entera (Cmd+0)", "Ganze Seite (Cmd+0)", "Page entière (Cmd+0)", "Ajustar à página (Cmd+0)", "Adatta alla pagina (Cmd+0)"),
             Tool::FitWidth => pick("Fit width (Cmd+2)", "Ancho de página (Cmd+2)", "Seitenbreite (Cmd+2)", "Largeur de page (Cmd+2)", "Ajustar à largura (Cmd+2)", "Adatta larghezza (Cmd+2)"),
             Tool::AddText => pick("Add text on page", "Escribir texto en la página", "Text auf der Seite einfügen", "Ajouter du texte sur la page", "Adicionar texto na página", "Aggiungi testo sulla pagina"),
-            Tool::Sign => pick("Sign", "Firmar", "Unterschreiben", "Signer", "Assinar", "Firma"),
+            Tool::EditText => pick("Edit existing PDF text (click any line)", "Editar texto existente del PDF (clic en una línea)", "Vorhandenen PDF-Text bearbeiten (Zeile anklicken)", "Modifier le texte PDF existant (cliquer une ligne)", "Editar texto existente do PDF (clique numa linha)", "Modifica testo PDF esistente (clic su una riga)"),
+            Tool::Sign => pick("Sign (draw or import image)", "Firmar (dibujar o importar imagen)", "Unterschreiben (zeichnen oder Bild importieren)", "Signer (dessiner ou importer une image)", "Assinar (desenhar ou importar imagem)", "Firma (disegna o importa immagine)"),
+            Tool::Image => pick("Insert image (PNG / JPEG)", "Insertar imagen (PNG / JPEG)", "Bild einfügen (PNG / JPEG)", "Insérer une image (PNG / JPEG)", "Inserir imagem (PNG / JPEG)", "Inserisci immagine (PNG / JPEG)"),
             Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
             Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
             Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
@@ -2294,7 +2385,9 @@ impl Tool {
             Tool::FitPage => pick("Fit page (Ctrl+0)", "Página entera (Ctrl+0)", "Ganze Seite (Strg+0)", "Page entière (Ctrl+0)", "Ajustar à página (Ctrl+0)", "Adatta alla pagina (Ctrl+0)"),
             Tool::FitWidth => pick("Fit width (Ctrl+2)", "Ancho de página (Ctrl+2)", "Seitenbreite (Strg+2)", "Largeur de page (Ctrl+2)", "Ajustar à largura (Ctrl+2)", "Adatta larghezza (Ctrl+2)"),
             Tool::AddText => pick("Add text on page", "Escribir texto en la página", "Text auf der Seite einfügen", "Ajouter du texte sur la page", "Adicionar texto na página", "Aggiungi testo sulla pagina"),
-            Tool::Sign => pick("Sign", "Firmar", "Unterschreiben", "Signer", "Assinar", "Firma"),
+            Tool::EditText => pick("Edit existing PDF text (click any line)", "Editar texto existente del PDF (clic en una línea)", "Vorhandenen PDF-Text bearbeiten (Zeile anklicken)", "Modifier le texte PDF existant (cliquer une ligne)", "Editar texto existente do PDF (clique numa linha)", "Modifica testo PDF esistente (clic su una riga)"),
+            Tool::Sign => pick("Sign (draw or import image)", "Firmar (dibujar o importar imagen)", "Unterschreiben (zeichnen oder Bild importieren)", "Signer (dessiner ou importer une image)", "Assinar (desenhar ou importar imagem)", "Firma (disegna o importa immagine)"),
+            Tool::Image => pick("Insert image (PNG / JPEG)", "Insertar imagen (PNG / JPEG)", "Bild einfügen (PNG / JPEG)", "Insérer une image (PNG / JPEG)", "Inserir imagem (PNG / JPEG)", "Inserisci immagine (PNG / JPEG)"),
             Tool::Note => pick("Sticky note: click on page and type", "Nota adhesiva: clic en la página y escribe", "Notiz: auf die Seite klicken und schreiben", "Note : cliquez sur la page et écrivez", "Nota adesiva: clique na página e digite", "Nota: fai clic sulla pagina e scrivi"),
             Tool::Pen => pick("Freehand ink (Esc to finish)", "Dibujar a mano alzada (Esc para terminar)", "Freihand zeichnen (Esc zum Beenden)", "Dessin à main levée (Échap pour terminer)", "Desenhar à mão livre (Esc para concluir)", "Disegno a mano libera (Esc per terminare)"),
             Tool::Rect => pick("Rectangle: drag on page", "Rectángulo: arrastra sobre la página", "Rechteck: auf der Seite ziehen", "Rectangle : glisser sur la page", "Retângulo: arraste sobre a página", "Rettangolo: trascina sulla pagina"),
@@ -2834,6 +2927,42 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             draw_stroke(cv, &[(cx, cy - s * 0.76), (cx, cy + s * 0.78)], lw * 1.05, c);
             draw_stroke(cv, &[(cx - s * 0.30, cy + s * 0.78), (cx + s * 0.30, cy + s * 0.78)], lw, c);
         }
+        Tool::EditText => {
+            // Crisp text I-beam cursor paired with a small edit pencil (edit existing text).
+            draw_stroke(cv, &[(cx - s * 0.72, cy - s * 0.76), (cx - s * 0.24, cy - s * 0.76)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.48, cy - s * 0.76), (cx - s * 0.48, cy + s * 0.76)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.72, cy + s * 0.76), (cx - s * 0.24, cy + s * 0.76)], lw, c);
+            draw_stroke(
+                cv,
+                &[
+                    (cx + s * 0.04, cy + s * 0.68),
+                    (cx + s * 0.14, cy + s * 0.28),
+                    (cx + s * 0.64, cy - s * 0.22),
+                    (cx + s * 0.88, cy + s * 0.02),
+                    (cx + s * 0.38, cy + s * 0.52),
+                    (cx + s * 0.04, cy + s * 0.68),
+                ],
+                lw * 0.9,
+                c,
+            );
+        }
+        Tool::Image => {
+            // Crisp rounded frame with sun circle and mountain ridge (PNG/JPG image insert).
+            cv.rrect_stroke(cx - s * 0.86, cy - s * 0.74, cx + s * 0.86, cy + s * 0.74, r2, lw, c);
+            cv.circle(cx - s * 0.36, cy - s * 0.24, (lw * 0.95).max(1.5), c);
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.74, cy + s * 0.52),
+                    (cx - s * 0.20, cy + s * 0.04),
+                    (cx + s * 0.12, cy + s * 0.34),
+                    (cx + s * 0.44, cy - s * 0.06),
+                    (cx + s * 0.76, cy + s * 0.52),
+                ],
+                lw * 0.95,
+                c,
+            );
+        }
         Tool::Sign => {
             // Diagonal pen outline over a signature line.
             draw_stroke(
@@ -3076,7 +3205,9 @@ pub fn draw_toolbar_at(
     push(&mut x, Tool::FitWidth, d, bw);
     sep(&mut x, cv);
     push(&mut x, Tool::AddText, d, bw);
+    push(&mut x, Tool::EditText, d, bw);
     push(&mut x, Tool::Sign, d, bw);
+    push(&mut x, Tool::Image, d, bw);
     sep(&mut x, cv);
     push(&mut x, Tool::Note, d, bw);
     push(&mut x, Tool::Pen, d, bw);
@@ -3978,6 +4109,7 @@ pub fn draw_stroke_multiply(cv: &mut Canvas, pts: &[(f32, f32)], width: f32, c: 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PadButton {
     Clear,
+    ImportImage,
     Cancel,
     Accept,
 }
@@ -3995,31 +4127,39 @@ impl SignPad {
     /// Modal signature drawing dialog centered in a `w`×`h` window.
     pub fn new(w: i32, h: i32, scale: f32) -> SignPad {
         use crate::i18n::pick;
-        let pw = ((560.0 * scale) as i32).min(w - 20);
-        let ph = (320.0 * scale) as i32;
+        let pw = ((600.0 * scale) as i32).min(w - 20);
+        let ph = (324.0 * scale) as i32;
         let x0 = (w - pw) / 2;
         let y0 = ((h - ph) / 2).max(10);
         let m = (20.0 * scale) as i32;
         let area = (x0 + m, y0 + (46.0 * scale) as i32, x0 + pw - m, y0 + ph - (66.0 * scale) as i32);
         let bh = (34.0 * scale) as i32;
         let by = y0 + ph - m / 2 - bh - (6.0 * scale) as i32;
-        let bw = (124.0 * scale) as i32;
-        let gap = (10.0 * scale) as i32;
+        let clear_w = (88.0 * scale) as i32;
+        let img_w = (132.0 * scale) as i32;
+        let cancel_w = (96.0 * scale) as i32;
+        let ok_w = (126.0 * scale) as i32;
+        let gap = (8.0 * scale) as i32;
         let buttons = vec![
             (
                 PadButton::Clear,
                 pick("Clear", "Borrar", "Löschen", "Effacer", "Limpar", "Cancella"),
-                (x0 + m, by, x0 + m + (104.0 * scale) as i32, by + bh),
+                (x0 + m, by, x0 + m + clear_w, by + bh),
+            ),
+            (
+                PadButton::ImportImage,
+                pick("Import image", "Usar imagen", "Bild laden", "Image…", "Usar imagem", "Usa immagine"),
+                (x0 + m + clear_w + gap, by, x0 + m + clear_w + gap + img_w, by + bh),
             ),
             (
                 PadButton::Cancel,
                 pick("Cancel", "Cancelar", "Abbrechen", "Annuler", "Cancelar", "Annulla"),
-                (x0 + pw - m - 2 * bw - gap, by, x0 + pw - m - bw - gap, by + bh),
+                (x0 + pw - m - ok_w - gap - cancel_w, by, x0 + pw - m - ok_w - gap, by + bh),
             ),
             (
                 PadButton::Accept,
                 pick("Use signature", "Usar firma", "Verwenden", "Utiliser", "Usar assinatura", "Usa firma"),
-                (x0 + pw - m - bw, by, x0 + pw - m, by + bh),
+                (x0 + pw - m - ok_w, by, x0 + pw - m, by + bh),
             ),
         ];
         SignPad {
@@ -4151,12 +4291,13 @@ impl SignPad {
 }
 
 /// Actions in the floating signature placement bar (resize before placing,
-/// redraw/change saved signature, or delete stored signature).
+/// redraw/change saved signature, import signature image, or delete stored signature).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignBarHit {
     Smaller,
     Larger,
     Redraw,
+    ImportImage,
     DeleteSaved,
 }
 
@@ -4183,7 +4324,7 @@ impl SignBar {
 }
 
 /// Draws the floating signature toolbar: live width adjustment (`−  150pt  +`),
-/// `Change signature`, and `Delete`.
+/// `Change signature`, `Import image`, and `Delete`.
 pub fn draw_sign_bar(
     cv: &mut Canvas,
     text: &mut Text,
@@ -4200,18 +4341,21 @@ pub fn draw_sign_bar(
     let val_w = (text.width(&val_lbl, size) as i32 + (12.0 * scale) as i32).max((52.0 * scale) as i32);
     let sep_w = (12.0 * scale) as i32;
     let redraw_lbl = pick(
-        "Change signature",
-        "Cambiar firma",
-        "Unterschrift ändern",
-        "Changer de signature",
-        "Alterar assinatura",
-        "Cambia firma",
+        "Draw new",
+        "Dibujar otra",
+        "Neu zeichnen",
+        "Redessiner",
+        "Desenhar nova",
+        "Ridisegna",
     );
+    let img_lbl = pick("Import image", "Usar imagen", "Bild laden", "Importer image", "Usar imagem", "Usa immagine");
     let delete_lbl = pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina");
     let redraw_w = text.width(redraw_lbl, size) as i32 + btn_pad * 2;
+    let img_w = text.width(img_lbl, size) as i32 + btn_pad * 2;
     let delete_w = text.width(delete_lbl, size) as i32 + btn_pad * 2;
+    let gap = (4.0 * scale) as i32;
     let h = (36.0 * scale) as i32;
-    let w = pad * 2 + step_w * 2 + val_w + sep_w + redraw_w + (6.0 * scale) as i32 + delete_w;
+    let w = pad * 2 + step_w * 2 + val_w + sep_w + redraw_w + gap + img_w + gap + delete_w;
     let x0 = ((cv.w as i32 - w) / 2).max(8);
     let y0 = (10.0 * scale) as i32;
     let rect = (x0, y0, x0 + w, y0 + h);
@@ -4262,14 +4406,23 @@ pub fn draw_sign_bar(
     cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
     x += sep_w;
 
-    // 'Change signature' button
+    // 'Draw new' button
     let r_redraw = (x, by0, x + redraw_w, by1);
     if is_over(r_redraw) {
         cv.rrect(r_redraw.0 as f32, r_redraw.1 as f32, r_redraw.2 as f32, r_redraw.3 as f32, 6.0 * scale, HOVER);
     }
     text.draw(cv, (r_redraw.0 + btn_pad) as f32, base, redraw_lbl, size, ACTIVE_ICON);
     items.push((SignBarHit::Redraw, r_redraw));
-    x += redraw_w + (6.0 * scale) as i32;
+    x += redraw_w + gap;
+
+    // 'Import image' button
+    let r_img = (x, by0, x + img_w, by1);
+    if is_over(r_img) {
+        cv.rrect(r_img.0 as f32, r_img.1 as f32, r_img.2 as f32, r_img.3 as f32, 6.0 * scale, HOVER);
+    }
+    text.draw(cv, (r_img.0 + btn_pad) as f32, base, img_lbl, size, TEXT);
+    items.push((SignBarHit::ImportImage, r_img));
+    x += img_w + gap;
 
     // 'Delete' saved signature button
     let r_del = (x, by0, x + delete_w, by1);

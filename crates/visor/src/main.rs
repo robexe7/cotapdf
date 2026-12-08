@@ -20,15 +20,16 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_sign_bar,
-    draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, group_layers, ActionBar, AnnotStyle,
-    ColorPickerLayout, ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow,
-    PanelAction, PickerDrag, Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge,
-    draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, SignBar, SignBarHit, StyleBar, StyleHit, StyleTarget,
-    TabBar, TabHit, TabItem, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
-    ToolbarState, ANNOT_PALETTE, COVER_PALETTE, DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
+    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, draw_rgba_preview, EditorAction, EditorBox,
+    draw_search_bar, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex,
+    group_layers, ActionBar, AnnotStyle, ColorPickerLayout, ColorPickerState, draw_scroll_bubble, BarButton, BarHits,
+    Canvas, LayerPanel, LayerRow, PanelAction, PickerDrag, Scrollbar, draw_annot_frame, draw_note_popup, handle_at,
+    resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, SignBar, SignBarHit,
+    StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, annot_actions, freetext_actions, SignPad, Text,
+    ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, ANNOT_PALETTE, COVER_PALETTE, DRAW_WIDTH_PRESETS,
+    MARKUP_WIDTH_PRESETS,
 };
-use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
+use visor_core::motor::annot::{decode_image, AnnotInfo, ImageData, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
 use visor_core::motor::medidas::{Kind as MKind, Measure};
 use visor_core::motor::ObjRef;
@@ -187,8 +188,13 @@ struct App {
     /// Panel de dibujar la firma (y si se está dibujando un trazo).
     pad: Option<SignPad>,
     pad_drawing: bool,
-    /// Firma guardada (normalizada: ancho 1, y hacia arriba).
-    signature: Option<Vec<Vec<(f32, f32)>>>,
+    /// Saved signature (either drawn strokes or an imported PNG/JPEG image).
+    signature: Option<SavedSignature>,
+    /// Image waiting to be placed on the page (for `Tool::Image`).
+    pending_image: Option<Arc<ImageData>>,
+    image_width: f64,
+    /// Last click on document text (timestamp + screen pos) for double-click word selection.
+    last_text_click: Option<(std::time::Instant, (f64, f64))>,
     /// A qué va lo que se escribe en `text_input`.
     text_target: TextTarget,
     /// Dibujando con el ratón (lápiz o forma): página y puntos en pantalla.
@@ -318,7 +324,9 @@ fn is_text_markup(subtype: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
     Text,
+    EditText,
     Sign,
+    Image,
     Note,
     Pen,
     Shape(Shape),
@@ -330,6 +338,13 @@ enum Place {
     /// Contar elementos: un clic en cada uno.
     Count,
     Calibrate,
+}
+
+/// Stored signature: either freehand vector strokes or an imported PNG/JPEG image.
+#[derive(Clone)]
+enum SavedSignature {
+    Strokes(Vec<Vec<(f32, f32)>>),
+    Image(Arc<ImageData>),
 }
 
 /// Qué se escribe en la barra de medidas.
@@ -354,7 +369,22 @@ fn signature_path() -> Option<PathBuf> {
     Some(base.join("MotorPDF").join("firma.txt"))
 }
 
-fn load_signature() -> Option<Vec<Vec<(f32, f32)>>> {
+/// Default image placement width in PDF points.
+const DEFAULT_IMAGE_WIDTH: f64 = 220.0;
+
+fn signature_image_path() -> Option<PathBuf> {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("MotorPDF").join("firma.img"))
+}
+
+fn load_signature() -> Option<SavedSignature> {
+    if let Some(img_bytes) = signature_image_path().and_then(|p| std::fs::read(p).ok()) {
+        if let Ok(img) = decode_image(&img_bytes) {
+            return Some(SavedSignature::Image(Arc::new(img)));
+        }
+    }
     let s = std::fs::read_to_string(signature_path()?).ok()?;
     let strokes: Vec<Vec<(f32, f32)>> = s
         .lines()
@@ -368,10 +398,13 @@ fn load_signature() -> Option<Vec<Vec<(f32, f32)>>> {
         })
         .filter(|v: &Vec<(f32, f32)>| !v.is_empty())
         .collect();
-    (!strokes.is_empty()).then_some(strokes)
+    (!strokes.is_empty()).then_some(SavedSignature::Strokes(strokes))
 }
 
 fn save_signature(sig: &[Vec<(f32, f32)>]) {
+    if let Some(ip) = signature_image_path() {
+        let _ = std::fs::remove_file(ip);
+    }
     let Some(p) = signature_path() else { return };
     let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
     let text: Vec<String> = sig
@@ -381,8 +414,20 @@ fn save_signature(sig: &[Vec<(f32, f32)>]) {
     let _ = std::fs::write(p, text.join("\n"));
 }
 
+fn save_signature_image(raw_bytes: &[u8]) {
+    if let Some(tp) = signature_path() {
+        let _ = std::fs::remove_file(tp);
+    }
+    let Some(p) = signature_image_path() else { return };
+    let _ = std::fs::create_dir_all(p.parent().unwrap_or(&p));
+    let _ = std::fs::write(p, raw_bytes);
+}
+
 fn delete_saved_signature_file() {
     if let Some(p) = signature_path() {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Some(p) = signature_image_path() {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -1425,7 +1470,8 @@ impl App {
         self.text_target = TextTarget::Comment(a.id);
     }
 
-    /// Places the saved signature centered at screen coordinates `(lx, ly)` using `self.sign_width`.
+    /// Places the saved signature (drawn strokes or imported PNG/JPEG image)
+    /// centered at screen coordinates `(lx, ly)` using `self.sign_width`.
     fn place_signature(&mut self, lx: f64, ly: f64) {
         let sign_w = self.sign_width;
         let (Some(sig), Some(v)) = (self.signature.clone(), self.viewer.as_mut()) else { return };
@@ -1443,23 +1489,35 @@ impl App {
             );
             return;
         };
-        let (w, h) = sig_size(&sig);
-        let k = sign_w / w as f64;
-        let stroke_w = (1.6 * (sign_w / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
-        let strokes: Vec<Vec<visor_core::motor::render::geom::Pt>> = sig
-            .iter()
-            .map(|s| {
-                s.iter()
-                    .map(|&(x, y)| {
-                        visor_core::motor::render::geom::Pt::new(
-                            (c.x as f64 + (x as f64 - w as f64 / 2.0) * k) as f32,
-                            (c.y as f64 + (y as f64 - h as f64 / 2.0) * k) as f32,
-                        )
+        let res = match sig {
+            SavedSignature::Strokes(strokes_norm) => {
+                let (w, h) = sig_size(&strokes_norm);
+                let k = sign_w / w as f64;
+                let stroke_w = (1.6 * (sign_w / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
+                let strokes: Vec<Vec<visor_core::motor::render::geom::Pt>> = strokes_norm
+                    .iter()
+                    .map(|s| {
+                        s.iter()
+                            .map(|&(x, y)| {
+                                visor_core::motor::render::geom::Pt::new(
+                                    (c.x as f64 + (x as f64 - w as f64 / 2.0) * k) as f32,
+                                    (c.y as f64 + (y as f64 - h as f64 / 2.0) * k) as f32,
+                                )
+                            })
+                            .collect()
                     })
-                    .collect()
-            })
-            .collect();
-        let msg = match v.add_ink(page, &strokes, stroke_w) {
+                    .collect();
+                v.add_ink(page, &strokes, stroke_w)
+            }
+            SavedSignature::Image(img) => {
+                let aspect = img.height.max(1) as f64 / img.width.max(1) as f64;
+                let hw = sign_w * 0.5;
+                let hh = sign_w * aspect * 0.5;
+                let rect = [c.x as f64 - hw, c.y as f64 - hh, c.x as f64 + hw, c.y as f64 + hh];
+                v.add_image(page, rect, &img)
+            }
+        };
+        let msg = match res {
             Ok(()) => visor_core::i18n::pick(
                 "Signature placed (click to move or resize) · Ctrl+Z undo · Ctrl+S save",
                 "Firma colocada (clic para mover o cambiar tamaño) · Ctrl+Z deshace · Ctrl+S guarda",
@@ -1472,6 +1530,116 @@ impl App {
             Err(e) => format!("Could not place signature: {e}"),
         };
         *self.status.lk() = Some(msg);
+    }
+
+    fn import_signature_image(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Image (PNG / JPEG)", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|raw| {
+            decode_image(&raw).map(|img| (raw, img)).map_err(|e| e.to_string())
+        }) {
+            Ok((raw, img)) => {
+                save_signature_image(&raw);
+                self.signature = Some(SavedSignature::Image(Arc::new(img)));
+                self.pad = None;
+                self.place = Some(Place::Sign);
+                *self.status.lk() = Some(sign_place_hint().into());
+            }
+            Err(e) => {
+                *self.status.lk() = Some(format!("Could not load image: {e}"));
+            }
+        }
+    }
+
+    fn pick_image_to_place(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("Image (PNG / JPEG)", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|raw| {
+            decode_image(&raw).map_err(|e| e.to_string())
+        }) {
+            Ok(img) => {
+                self.pending_image = Some(Arc::new(img));
+                self.image_width = DEFAULT_IMAGE_WIDTH;
+                self.annot_sel = None;
+                self.place = Some(Place::Image);
+                *self.status.lk() = Some(
+                    visor_core::i18n::pick(
+                        "Click to place image · +/− resize · Esc cancel",
+                        "Clic para colocar la imagen · +/− tamaño · Esc cancela",
+                        "Klicken zum Platzieren · +/− Größe · Esc Abbrechen",
+                        "Cliquez pour placer l'image · +/− taille · Échap annule",
+                        "Clique para colocar a imagem · +/− tamanho · Esc cancela",
+                        "Fai clic per inserire l'immagine · +/− dimensione · Esc annulla",
+                    )
+                    .into(),
+                );
+            }
+            Err(e) => {
+                *self.status.lk() = Some(format!("Could not load image: {e}"));
+            }
+        }
+    }
+
+    fn place_image(&mut self, lx: f64, ly: f64) {
+        let img_w = self.image_width;
+        let (Some(img), Some(v)) = (self.pending_image.take(), self.viewer.as_mut()) else { return };
+        let Some((page, c)) = v.page_point(lx, ly) else {
+            self.pending_image = Some(img);
+            return;
+        };
+        let aspect = img.height.max(1) as f64 / img.width.max(1) as f64;
+        let hw = img_w * 0.5;
+        let hh = img_w * aspect * 0.5;
+        let rect = [c.x as f64 - hw, c.y as f64 - hh, c.x as f64 + hw, c.y as f64 + hh];
+        let msg = match v.add_image(page, rect, &img) {
+            Ok(()) => visor_core::i18n::pick(
+                "Image inserted (click to move or resize) · Ctrl+Z undo · Ctrl+S save",
+                "Imagen insertada (clic para mover o cambiar tamaño) · Ctrl+Z deshace · Ctrl+S guarda",
+                "Bild eingefügt (klicken zum Verschieben/Skalieren) · Strg+Z Rückgängig",
+                "Image insérée (cliquer pour déplacer/redimensionner) · Ctrl+Z annuler",
+                "Imagem inserida (clique para mover ou redimensionar) · Ctrl+Z desfaz",
+                "Immagine inserita (clic per spostare o ridimensionare) · Ctrl+Z annulla",
+            )
+            .to_string(),
+            Err(e) => format!("Could not insert image: {e}"),
+        };
+        *self.status.lk() = Some(msg);
+    }
+
+    fn commit_inline_edit(&mut self) {
+        if let Some(text) = self.editing.take() {
+            let msg = match self.viewer.as_mut().map(|v| v.edit_selection(text.text())) {
+                Some(Ok(visor_core::motor::edit::EditKind::SameFont)) => visor_core::i18n::pick(
+                    "Text updated (original font) · Ctrl+Z undo · Ctrl+S save",
+                    "Texto cambiado (con la fuente original) · Ctrl+Z deshace · Ctrl+S guarda",
+                    "Text geändert (Original-Schriftart) · Strg+Z Rückgängig",
+                    "Texte modifié (police d'origine) · Ctrl+Z annuler",
+                    "Texto alterado (fonte original) · Ctrl+Z desfaz",
+                    "Testo modificato (font originale) · Ctrl+Z annulla",
+                )
+                .to_string(),
+                Some(Ok(_)) => visor_core::i18n::pick(
+                    "Text updated (fallback font: original lacked some glyphs) · Ctrl+Z undo",
+                    "Texto cambiado con fuente parecida: la original no tenía esas letras · Ctrl+Z deshace",
+                    "Text mit Ersatzschrift geändert · Strg+Z Rückgängig",
+                    "Texte modifié avec police de remplacement · Ctrl+Z annuler",
+                    "Texto alterado com fonte substituta · Ctrl+Z desfaz",
+                    "Testo modificato con font sostitutivo · Ctrl+Z annulla",
+                )
+                .to_string(),
+                Some(Err(e)) => format!("Could not edit text: {e}"),
+                None => String::new(),
+            };
+            *self.status.lk() = Some(msg);
+        }
     }
 
     /// Guarda lo escrito en el campo que se está editando.
@@ -1676,7 +1844,37 @@ impl App {
             Tool::AddText => {
                 self.annot_sel = None;
                 self.place = Some(Place::Text);
-                *self.status.lk() = Some("Haz clic donde quieras escribir (Esc cancela)".into());
+                *self.status.lk() = Some(
+                    visor_core::i18n::pick(
+                        "Click where you want to add text (Esc to cancel)",
+                        "Haz clic donde quieras escribir (Esc cancela)",
+                        "Klicken Sie, wo Text eingefügt werden soll (Esc bricht ab)",
+                        "Cliquez où vous souhaitez ajouter du texte (Échap annule)",
+                        "Clique onde deseja adicionar texto (Esc cancela)",
+                        "Fai clic dove vuoi aggiungere testo (Esc annulla)",
+                    )
+                    .into(),
+                );
+            }
+            Tool::EditText => self.toggle_place(
+                Place::EditText,
+                visor_core::i18n::pick(
+                    "Click any text line to edit it in place · Esc to finish",
+                    "Haz clic en cualquier línea de texto para editarla · Esc para terminar",
+                    "Textzeile anklicken zum direkten Bearbeiten · Esc zum Beenden",
+                    "Cliquez sur une ligne de texte pour la modifier · Échap pour terminer",
+                    "Clique em qualquer linha de texto para editar · Esc para concluir",
+                    "Fai clic su una riga di testo per modificarla · Esc per terminare",
+                ),
+            ),
+            Tool::Image => {
+                if self.place == Some(Place::Image) {
+                    self.place = None;
+                    self.pending_image = None;
+                    *self.status.lk() = None;
+                } else {
+                    self.pick_image_to_place();
+                }
             }
             Tool::Note => self.toggle_place(Place::Note, "Haz clic donde quieras dejar la nota (Esc cancela)"),
             Tool::Pen => self.toggle_place(Place::Pen, "Dibuja arrastrando sobre la página · Esc para terminar"),
@@ -1941,6 +2139,16 @@ impl App {
                     self.redraw();
                     return;
                 }
+                Key::Character("+" | "=") if self.place == Some(Place::Image) && !ctrl => {
+                    self.image_width = (self.image_width * 1.15).clamp(32.0, 560.0);
+                    self.redraw();
+                    return;
+                }
+                Key::Character("-") if self.place == Some(Place::Image) && !ctrl => {
+                    self.image_width = (self.image_width / 1.15).clamp(32.0, 560.0);
+                    self.redraw();
+                    return;
+                }
                 _ => {}
             }
         }
@@ -2012,15 +2220,8 @@ impl App {
             } else {
                 match key.as_ref() {
                     Key::Named(NamedKey::Enter) => {
-                        let msg = match self.viewer.as_mut().map(|v| v.edit_selection(text.text())) {
-                            Some(Ok(visor_core::motor::edit::EditKind::SameFont)) => {
-                                "Texto cambiado (con la fuente original). Ctrl+S guarda, Ctrl+Z deshace".to_string()
-                            }
-                            Some(Ok(_)) => "Texto cambiado con una fuente parecida: la original no tiene esas letras. Ctrl+Z deshace".to_string(),
-                            Some(Err(e)) => format!("No se pudo cambiar: {e}"),
-                            None => String::new(),
-                        };
-                        *self.status.lk() = Some(msg);
+                        self.editing = Some(text);
+                        self.commit_inline_edit();
                     }
                     Key::Named(NamedKey::Escape) => {}
                     k => {
@@ -2918,7 +3119,14 @@ impl App {
                         h: vh,
                     };
                     if let (Some(edit), Some(sb), Some(t)) = (&self.editing, sel_box, self.ui_text.as_mut()) {
-                        // Edición encima del propio texto.
+                        let hint = visor_core::i18n::pick(
+                            "Enter · Esc",
+                            "Intro · Esc",
+                            "Eingabe · Esc",
+                            "Entrée · Échap",
+                            "Enter · Esc",
+                            "Invio · Esc",
+                        );
                         self.editor_box = Some(draw_inline_editor_at(
                             &mut cv,
                             t,
@@ -2926,7 +3134,7 @@ impl App {
                             edit.text(),
                             edit.cursor(),
                             edit.selection(),
-                            "Intro: aplicar · Esc: cancelar · ← → Inicio Fin: moverse",
+                            hint,
                             scale,
                         ));
                     } else if let (Some(edit), Some(t)) = (&self.editing, self.ui_text.as_mut()) {
@@ -3262,23 +3470,54 @@ impl App {
                             self.sign_bar = Some(draw_sign_bar(&mut cv, t, self.sign_width, local, scale));
                         }
                     }
-                    // Live signature preview following the cursor before placing.
+                    // EditText hover highlight: outline the exact text line under the cursor so 1-click editing is obvious.
+                    if self.place == Some(Place::EditText) && self.editing.is_none() {
+                        if let (Some(v), Some((mx, my))) = (self.viewer.as_ref(), local) {
+                            if let Some((_, _, _, lb)) = v.text_line_at(mx, my) {
+                                draw_annot_frame(&mut cv, lb, false, scale);
+                            }
+                        }
+                    }
+                    // Live signature preview following the cursor before placing (strokes or imported image).
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
                         (self.place, &self.signature, self.viewer.as_ref(), local)
                     {
                         let over_sign_bar = self.sign_bar.as_ref().is_some_and(|b| b.contains(mx, my));
                         if !over_sign_bar {
-                            let (w, h) = sig_size(sig);
-                            let k = (self.sign_width * v.zoom()) as f32 / w;
-                            let stroke_w = (1.6 * (self.sign_width / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
-                            for s in sig {
-                                let pts: Vec<(f32, f32)> = s
-                                    .iter()
-                                    .map(|&(x, y)| (mx as f32 + (x - w / 2.0) * k, my as f32 - (y - h / 2.0) * k))
-                                    .collect();
-                                draw_stroke(&mut cv, &pts, (stroke_w * v.zoom()) as f32, 0x2A3C8A);
+                            match sig {
+                                SavedSignature::Strokes(strokes_norm) => {
+                                    let (w, h) = sig_size(strokes_norm);
+                                    let k = (self.sign_width * v.zoom()) as f32 / w;
+                                    let stroke_w = (1.6 * (self.sign_width / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
+                                    for s in strokes_norm {
+                                        let pts: Vec<(f32, f32)> = s
+                                            .iter()
+                                            .map(|&(x, y)| (mx as f32 + (x - w / 2.0) * k, my as f32 - (y - h / 2.0) * k))
+                                            .collect();
+                                        draw_stroke(&mut cv, &pts, (stroke_w * v.zoom()) as f32, 0x2A3C8A);
+                                    }
+                                }
+                                SavedSignature::Image(img) => {
+                                    let aspect = img.height.max(1) as f32 / img.width.max(1) as f32;
+                                    let sw = (self.sign_width * v.zoom()) as f32;
+                                    let sh = sw * aspect;
+                                    let r = (mx as f32 - sw * 0.5, my as f32 - sh * 0.5, mx as f32 + sw * 0.5, my as f32 + sh * 0.5);
+                                    draw_rgba_preview(&mut cv, &img.rgba, img.width, img.height, r, 220);
+                                    draw_annot_frame(&mut cv, (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64), false, scale);
+                                }
                             }
                         }
+                    }
+                    // Live image preview following the cursor before placing (Tool::Image).
+                    if let (Some(Place::Image), Some(img), Some(v), Some((mx, my))) =
+                        (self.place, &self.pending_image, self.viewer.as_ref(), local)
+                    {
+                        let aspect = img.height.max(1) as f32 / img.width.max(1) as f32;
+                        let sw = (self.image_width * v.zoom()) as f32;
+                        let sh = sw * aspect;
+                        let r = (mx as f32 - sw * 0.5, my as f32 - sh * 0.5, mx as f32 + sw * 0.5, my as f32 + sh * 0.5);
+                        draw_rgba_preview(&mut cv, &img.rgba, img.width, img.height, r, 215);
+                        draw_annot_frame(&mut cv, (r.0 as f64, r.1 as f64, r.2 as f64, r.3 as f64), false, scale);
                     }
                     // Campo de formulario en edición y desplegable abierto.
                     if let (Some((fi, wi, text)), Some(v), Some(t)) =
@@ -3506,7 +3745,9 @@ impl App {
                             goto: (self.goto_focus || !self.goto.is_empty()).then(|| self.goto.clone()),
                             placing: self.place.map(|p| match p {
                                 Place::Text => Tool::AddText,
+                                Place::EditText => Tool::EditText,
                                 Place::Sign => Tool::Sign,
+                                Place::Image => Tool::Image,
                                 Place::Note => Tool::Note,
                                 Place::Pen => Tool::Pen,
                                 Place::Shape(Shape::Rect) => Tool::Rect,
@@ -3664,7 +3905,9 @@ impl App {
                 }
                 self.redraw();
             }
-            WindowEvent::CursorMoved { position, .. } if self.place == Some(Place::Sign) => {
+            WindowEvent::CursorMoved { position, .. }
+                if matches!(self.place, Some(Place::Sign | Place::Image | Place::EditText)) =>
+            {
                 self.mouse = position;
                 self.redraw();
             }
@@ -3876,6 +4119,26 @@ impl App {
                 }
                 if left_down && self.pad.is_none() {
                     if let (Some(eb), Some(t)) = (self.editor_box.clone(), self.ui_text.as_ref()) {
+                        if let Some(act) = eb.hit_action(lx, ly) {
+                            match act {
+                                EditorAction::Apply => {
+                                    if self.text_input.is_some() {
+                                        self.commit_text_input();
+                                    } else if self.field_edit.is_some() {
+                                        self.commit_field();
+                                    } else if self.editing.is_some() {
+                                        self.commit_inline_edit();
+                                    }
+                                }
+                                EditorAction::Cancel => {
+                                    self.text_input = None;
+                                    self.field_edit = None;
+                                    self.editing = None;
+                                }
+                            }
+                            self.redraw();
+                            return;
+                        }
                         if eb.contains(lx, ly) {
                             let te = if let Some((_, _, _, te)) = self.text_input.as_mut() {
                                 Some(te)
@@ -3935,11 +4198,14 @@ impl App {
                         } else if let Some(pad) = self.pad.as_mut() {
                             match pad.hit(mx, my) {
                                 Some(PadButton::Clear) => pad.strokes.clear(),
+                                Some(PadButton::ImportImage) => {
+                                    self.import_signature_image();
+                                }
                                 Some(PadButton::Cancel) => self.pad = None,
                                 Some(PadButton::Accept) => {
                                     if let Some(sig) = pad.normalized() {
                                         save_signature(&sig);
-                                        self.signature = Some(sig);
+                                        self.signature = Some(SavedSignature::Strokes(sig));
                                         self.place = Some(Place::Sign);
                                         *self.status.lk() = Some(sign_place_hint().into());
                                     }
@@ -4097,6 +4363,9 @@ impl App {
                                 SignBarHit::Redraw => {
                                     self.open_pad();
                                 }
+                                SignBarHit::ImportImage => {
+                                    self.import_signature_image();
+                                }
                                 SignBarHit::DeleteSaved => {
                                     delete_saved_signature_file();
                                     self.signature = None;
@@ -4195,6 +4464,34 @@ impl App {
                                 self.dragging = true;
                                 self.drag_view = false;
                             }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::EditText) => {
+                            if self.editing.is_some() {
+                                self.commit_inline_edit();
+                            }
+                            if let Some(t) = self.viewer.as_mut().and_then(|v| v.select_line_at(lx, ly)) {
+                                self.editing = Some(TextEdit::new(t));
+                            } else {
+                                *self.status.lk() = Some(
+                                    visor_core::i18n::pick(
+                                        "No editable text at this position (scanned/image PDFs cannot be text-edited)",
+                                        "No hay texto editable aquí (los PDFs escaneados son imágenes)",
+                                        "Kein bearbeitbarer Text an dieser Stelle",
+                                        "Aucun texte modifiable à cet endroit",
+                                        "Nenhum texto editável nesta posição",
+                                        "Nessun testo modificabile in questa posizione",
+                                    )
+                                    .into(),
+                                );
+                            }
+                            self.redraw();
+                            return;
+                        }
+                        Some(Place::Image) => {
+                            self.place = None;
+                            self.place_image(lx, ly);
                             self.redraw();
                             return;
                         }
@@ -4406,11 +4703,25 @@ impl App {
                         other => {
                             self.annot_sel = None;
                             self.markup_click = other;
-                            // Botón izquierdo sobre texto: seleccionar; si no, mover.
-                            let select = button == MouseButton::Left
-                                && self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly));
-                            self.drag_select = select;
-                            self.drag_view = !select;
+                            // Double-click over text selects the full word and shows Edit/Markup bar.
+                            let now = std::time::Instant::now();
+                            let is_dbl_text = button == MouseButton::Left
+                                && self.last_text_click.is_some_and(|(t, (px, py))| {
+                                    now.duration_since(t) <= std::time::Duration::from_millis(400)
+                                        && (px - lx).hypot(py - ly) <= 8.0
+                                });
+                            if is_dbl_text && self.viewer.as_mut().is_some_and(|v| v.select_word_at(lx, ly)) {
+                                self.last_text_click = None;
+                                self.drag_select = false;
+                                self.drag_view = false;
+                            } else {
+                                self.last_text_click = (button == MouseButton::Left).then_some((now, (lx, ly)));
+                                // Left button over text: start drag selection; otherwise pan view.
+                                let select = button == MouseButton::Left
+                                    && self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly));
+                                self.drag_select = select;
+                                self.drag_view = !select;
+                            }
                         }
                     }
                     self.redraw();
@@ -4509,6 +4820,9 @@ fn main() {
         pad: None,
         pad_drawing: false,
         signature: load_signature(),
+        pending_image: None,
+        image_width: DEFAULT_IMAGE_WIDTH,
+        last_text_click: None,
         text_target: TextTarget::Free,
         drawing: None,
         annot_sel: None,

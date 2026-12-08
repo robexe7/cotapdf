@@ -137,6 +137,44 @@ impl Platform for AndroidPlatform {
         })
     }
 
+    fn save_to_original(&mut self, path: &std::path::Path) -> Result<bool, String> {
+        let ruta = path.to_string_lossy().into_owned();
+        let res = self.call(|env, a| {
+            let js = env.new_string(&ruta)?;
+            let j_obj = JObject::from(js);
+            let out = env
+                .call_method(
+                    a,
+                    "guardarEnOriginal",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&j_obj)],
+                )?
+                .l()?;
+            if out.is_null() {
+                return Ok(String::new());
+            }
+            let s = JString::from(out);
+            Ok(String::from(env.get_string(&s)?))
+        })?;
+        if res == "OK" {
+            Ok(true)
+        } else if let Some(err) = res.strip_prefix("E:") {
+            Err(err.to_string())
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn forget_original(&mut self, path: &std::path::Path) {
+        let ruta = path.to_string_lossy().into_owned();
+        let _ = self.call(|env, a| {
+            let js = env.new_string(&ruta)?;
+            let j_obj = JObject::from(js);
+            env.call_method(a, "olvidarOriginal", "(Ljava/lang/String;)V", &[JValue::Object(&j_obj)])
+                .map(|_| ())
+        });
+    }
+
     fn search(&mut self, initial: &str) -> Result<(), String> {
         let initial = initial.to_string();
         self.call(|env, a| {
@@ -264,10 +302,13 @@ pub fn main(app: AndroidApp) {
                     redraw = true;
                     check_jni = true;
                 }
-                // Al salir de la app se guarda lo pintado.
+                // Al salir de la app se guarda lo pintado (y se sincroniza con el archivo original SAF si existe).
                 MainEvent::Pause | MainEvent::Stop | MainEvent::SaveState { .. } => {
                     if let Some(e) = screen.save() {
                         screen.set_message(e);
+                    }
+                    if let Some(sync_path) = screen.take_original_sync() {
+                        let _ = platform.save_to_original(&sync_path);
                     }
                 }
                 MainEvent::Destroy => quit = true,
@@ -306,6 +347,7 @@ pub fn main(app: AndroidApp) {
                     if let Err(e) = res {
                         screen.set_message(format!("No se pudo quitar: {e}"));
                     } else {
+                        platform.forget_original(&p);
                         screen.forget_page(&p);
                     }
                     screen.refresh_library();
@@ -330,8 +372,55 @@ pub fn main(app: AndroidApp) {
                         screen.set_message(e);
                     }
                 }
+                Action::SaveOriginal { path, explicit } => {
+                    match platform.save_to_original(&path) {
+                        Ok(true) => {
+                            if explicit {
+                                screen.set_message(
+                                    visor_core::i18n::pick(
+                                        "Saved to original file",
+                                        "Guardado en el archivo original",
+                                        "In Originaldatei gespeichert",
+                                        "Enregistré dans le fichier d'origine",
+                                        "Salvo no arquivo original",
+                                        "Salvato nel file originale",
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                        Ok(false) => {
+                            if explicit {
+                                screen.set_message(
+                                    visor_core::i18n::pick(
+                                        "Saved in library",
+                                        "Guardado en la biblioteca",
+                                        "In der Bibliothek gespeichert",
+                                        "Enregistré dans la bibliothèque",
+                                        "Salvo na biblioteca",
+                                        "Salvato nella libreria",
+                                    )
+                                    .into(),
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if explicit {
+                                screen.set_message(format!("{e}"));
+                            }
+                        }
+                    }
+                }
             }
             redraw = true;
+        }
+        // Also flush original-file sync when closing a modified document via Back/hardware back.
+        if let Some(sync_path) = screen.take_original_sync() {
+            if !screen.has_document() {
+                let _ = platform.save_to_original(&sync_path);
+            } else {
+                screen.restore_original_sync(sync_path);
+            }
         }
         // Lo que llega del sistema: importados, «Abrir con», «Compartir», cuadro de texto o búsqueda.
         // Evitamos cruzar JNI en cada evento táctil/lápiz (240 Hz): se consulta
