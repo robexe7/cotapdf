@@ -133,7 +133,7 @@ target/release/motor editar documento.pdf 1 "texto viejo" "texto nuevo" salida.p
 
 ### Releases y empaquetado
 
-Al subir una etiqueta (`git tag v0.1.4 && git push origin v0.1.4`), GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) compila en paralelo y prepara un borrador en GitHub Releases con:
+Al subir una etiqueta (`git tag v0.1.5 && git push origin v0.1.5`), GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) compila en paralelo y prepara un borrador en GitHub Releases con:
 - **Instalador de Windows** (`x64` + `ARM64` con Inno Setup)
 - **Ejecutables portables de Windows** (`CotaPDF-*-portable-x64.exe` y `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` con `lipo` + `hdiutil`)
