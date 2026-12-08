@@ -20,10 +20,11 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_toolbar, group_layers, ActionBar,
-    draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar,
-    draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
-    ToolbarState,
+    draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_style_bar, draw_tab_bar,
+    draw_toolbar_at, draw_welcome, group_layers, ActionBar, AnnotStyle, draw_scroll_bubble, BarButton, BarHits,
+    Canvas, LayerPanel, LayerRow, PanelAction, Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box,
+    draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, StyleBar, StyleHit, TabBar, TabHit,
+    TabItem, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
@@ -46,13 +47,58 @@ use winit::window::{CursorIcon, Window, WindowId};
 /// Aviso de los hilos de trabajo: hay mosaicos nuevos.
 struct Wake;
 
+/// Per-document state stored for inactive tabs while another tab is active.
+struct DocTab {
+    viewer: Viewer,
+    path: PathBuf,
+    password: String,
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
+    watch_dirty_notified: bool,
+    layers: Vec<LayerRow>,
+    thumbs: Thumbs,
+    panel: LayerPanel,
+    mpanel: MeasurePanel,
+    search_open: bool,
+    query: String,
+    annot_sel: Option<(usize, AnnotInfo)>,
+    hover_annot: Option<(usize, AnnotInfo)>,
+    last_autosave: std::time::Instant,
+    autosaved_edits: u64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 struct App {
     proxy: EventLoopProxy<Wake>,
     wake_pending: Arc<AtomicBool>,
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     viewer: Option<Viewer>,
-    pending_open: Option<PathBuf>,
+    /// Multi-PDF tabs; slot `active_tab` is `None` while its fields live on `App`.
+    tabs: Vec<Option<DocTab>>,
+    active_tab: usize,
+    tab_bar: Option<TabBar>,
+    style_bar: Option<StyleBar>,
+    annot_style: AnnotStyle,
+    active_password: String,
+    disk_stamp: Option<(std::time::SystemTime, u64)>,
+    watch_dirty_notified: bool,
+    last_watch_check: std::time::Instant,
+    render_wake_due: Option<std::time::Instant>,
+    pending_open: Vec<PathBuf>,
     mouse: PhysicalPosition<f64>,
     dragging: bool,
     mods: ModifiersState,
@@ -262,11 +308,6 @@ fn is_text_markup(subtype: &str) -> bool {
     matches!(subtype, "Highlight" | "Underline" | "StrikeOut" | "Squiggly")
 }
 
-/// Color de los dibujos en pantalla mientras se dibujan.
-const DRAW_PREVIEW: u32 = 0xDC1F1F;
-/// Grosor de los dibujos y formas, en puntos.
-const DRAW_WIDTH: f64 = 1.5;
-
 /// Qué se coloca con el próximo clic sobre la página.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -360,7 +401,301 @@ impl App {
         self.open_with(path, "");
     }
 
+    fn open_files_dialog(&mut self) {
+        if let Some(paths) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_files() {
+            for p in paths {
+                self.open(p);
+            }
+        }
+    }
+
+    fn find_open_tab(&self, path: &std::path::Path) -> Option<usize> {
+        for (i, slot) in self.tabs.iter().enumerate() {
+            let p = if i == self.active_tab {
+                self.path.as_deref()
+            } else {
+                slot.as_ref().map(|t| t.path.as_path())
+            };
+            if p.is_some_and(|existing| same_path(existing, path)) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn clear_transient_ui(&mut self) {
+        self.commit_field();
+        self.editing = None;
+        self.text_input = None;
+        self.drawing = None;
+        self.annot_drag = None;
+        self.annot_resize = None;
+        self.markup_click = None;
+        self.field_menu = None;
+        self.measure_menu = None;
+        self.measure_edit = None;
+        self.settings_menu = None;
+        self.group_input = None;
+        self.area_pts = None;
+        self.snap = None;
+        self.goto.clear();
+        self.goto_focus = false;
+        self.drag_select = false;
+        self.dragging = false;
+        self.drag_scroll = None;
+        self.thumb_press = None;
+    }
+
+    fn park_active_tab(&mut self) {
+        if let (Some(viewer), Some(path)) = (self.viewer.take(), self.path.take()) {
+            let tab = DocTab {
+                viewer,
+                path,
+                password: std::mem::take(&mut self.active_password),
+                disk_stamp: self.disk_stamp.take(),
+                watch_dirty_notified: self.watch_dirty_notified,
+                layers: std::mem::take(&mut self.layers),
+                thumbs: std::mem::replace(&mut self.thumbs, Thumbs::new()),
+                panel: std::mem::replace(&mut self.panel, LayerPanel::new()),
+                mpanel: std::mem::replace(&mut self.mpanel, MeasurePanel::new()),
+                search_open: self.search_open,
+                query: std::mem::take(&mut self.query),
+                annot_sel: self.annot_sel.take(),
+                hover_annot: self.hover_annot.take(),
+                last_autosave: self.last_autosave,
+                autosaved_edits: self.autosaved_edits,
+            };
+            self.search_open = false;
+            self.watch_dirty_notified = false;
+            if self.active_tab < self.tabs.len() {
+                self.tabs[self.active_tab] = Some(tab);
+            }
+        }
+    }
+
+    fn activate_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || (idx == self.active_tab && self.viewer.is_some()) {
+            return;
+        }
+        self.clear_transient_ui();
+        self.park_active_tab();
+        if let Some(tab) = self.tabs[idx].take() {
+            self.viewer = Some(tab.viewer);
+            self.path = Some(tab.path.clone());
+            self.active_password = tab.password;
+            self.disk_stamp = tab.disk_stamp;
+            self.watch_dirty_notified = tab.watch_dirty_notified;
+            self.layers = tab.layers;
+            self.thumbs = tab.thumbs;
+            self.panel = tab.panel;
+            self.mpanel = tab.mpanel;
+            self.search_open = tab.search_open;
+            self.query = tab.query;
+            self.annot_sel = tab.annot_sel;
+            self.hover_annot = tab.hover_annot;
+            self.last_autosave = tab.last_autosave;
+            self.autosaved_edits = tab.autosaved_edits;
+            self.active_tab = idx;
+            self.error = None;
+            self.locked = None;
+            registro::documento(Some(&tab.path));
+            *self.status.lk() = None;
+        }
+        self.update_title();
+        self.redraw();
+    }
+
+    fn switch_tab_delta(&mut self, delta: isize) {
+        let n = self.tabs.len();
+        if n <= 1 {
+            return;
+        }
+        let next = (self.active_tab as isize + delta).rem_euclid(n as isize) as usize;
+        self.activate_tab(next);
+    }
+
+    fn close_tab(&mut self, idx: usize) -> bool {
+        if idx >= self.tabs.len() {
+            return true;
+        }
+        if idx != self.active_tab {
+            self.activate_tab(idx);
+        }
+        if !self.confirm_discard() {
+            return false;
+        }
+        self.clear_transient_ui();
+        self.viewer = None;
+        self.path = None;
+        self.active_password.clear();
+        self.disk_stamp = None;
+        self.watch_dirty_notified = false;
+        self.layers.clear();
+        self.thumbs = Thumbs::new();
+        self.panel = LayerPanel::new();
+        self.mpanel = MeasurePanel::new();
+        self.search_open = false;
+        self.query.clear();
+        self.annot_sel = None;
+        self.hover_annot = None;
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            self.place = None;
+            self.error = None;
+            self.locked = None;
+            *self.status.lk() = None;
+            registro::documento(None);
+        } else {
+            let next = idx.min(self.tabs.len() - 1);
+            // Active slot was already removed, so load `next` directly.
+            if let Some(tab) = self.tabs[next].take() {
+                self.viewer = Some(tab.viewer);
+                self.path = Some(tab.path.clone());
+                self.active_password = tab.password;
+                self.disk_stamp = tab.disk_stamp;
+                self.watch_dirty_notified = tab.watch_dirty_notified;
+                self.layers = tab.layers;
+                self.thumbs = tab.thumbs;
+                self.panel = tab.panel;
+                self.mpanel = tab.mpanel;
+                self.search_open = tab.search_open;
+                self.query = tab.query;
+                self.annot_sel = tab.annot_sel;
+                self.hover_annot = tab.hover_annot;
+                self.last_autosave = tab.last_autosave;
+                self.autosaved_edits = tab.autosaved_edits;
+                self.active_tab = next;
+                registro::documento(Some(&tab.path));
+                *self.status.lk() = None;
+            }
+        }
+        self.update_title();
+        self.redraw();
+        true
+    }
+
+    fn confirm_discard_all(&mut self) -> bool {
+        let count = self.tabs.len();
+        for i in 0..count {
+            let dirty = if i == self.active_tab {
+                self.viewer.as_ref().is_some_and(|v| v.is_dirty())
+            } else {
+                self.tabs[i].as_ref().is_some_and(|t| t.viewer.is_dirty())
+            };
+            if dirty {
+                if i != self.active_tab {
+                    self.activate_tab(i);
+                }
+                if !self.confirm_discard() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn reload_current(&mut self, auto: bool) {
+        let Some(path) = self.path.clone() else { return };
+        let is_dirty = self.viewer.as_ref().is_some_and(|v| v.is_dirty());
+        if auto && is_dirty {
+            if !self.watch_dirty_notified {
+                self.watch_dirty_notified = true;
+                *self.status.lk() = Some(
+                    visor_core::i18n::pick(
+                        "File changed on disk · press F5 to reload",
+                        "El archivo cambió en disco · pulsa F5 para recargar",
+                        "Datei auf Datenträger geändert · F5 zum Neuladen",
+                        "Fichier modifié sur le disque · F5 pour recharger",
+                        "Arquivo alterado no disco · pressione F5 para recarregar",
+                        "File modificato su disco · premi F5 per ricaricare",
+                    )
+                    .into(),
+                );
+                self.update_title();
+                self.redraw();
+            }
+            return;
+        }
+        if !auto && is_dirty && !self.confirm_discard() {
+            return;
+        }
+        let pw = self.active_password.clone();
+        let res = {
+            let Some(v) = self.viewer.as_mut() else { return };
+            visor_core::motor::sync::guard(|| v.reload_from_disk(&path, pw.as_bytes()))
+                .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("internal reload error")))
+        };
+        match res {
+            Ok(()) => {
+                self.clear_transient_ui();
+                self.annot_sel = None;
+                self.hover_annot = None;
+                self.disk_stamp = file_stamp(&path);
+                self.watch_dirty_notified = false;
+                if let Some(v) = self.viewer.as_ref() {
+                    self.layers = group_layers(&v.layers());
+                }
+                let msg = if auto {
+                    visor_core::i18n::pick(
+                        "Auto-reloaded from disk",
+                        "Recargado automáticamente desde disco",
+                        "Automatisch neu geladen",
+                        "Rechargé automatiquement depuis le disque",
+                        "Recarregado automaticamente do disco",
+                        "Ricaricato automaticamente dal disco",
+                    )
+                } else {
+                    visor_core::i18n::pick(
+                        "Reloaded from disk",
+                        "Recargado desde disco",
+                        "Von Festplatte neu geladen",
+                        "Rechargé depuis le disque",
+                        "Recarregado do disco",
+                        "Ricaricato dal disco",
+                    )
+                };
+                *self.status.lk() = Some(msg.into());
+                self.update_title();
+                self.redraw();
+            }
+            Err(e) => {
+                if !auto {
+                    *self.status.lk() = Some(format!("Reload failed: {e}"));
+                    self.update_title();
+                    self.redraw();
+                }
+                // On auto-reload, keep old `disk_stamp` so we retry once an
+                // external LaTeX/Typst compiler finishes writing the file.
+            }
+        }
+    }
+
+    fn check_file_watch(&mut self) -> bool {
+        if self.last_watch_check.elapsed() < std::time::Duration::from_millis(650) {
+            return false;
+        }
+        self.last_watch_check = std::time::Instant::now();
+        let Some(path) = self.path.as_ref() else { return false };
+        if self.viewer.is_none() {
+            return false;
+        }
+        let Some(stamp) = file_stamp(path) else { return false };
+        if stamp.1 == 0 {
+            return false;
+        }
+        if self.disk_stamp.is_some_and(|prev| prev != stamp) {
+            self.reload_current(true);
+            return true;
+        }
+        false
+    }
+
     fn open_with(&mut self, path: PathBuf, password: &str) {
+        if let Some(existing) = self.find_open_tab(&path) {
+            self.activate_tab(existing);
+            return;
+        }
         let proxy = self.proxy.clone();
         let pending = self.wake_pending.clone();
         let notify = Box::new(move || {
@@ -369,15 +704,13 @@ impl App {
                 let _ = proxy.send_event(Wake);
             }
         });
-        // Cambios sin guardar en el documento actual: preguntar antes.
-        if !self.confirm_discard() {
-            return;
-        }
-        registro::documento(Some(&path));
         let opened = visor_core::motor::sync::guard(|| Viewer::open_with_password(&path, password.as_bytes(), notify))
             .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno al abrirlo (anotado en el registro de errores)")));
         match opened {
             Ok(mut v) => {
+                self.clear_transient_ui();
+                self.park_active_tab();
+                registro::documento(Some(&path));
                 v.set_backup_dir(registro::carpeta().map(|c| c.join("copias")));
                 if v.is_signed() {
                     v.set_edit_confirm(Box::new(|| {
@@ -392,19 +725,32 @@ impl App {
                             == rfd::MessageDialogResult::Yes
                     }));
                     *self.status.lk() = Some("Ojo: este PDF está firmado digitalmente; editarlo puede invalidar la firma".into());
+                } else {
+                    *self.status.lk() = None;
                 }
+                self.tabs.push(None);
+                self.active_tab = self.tabs.len() - 1;
                 self.autosaved_edits = 0;
                 self.last_autosave = std::time::Instant::now();
                 self.path = Some(path.clone());
+                self.active_password = password.to_string();
+                self.disk_stamp = file_stamp(&path);
+                self.watch_dirty_notified = false;
                 self.editing = None;
                 self.layers = group_layers(&v.layers());
-                // Los documentos con capas (planos) abren con el panel a la vista.
+                self.thumbs = Thumbs::new();
+                self.panel = LayerPanel::new();
+                self.mpanel = MeasurePanel::new();
+                self.search_open = false;
+                self.query.clear();
+                self.annot_sel = None;
+                self.hover_annot = None;
+                // Documents with layers (CAD drawings) open with the layer panel visible.
                 self.panel.open = !self.layers.is_empty();
-                self.panel.reset_scroll();
-                self.mpanel.reset_scroll();
                 self.measure_edit = None;
                 self.viewer = Some(v);
                 self.error = None;
+                self.locked = None;
                 self.offer_recovery(&path);
             }
             Err(visor_core::motor::Error::Password) => {
@@ -417,6 +763,7 @@ impl App {
             }
             Err(e) => self.error = Some(format!("No se pudo abrir {}: {e}", path.display())),
         }
+        self.update_title();
         self.redraw();
     }
 
@@ -485,6 +832,14 @@ impl App {
         self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(1.0)
     }
 
+    fn tab_bar_height(&self) -> u32 {
+        if !self.tabs.is_empty() {
+            TabBar::height(self.scale())
+        } else {
+            0
+        }
+    }
+
     fn zones(&self) -> Zones {
         let (w, h) = self
             .window
@@ -492,7 +847,7 @@ impl App {
             .map(|w| (w.inner_size().width.max(1), w.inner_size().height.max(1)))
             .unwrap_or((1, 1));
         let scale = self.scale();
-        let top = Toolbar::height(scale).min(h - 1);
+        let top = (self.tab_bar_height() + Toolbar::height(scale)).min(h - 1);
         let left = if self.viewer.is_some() {
             self.thumbs.width(scale).min(w / 3)
         } else {
@@ -954,6 +1309,9 @@ impl App {
             return;
         }
         let pp: Vec<Pt> = pts.iter().filter_map(|&(x, y)| v.page_point_on(page, x, y)).collect();
+        let draw_rgb = self.annot_style.draw_swatch().stroke;
+        let draw_w = self.annot_style.draw_width_pt();
+        let cover_rgb = self.annot_style.cover_rgb().1;
         let r = match place {
             Place::Cover if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
@@ -961,16 +1319,16 @@ impl App {
                     *self.status.lk() = Some("Arrastra para dibujar el rectángulo (Esc para terminar)".into());
                     return;
                 }
-                v.add_cover(page, pp[0], pp[pp.len() - 1])
+                v.add_cover_color(page, pp[0], pp[pp.len() - 1], cover_rgb)
             }
-            Place::Pen if pp.len() >= 2 => v.add_drawing(page, &pp),
+            Place::Pen if pp.len() >= 2 => v.add_drawing_styled(page, &pp, draw_rgb, draw_w),
             Place::Shape(kind) if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
                 if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
                     *self.status.lk() = Some("Arrastra para dibujar la forma (Esc para terminar)".into());
                     return;
                 }
-                v.add_shape(page, kind, pp[0], pp[pp.len() - 1])
+                v.add_shape_styled(page, kind, pp[0], pp[pp.len() - 1], draw_rgb, draw_w)
             }
             _ => return,
         };
@@ -1221,11 +1579,8 @@ impl App {
     fn tool(&mut self, t: Tool) {
         match t {
             Tool::Thumbs => self.thumbs.open = !self.thumbs.open,
-            Tool::Open => {
-                if let Some(p) = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).pick_file() {
-                    self.open(p);
-                }
-            }
+            Tool::Open => self.open_files_dialog(),
+            Tool::Reload => self.reload_current(false),
             Tool::Save => self.save(),
             Tool::Undo => {
                 if let Some(v) = &mut self.viewer {
@@ -1629,15 +1984,13 @@ impl App {
             .map(|w| w.scale_factor())
             .unwrap_or(1.0);
         match key.as_ref() {
+            Key::Named(NamedKey::Tab) if ctrl => {
+                self.switch_tab_delta(if self.mods.shift_key() { -1 } else { 1 });
+            }
+            Key::Named(NamedKey::F5) => self.reload_current(false),
             Key::Character(c) if ctrl => match c {
-                "o" | "O" => {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("PDF", &["pdf"])
-                        .pick_file()
-                    {
-                        self.open(p);
-                    }
-                }
+                "o" | "O" | "t" | "T" => self.open_files_dialog(),
+                "r" | "R" => self.reload_current(false),
                 "+" | "=" => self.zoom_center(1.25),
                 "-" => self.zoom_center(0.8),
                 "0" => self.viewer.as_mut().map(|v| v.fit_page()).unwrap_or(()),
@@ -1686,7 +2039,18 @@ impl App {
                     *self.status.lk() =
                         Some("Todo seleccionado: Ctrl+C para copiar".into());
                 }
-                "q" | "w" => el.exit(),
+                "w" | "W" => {
+                    if !self.tabs.is_empty() {
+                        self.close_tab(self.active_tab);
+                    } else {
+                        el.exit();
+                    }
+                }
+                "q" | "Q" => {
+                    if self.confirm_discard_all() {
+                        el.exit();
+                    }
+                }
                 _ => {}
             },
             Key::Character(c) if c == "l" || c == "L" => self.toggle_panel(),
@@ -1755,6 +2119,16 @@ impl App {
     /// Ejecuta una acción de la barra flotante.
     fn sel_action(&mut self, a: SelAction) {
         match a {
+            SelAction::SetColor(idx) => {
+                self.annot_style.markup_color = idx;
+                self.redraw();
+                return;
+            }
+            SelAction::SetWidth(wi) => {
+                self.annot_style.markup_width = wi;
+                self.redraw();
+                return;
+            }
             SelAction::Comment => {
                 self.comment_selected_annot();
                 self.redraw();
@@ -1772,16 +2146,19 @@ impl App {
             }
             _ => {}
         }
+        let style = self.annot_style;
         let Some(v) = self.viewer.as_mut() else { return };
         match a {
-            SelAction::Comment | SelAction::Delete => {}
+            SelAction::Comment | SelAction::Delete | SelAction::SetColor(_) | SelAction::SetWidth(_) => {}
             SelAction::Underline | SelAction::StrikeOut => {
                 let (kind, done) = if a == SelAction::Underline {
                     (Markup::Underline, "Subrayado")
                 } else {
                     (Markup::StrikeOut, "Tachado")
                 };
-                let msg = match v.markup_selection(kind) {
+                let rgb = style.markup_swatch().stroke;
+                let wscale = style.markup_width_scale();
+                let msg = match v.markup_selection_styled(kind, rgb, wscale) {
                     Ok(()) => format!("{done}. Ctrl+Z deshace, Ctrl+S guarda"),
                     Err(e) => format!("No se pudo marcar: {e}"),
                 };
@@ -1805,7 +2182,8 @@ impl App {
                 }
             }
             SelAction::Highlight => {
-                let msg = match v.highlight_selection() {
+                let rgb = style.markup_swatch().highlight;
+                let msg = match v.markup_selection_styled(Markup::Highlight, rgb, 1.0) {
                     Ok(()) => "Resaltado. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
                     Err(e) => format!("No se pudo resaltar: {e}"),
                 };
@@ -1824,14 +2202,19 @@ impl App {
             *self.status.lk() = Some("No hay cambios que guardar".into());
             return;
         }
-        let msg = match v.save_to(&path) {
+        let saved = v.save_to(&path);
+        let msg = match saved {
             Ok(()) => {
                 if let Some(dir) = recovery_dir() {
                     visor_core::guardar::borrar_recuperacion(&dir, &path);
                 }
-                match v.last_backup() {
-                    Some(_) => format!("Guardado en {} (copia de seguridad del anterior en la carpeta de copias)", path.display()),
-                    None => format!("Guardado en {}", path.display()),
+                let backup = v.last_backup().is_some();
+                self.disk_stamp = file_stamp(&path);
+                self.watch_dirty_notified = false;
+                if backup {
+                    format!("Guardado en {} (copia de seguridad del anterior en la carpeta de copias)", path.display())
+                } else {
+                    format!("Guardado en {}", path.display())
                 }
             }
             Err(e) => format!("No se pudo guardar: {e}"),
@@ -1918,6 +2301,8 @@ impl App {
                 }
                 registro::documento(Some(&out));
                 self.path = Some(out.clone());
+                self.disk_stamp = file_stamp(&out);
+                self.watch_dirty_notified = false;
                 format!("Guardado como {}", out.display())
             }
             Err(e) => format!("No se pudo guardar: {e}"),
@@ -2197,7 +2582,8 @@ impl ApplicationHandler<Wake> for App {
         let surface = Surface::new(&context, window.clone()).expect("softbuffer: superficie");
         self.window = Some(window);
         self.surface = Some(surface);
-        if let Some(p) = self.pending_open.take() {
+        let initial = std::mem::take(&mut self.pending_open);
+        for p in initial {
             self.open(p);
         }
         self.update_title();
@@ -2206,12 +2592,23 @@ impl ApplicationHandler<Wake> for App {
     fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
         self.wake_pending.store(false, Ordering::Release);
         self.autosave_tick();
+        let _ = self.check_file_watch();
         self.redraw();
     }
 
-    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+    fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
-            self.redraw();
+            let now = std::time::Instant::now();
+            let watched = self.check_file_watch();
+            let render_due = self.render_wake_due.is_some_and(|t| now >= t);
+            if render_due {
+                self.render_wake_due = None;
+            }
+            if watched || render_due {
+                self.redraw();
+            } else if self.viewer.is_some() {
+                el.set_control_flow(ControlFlow::WaitUntil(now + std::time::Duration::from_millis(750)));
+            }
         }
     }
 
@@ -2241,7 +2638,7 @@ impl App {
     fn window_event_inner(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                if self.confirm_discard() {
+                if self.confirm_discard_all() {
                     el.exit();
                 }
             }
@@ -2295,7 +2692,16 @@ impl App {
                         v.render(view_px, vw as u32, vh as u32)
                     }
                     None => {
-                        view_px.fill(0x3B3E43);
+                        if let Some(t) = self.ui_text.as_mut() {
+                            let mut cv = Canvas {
+                                px: view_px,
+                                w: vw,
+                                h: vh,
+                            };
+                            draw_welcome(&mut cv, t, scale);
+                        } else {
+                            view_px.fill(0x20232B);
+                        }
                         None
                     }
                 };
@@ -2319,6 +2725,7 @@ impl App {
                     self.cursor_field = false;
                 }
                 self.action_bar = None;
+                self.style_bar = None;
                 self.editor_box = None;
                 self.top_bar = None;
                 self.badge_rect = None;
@@ -2591,18 +2998,21 @@ impl App {
                             self.last_badge = Some(r);
                         }
                     }
-                    // Trazo o forma que se está dibujando.
+                    // Live stroke or shape preview using the active annotation style.
                     if let (Some((_, pts)), Some(v), Some(place)) = (&self.drawing, self.viewer.as_ref(), self.place) {
-                        let w = (DRAW_WIDTH * v.zoom()) as f32;
+                        let draw_pt = self.annot_style.draw_width_pt();
+                        let draw_col = self.annot_style.draw_swatch().hex;
+                        let cover_col = self.annot_style.cover_rgb().0;
+                        let w = (draw_pt * v.zoom()) as f32;
                         let f: Vec<(f32, f32)> = pts.iter().map(|&(x, y)| (x as f32, y as f32)).collect();
                         match place {
                             Place::Cover if f.len() >= 2 => {
                                 let (a, b) = (f[0], f[f.len() - 1]);
                                 let (x0, y0, x1, y1) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
-                                cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, 0xFFFFFF);
+                                cv.fill(x0 as i32, y0 as i32, x1 as i32, y1 as i32, cover_col);
                                 draw_annot_frame(&mut cv, (x0 as f64, y0 as f64, x1 as f64, y1 as f64), false, scale);
                             }
-                            Place::Pen => draw_stroke(&mut cv, &f, w, DRAW_PREVIEW),
+                            Place::Pen => draw_stroke(&mut cv, &f, w, draw_col),
                             Place::Shape(kind) if f.len() >= 2 => {
                                 let (a, b) = (f[0], f[f.len() - 1]);
                                 match kind {
@@ -2610,7 +3020,7 @@ impl App {
                                         &mut cv,
                                         &[(a.0, a.1), (b.0, a.1), (b.0, b.1), (a.0, b.1), (a.0, a.1)],
                                         w,
-                                        DRAW_PREVIEW,
+                                        draw_col,
                                     ),
                                     Shape::Ellipse => {
                                         let (cx, cy) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
@@ -2621,21 +3031,21 @@ impl App {
                                                 (cx + rx * t.cos(), cy + ry * t.sin())
                                             })
                                             .collect();
-                                        draw_stroke(&mut cv, &e, w, DRAW_PREVIEW);
+                                        draw_stroke(&mut cv, &e, w, draw_col);
                                     }
                                     Shape::Line | Shape::Arrow => {
-                                        draw_stroke(&mut cv, &[a, b], w, DRAW_PREVIEW);
+                                        draw_stroke(&mut cv, &[a, b], w, draw_col);
                                         if kind == Shape::Arrow {
                                             let [h1, h2] = visor_core::motor::annot::arrow_head(
                                                 (a.0 as f64, a.1 as f64),
                                                 (b.0 as f64, b.1 as f64),
-                                                DRAW_WIDTH * v.zoom(),
+                                                draw_pt * v.zoom(),
                                             );
                                             draw_stroke(
                                                 &mut cv,
                                                 &[(h1.0 as f32, h1.1 as f32), b, (h2.0 as f32, h2.1 as f32)],
                                                 w,
-                                                DRAW_PREVIEW,
+                                                draw_col,
                                             );
                                         }
                                     }
@@ -2643,6 +3053,20 @@ impl App {
                             }
                             _ => {}
                         }
+                    }
+                    // Floating annotation style bar when Pen, Shape, or Cover is active.
+                    if matches!(self.place, Some(Place::Pen | Place::Shape(_) | Place::Cover))
+                        && self.top_bar.is_none()
+                        && self.text_input.is_none()
+                        && self.viewer.is_some()
+                    {
+                        self.style_bar = Some(draw_style_bar(
+                            &mut cv,
+                            self.annot_style,
+                            self.place == Some(Place::Cover),
+                            local,
+                            scale,
+                        ));
                     }
                     // Firma siguiendo al ratón antes de colocarla.
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
@@ -2746,7 +3170,7 @@ impl App {
                     // Barra flotante sobre la selección (al soltar el ratón).
                     if self.editing.is_none() && !self.drag_select {
                         if let (Some(sb), Some(t)) = (sel_box, self.ui_text.as_mut()) {
-                            let bar = ActionBar::layout(t, sb, (vw as i32, vh as i32), scale);
+                            let bar = ActionBar::layout_styled(t, sb, (vw as i32, vh as i32), self.annot_style, scale);
                             bar.draw(&mut cv, t, local, scale);
                             self.action_bar = Some(bar);
                         }
@@ -2902,7 +3326,36 @@ impl App {
                         h: fh,
                     };
                     let m = Some((self.mouse.x, self.mouse.y));
-                    self.toolbar = Some(draw_toolbar(&mut cv, t, &st, m, scale));
+                    let tab_h = if !self.tabs.is_empty() { TabBar::height(scale) as i32 } else { 0 };
+                    if tab_h > 0 {
+                        let tab_items: Vec<TabItem<'_>> = self
+                            .tabs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, slot)| {
+                                if i == self.active_tab {
+                                    let (title, dirty) = self
+                                        .viewer
+                                        .as_ref()
+                                        .map(|v| (v.title(), v.is_dirty()))
+                                        .unwrap_or(("", false));
+                                    TabItem { title, dirty, active: true }
+                                } else if let Some(tab) = slot.as_ref() {
+                                    TabItem {
+                                        title: tab.viewer.title(),
+                                        dirty: tab.viewer.is_dirty(),
+                                        active: false,
+                                    }
+                                } else {
+                                    TabItem { title: "", dirty: false, active: false }
+                                }
+                            })
+                            .collect();
+                        self.tab_bar = Some(draw_tab_bar(&mut cv, t, &tab_items, m, scale));
+                    } else {
+                        self.tab_bar = None;
+                    }
+                    self.toolbar = Some(draw_toolbar_at(&mut cv, t, &st, m, tab_h, scale));
                     if let Some(sm) = &self.settings_menu {
                         sm.draw(&mut cv, t, m, scale);
                     }
@@ -2918,7 +3371,18 @@ impl App {
                     }
                 }
                 let _ = buf.present();
-                el.set_control_flow(match wake {
+                self.render_wake_due = wake;
+                let watch_wake = self
+                    .viewer
+                    .is_some()
+                    .then(|| std::time::Instant::now() + std::time::Duration::from_millis(750));
+                let next_wake = match (wake, watch_wake) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                el.set_control_flow(match next_wake {
                     Some(t) => ControlFlow::WaitUntil(t),
                     None => ControlFlow::Wait,
                 });
@@ -3088,6 +3552,7 @@ impl App {
                 let z = self.zones();
                 // Barras y paneles que reaccionan al ratón: repintar.
                 if self.action_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || position.y < z.top as f64 + 40.0
                     || self.mouse.y < z.top as f64 + 40.0
@@ -3293,6 +3758,49 @@ impl App {
                     if let Some(m) = self.markup_click.take() {
                         if !self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
                             self.annot_sel = Some(m);
+                        }
+                    }
+                }
+                // Multi-PDF tab bar clicks (left click: select/close/new; middle click: close tab).
+                let tab_h = self.tab_bar_height() as f64;
+                if pressed && tab_h > 0.0 && self.mouse.y < tab_h {
+                    if button == MouseButton::Middle {
+                        if let Some(i) = self.tab_bar.as_ref().and_then(|tb| tb.tab_at(self.mouse.x, self.mouse.y)) {
+                            self.close_tab(i);
+                        }
+                        return;
+                    }
+                    if left_down {
+                        if let Some(hit) = self.tab_bar.as_ref().and_then(|tb| tb.hit(self.mouse.x, self.mouse.y)) {
+                            match hit {
+                                TabHit::Select(i) => self.activate_tab(i),
+                                TabHit::Close(i) => {
+                                    self.close_tab(i);
+                                }
+                                TabHit::NewTab => self.open_files_dialog(),
+                            }
+                        }
+                        return;
+                    }
+                }
+                // Floating drawing style bar (color swatches + stroke width pills).
+                if left_down && self.in_view() {
+                    if let Some(sb) = self.style_bar.as_ref() {
+                        if sb.contains(lx, ly) {
+                            if let Some(hit) = sb.hit(lx, ly) {
+                                match hit {
+                                    StyleHit::Color(i) => {
+                                        if self.place == Some(Place::Cover) {
+                                            self.annot_style.cover_color = i;
+                                        } else {
+                                            self.annot_style.draw_color = i;
+                                        }
+                                    }
+                                    StyleHit::Width(w) => self.annot_style.draw_width = w,
+                                }
+                                self.redraw();
+                            }
+                            return;
                         }
                     }
                 }
@@ -3622,7 +4130,17 @@ fn main() {
         window: None,
         surface: None,
         viewer: None,
-        pending_open: std::env::args_os().nth(1).map(PathBuf::from),
+        tabs: Vec::new(),
+        active_tab: 0,
+        tab_bar: None,
+        style_bar: None,
+        annot_style: AnnotStyle::default(),
+        active_password: String::new(),
+        disk_stamp: None,
+        watch_dirty_notified: false,
+        last_watch_check: std::time::Instant::now(),
+        render_wake_due: None,
+        pending_open: std::env::args_os().skip(1).map(PathBuf::from).collect(),
         mouse: PhysicalPosition::new(0.0, 0.0),
         dragging: false,
         mods: ModifiersState::empty(),

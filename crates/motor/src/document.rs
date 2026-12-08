@@ -227,12 +227,20 @@ impl Document {
         Self::open_with_password(path, b"")
     }
 
-    /// Abre un PDF protegido. Sirve la contraseña de usuario o la de propietario.
+    /// Opens a password-protected (or plain) PDF from disk.
+    /// Files up to 32 MB are read into memory so external tools (such as LaTeX
+    /// or Typst compilers) can overwrite the PDF on disk without Windows file
+    /// locks or POSIX mmap SIGBUS, while very large PDFs remain memory-mapped.
     pub fn open_with_password(path: impl AsRef<Path>, password: &[u8]) -> Result<Document> {
+        const IN_MEMORY_LIMIT: u64 = 32 * 1024 * 1024;
+        let path = path.as_ref();
+        let meta = std::fs::metadata(path)?;
+        if meta.len() <= IN_MEMORY_LIMIT {
+            let bytes = std::fs::read(path)?;
+            return Self::from_source(Source::Bytes(bytes), password);
+        }
         let file = File::open(path)?;
-        // SAFETY: el fichero se trata como solo lectura. Si otro programa lo
-        // modifica mientras está abierto, el contenido puede cambiar (igual que en
-        // cualquier visor que mapee ficheros); nunca escribimos en él.
+        // SAFETY: the file is treated as read-only for very large PDFs (> 32 MB).
         let map = unsafe { Mmap::map(&file)? };
         Self::from_source(Source::Mmap(map), password)
     }

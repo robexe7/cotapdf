@@ -345,8 +345,8 @@ jobs:
             sleep 0.3
 
             # Test 3: Add FreeText annotation, edit it inline via Enter, and save (Ctrl+S)
-            # Toolbar T (AddText) button center at x=593, y=22 relative to client area
-            xdotool mousemove --window "$WIN_ID" 593 22 click 1
+            # Toolbar sits below the 34px tab bar, so T (AddText) center is x=593, y=56
+            xdotool mousemove --window "$WIN_ID" 593 56 click 1
             sleep 0.3
             xdotool mousemove --window "$WIN_ID" 620 420 click 1
             sleep 0.3
@@ -368,11 +368,11 @@ jobs:
             sleep 0.8
             import -window root dist-linux/smoke_shots/03_annotated.png
 
-            # Test 4: Settings gear (top-right, x=1375, y=22) -> switch to Spanish (row 2)
-            xdotool mousemove --window "$WIN_ID" 1375 22 click 1
+            # Test 4: Settings gear (top-right, x=1375, y=56) -> switch to Spanish (row 2)
+            xdotool mousemove --window "$WIN_ID" 1375 56 click 1
             sleep 0.4
             import -window root dist-linux/smoke_shots/04_settings_menu.png
-            xdotool mousemove --window "$WIN_ID" 1320 96 click 1
+            xdotool mousemove --window "$WIN_ID" 1320 130 click 1
             sleep 0.5
             import -window root dist-linux/smoke_shots/05_spanish_ui.png
 

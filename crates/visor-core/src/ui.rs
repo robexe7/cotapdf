@@ -190,6 +190,70 @@ impl Canvas<'_> {
         self.rrect(x0 + 1.0, y0 + 1.0, x1 - 1.0, y1 - 1.0, (r - 1.0).max(0.0), fill);
     }
 
+    /// Antialiased hollow rounded rectangle outline of thickness `t`.
+    pub fn rrect_stroke(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, t: f32, c: u32) {
+        if x1 <= x0 || y1 <= y0 || t <= 0.0 {
+            return;
+        }
+        let r = r.max(0.0).min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+        let half_t = t * 0.5;
+        let ix0 = ((x0 - half_t - 1.0).floor() as i32).clamp(0, self.w as i32);
+        let iy0 = ((y0 - half_t - 1.0).floor() as i32).clamp(0, self.h as i32);
+        let ix1 = ((x1 + half_t + 1.0).ceil() as i32).clamp(0, self.w as i32);
+        let iy1 = ((y1 + half_t + 1.0).ceil() as i32).clamp(0, self.h as i32);
+        let cx = (x0 + x1) * 0.5;
+        let cy = (y0 + y1) * 0.5;
+        let hx = (x1 - x0) * 0.5 - r;
+        let hy = (y1 - y0) * 0.5 - r;
+        for y in iy0..iy1 {
+            let dy = (y as f32 + 0.5 - cy).abs() - hy;
+            let dy_pos = dy.max(0.0);
+            for x in ix0..ix1 {
+                let dx = (x as f32 + 0.5 - cx).abs() - hx;
+                let sd = dx.max(0.0).hypot(dy_pos) + dx.max(dy).min(0.0) - r;
+                let d = sd.abs() - half_t;
+                if d < 0.5 {
+                    let cov = ((0.5 - d).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+            }
+        }
+    }
+
+    /// Rounded rectangle whose top two corners are rounded and bottom edge is flat
+    /// (for modern browser-style tabs that merge cleanly into the toolbar below).
+    pub fn rrect_top(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: u32) {
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let r = r.max(0.0).min((x1 - x0) * 0.5).min(y1 - y0);
+        let ix0 = (x0.floor() as i32).clamp(0, self.w as i32);
+        let iy0 = (y0.floor() as i32).clamp(0, self.h as i32);
+        let ix1 = (x1.ceil() as i32).clamp(0, self.w as i32);
+        let iy1 = (y1.ceil() as i32).clamp(0, self.h as i32);
+        let split = (y0 + r).ceil() as i32;
+        if split < iy1 {
+            self.fill(ix0, split.max(iy0), ix1, iy1, c);
+        }
+        let cx = (x0 + x1) * 0.5;
+        let hx = (x1 - x0) * 0.5 - r;
+        let top_cy = y0 + r;
+        for y in iy0..split.min(iy1) {
+            let py = y as f32 + 0.5;
+            let dy = (top_cy - py).max(0.0);
+            for x in ix0..ix1 {
+                let dx = ((x as f32 + 0.5) - cx).abs() - hx;
+                let d = dx.max(0.0).hypot(dy) + dx.max(-dy).min(0.0) - r;
+                if d <= -0.5 {
+                    self.px[y as usize * self.w + x as usize] = c;
+                } else if d < 0.5 {
+                    let cov = ((0.5 - d) * 255.0).round() as u8;
+                    self.blend(x, y, cov, c);
+                }
+            }
+        }
+    }
+
     /// Círculo relleno con antialiasing.
     pub fn circle(&mut self, cx: f32, cy: f32, r: f32, c: u32) {
         if r <= 0.0 {
@@ -348,15 +412,15 @@ impl Text {
 // Panel de capas
 // ----------------------------------------------------------------------
 
-const BG: u32 = 0x24262B;
-const EDGE: u32 = 0x343740;
-const BORDER: u32 = 0x3C404A;
-const HOVER: u32 = 0x31343C;
-const TEXT: u32 = 0xECEEF2;
-const DIM: u32 = 0x8E939E;
+const BG: u32 = 0x1F222A;
+const EDGE: u32 = 0x2E3340;
+const BORDER: u32 = 0x363C4B;
+const HOVER: u32 = 0x2B303C;
+const TEXT: u32 = 0xEDF0F5;
+const DIM: u32 = 0x8F96A6;
 const ACCENT: u32 = 0x4C8BF5;
-const BUTTON: u32 = 0x2E3138;
-const SURFACE_DARK: u32 = 0x181A1F;
+const BUTTON: u32 = 0x282C36;
+const SURFACE_DARK: u32 = 0x15181F;
 
 /// Qué hacer tras un clic en el panel.
 pub enum PanelAction {
@@ -776,7 +840,99 @@ pub fn draw_input_bar_at(
 // Barra flotante sobre la selección y edición en el sitio
 // ----------------------------------------------------------------------
 
-/// Acciones de la barra que aparece al seleccionar texto.
+/// Curated annotation color entry: UI swatch hex, Multiply-safe highlight RGB,
+/// and vivid stroke RGB (used for underline, strikeout, pen, and shapes).
+#[derive(Clone, Copy, Debug)]
+pub struct SwatchColor {
+    pub hex: u32,
+    pub highlight: [f32; 3],
+    pub stroke: [f32; 3],
+}
+
+/// 7-color palette for text markups and drawing annotations.
+pub const ANNOT_PALETTE: [SwatchColor; 7] = [
+    // Yellow (classic highlighter + amber stroke)
+    SwatchColor { hex: 0xFCD34D, highlight: [1.0, 0.87, 0.25], stroke: [0.85, 0.56, 0.04] },
+    // Emerald green
+    SwatchColor { hex: 0x4ADE80, highlight: [0.55, 0.94, 0.65], stroke: [0.10, 0.62, 0.30] },
+    // Sky blue
+    SwatchColor { hex: 0x60A5FA, highlight: [0.60, 0.82, 1.0], stroke: [0.15, 0.44, 0.90] },
+    // Rose pink
+    SwatchColor { hex: 0xF472B6, highlight: [1.0, 0.68, 0.84], stroke: [0.84, 0.19, 0.52] },
+    // Warm orange
+    SwatchColor { hex: 0xFB923C, highlight: [1.0, 0.74, 0.47], stroke: [0.88, 0.40, 0.06] },
+    // Vivid red
+    SwatchColor { hex: 0xF87171, highlight: [1.0, 0.62, 0.62], stroke: [0.84, 0.14, 0.14] },
+    // Charcoal ink
+    SwatchColor { hex: 0x374151, highlight: [0.76, 0.79, 0.84], stroke: [0.12, 0.15, 0.20] },
+];
+
+/// 4-color palette for whiteout / cover rectangles.
+pub const COVER_PALETTE: [(u32, [f32; 3]); 4] = [
+    (0xFFFFFF, [1.0, 1.0, 1.0]),
+    (0xFDF6E3, [0.99, 0.96, 0.89]),
+    (0xE5E7EB, [0.90, 0.91, 0.92]),
+    (0x111827, [0.07, 0.09, 0.15]),
+];
+
+/// Active annotation style (color + line thickness preset) for desktop markup and drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnnotStyle {
+    /// Color index in `ANNOT_PALETTE` for text markups (default 0 = Yellow).
+    pub markup_color: usize,
+    /// Width preset index (`0 = S`, `1 = M`, `2 = L`) for underline / strikeout.
+    pub markup_width: usize,
+    /// Color index in `ANNOT_PALETTE` for pen & shapes (default 5 = Red).
+    pub draw_color: usize,
+    /// Width preset index (`0 = S`, `1 = M`, `2 = L`) for pen & shapes.
+    pub draw_width: usize,
+    /// Color index in `COVER_PALETTE` for cover boxes (default 0 = White).
+    pub cover_color: usize,
+}
+
+impl Default for AnnotStyle {
+    fn default() -> Self {
+        Self {
+            markup_color: 0,
+            markup_width: 1,
+            draw_color: 5,
+            draw_width: 1,
+            cover_color: 0,
+        }
+    }
+}
+
+impl AnnotStyle {
+    pub fn markup_swatch(self) -> SwatchColor {
+        ANNOT_PALETTE[self.markup_color.min(ANNOT_PALETTE.len() - 1)]
+    }
+
+    pub fn markup_width_scale(self) -> f64 {
+        match self.markup_width {
+            0 => 0.7,
+            1 => 1.05,
+            _ => 1.75,
+        }
+    }
+
+    pub fn draw_swatch(self) -> SwatchColor {
+        ANNOT_PALETTE[self.draw_color.min(ANNOT_PALETTE.len() - 1)]
+    }
+
+    pub fn draw_width_pt(self) -> f64 {
+        match self.draw_width {
+            0 => 1.1,
+            1 => 2.0,
+            _ => 3.8,
+        }
+    }
+
+    pub fn cover_rgb(self) -> (u32, [f32; 3]) {
+        COVER_PALETTE[self.cover_color.min(COVER_PALETTE.len() - 1)]
+    }
+}
+
+/// Actions in the floating bar shown over text or annotation selections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelAction {
     Copy,
@@ -785,6 +941,10 @@ pub enum SelAction {
     Highlight,
     Underline,
     StrikeOut,
+    /// Select markup color index from `ANNOT_PALETTE`.
+    SetColor(usize),
+    /// Select markup width preset (`0 = S`, `1 = M`, `2 = L`).
+    SetWidth(usize),
     /// Sobre una anotación seleccionada: escribir su comentario.
     Comment,
     /// Sobre una anotación seleccionada: borrarla.
@@ -824,20 +984,91 @@ pub fn freetext_actions() -> [(SelAction, &'static str); 2] {
 
 pub type IRect = (i32, i32, i32, i32);
 
-/// Barra flotante ya colocada en pantalla.
+/// Floating action bar positioned on screen, optionally with a second row of
+/// color swatches and line-width selectors for text markup customization.
 pub struct ActionBar {
     pub rect: IRect,
     buttons: Vec<(SelAction, &'static str, IRect)>,
+    style: Option<AnnotStyle>,
+    style_items: Vec<(SelAction, IRect)>,
+    divider_y: Option<i32>,
 }
 
 impl ActionBar {
     /// Places the action bar above the selection (or below if it doesn't fit).
     pub fn layout(text: &Text, sel: (f64, f64, f64, f64), area: (i32, i32), scale: f32) -> ActionBar {
-        let items = text_actions();
-        Self::layout_items(text, &items, sel, area, scale)
+        Self::layout_styled(text, sel, area, AnnotStyle::default(), scale)
     }
 
-    /// Igual, con los botones que se quieran.
+    /// Places the text selection action bar with an integrated color + width
+    /// customization row underneath the main actions.
+    pub fn layout_styled(
+        text: &Text,
+        sel: (f64, f64, f64, f64),
+        area: (i32, i32),
+        style: AnnotStyle,
+        scale: f32,
+    ) -> ActionBar {
+        let items = text_actions();
+        let size = 13.0 * scale;
+        let pad = (11.0 * scale) as i32;
+        let row1_h = (34.0 * scale) as i32;
+        let row2_h = (30.0 * scale) as i32;
+        let h = row1_h + row2_h;
+        let widths: Vec<i32> = items
+            .iter()
+            .map(|(a, l)| {
+                let extra = if matches!(a, SelAction::Highlight | SelAction::Underline | SelAction::StrikeOut) {
+                    (16.0 * scale) as i32
+                } else {
+                    0
+                };
+                text.width(l, size) as i32 + 2 * pad + extra
+            })
+            .collect();
+        let inner = (5.0 * scale) as i32;
+        let dot_step = (24.0 * scale) as i32;
+        let width_btn_w = (28.0 * scale) as i32;
+        let sep_w = (14.0 * scale) as i32;
+        let style_w = ANNOT_PALETTE.len() as i32 * dot_step + sep_w + 3 * width_btn_w + inner * 2;
+        let row1_w: i32 = widths.iter().sum::<i32>() + inner * 2;
+        let w = row1_w.max(style_w);
+        let gap = (8.0 * scale) as i32;
+        let cx = ((sel.0 + sel.2) / 2.0) as i32;
+        let x0 = (cx - w / 2).clamp(4, (area.0 - w - 4).max(4));
+        let mut y0 = sel.1 as i32 - h - gap;
+        if y0 < 4 {
+            y0 = (sel.3 as i32 + gap).min(area.1 - h - 4);
+        }
+        let mut buttons = Vec::new();
+        let mut x = x0 + (w - row1_w) / 2 + inner;
+        for ((a, l), bw) in items.iter().zip(&widths) {
+            buttons.push((*a, *l, (x, y0 + (4.0 * scale) as i32, x + bw, y0 + row1_h - (3.0 * scale) as i32)));
+            x += bw;
+        }
+        let mut style_items = Vec::new();
+        let sy0 = y0 + row1_h + (2.0 * scale) as i32;
+        let sy1 = y0 + h - (3.0 * scale) as i32;
+        let mut sx = x0 + (w - style_w) / 2 + inner;
+        for i in 0..ANNOT_PALETTE.len() {
+            style_items.push((SelAction::SetColor(i), (sx, sy0, sx + dot_step, sy1)));
+            sx += dot_step;
+        }
+        sx += sep_w;
+        for wi in 0..3 {
+            style_items.push((SelAction::SetWidth(wi), (sx, sy0, sx + width_btn_w, sy1)));
+            sx += width_btn_w;
+        }
+        ActionBar {
+            rect: (x0, y0, x0 + w, y0 + h),
+            buttons,
+            style: Some(style),
+            style_items,
+            divider_y: Some(y0 + row1_h),
+        }
+    }
+
+    /// Single-row floating action bar with custom items (e.g. annotation selection).
     pub fn layout_items(
         text: &Text,
         items: &[(SelAction, &'static str)],
@@ -851,7 +1082,7 @@ impl ActionBar {
         let widths: Vec<i32> = items
             .iter()
             .map(|(a, l)| {
-                let extra = if swatch(*a).is_some() {
+                let extra = if swatch(*a, None).is_some() {
                     (16.0 * scale) as i32
                 } else {
                     0
@@ -877,15 +1108,25 @@ impl ActionBar {
         ActionBar {
             rect: (x0, y0, x0 + w, y0 + h),
             buttons,
+            style: None,
+            style_items: Vec::new(),
+            divider_y: None,
         }
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Option<SelAction> {
         let (x, y) = (x as i32, y as i32);
-        self.buttons
+        if let Some((a, _, _)) = self
+            .buttons
             .iter()
             .find(|(_, _, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
-            .map(|(a, _, _)| *a)
+        {
+            return Some(*a);
+        }
+        self.style_items
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(a, _)| *a)
     }
 
     pub fn contains(&self, x: f64, y: f64) -> bool {
@@ -895,21 +1136,25 @@ impl ActionBar {
 
     pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
         let (x0, y0, x1, y1) = self.rect;
-        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 7.0 * scale, BG, BORDER);
-        let size = 13.0 * scale;
+        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 9.0 * scale, BG, BORDER);
+        let size = 12.5 * scale;
+        let hit = mouse.and_then(|(mx, my)| self.hit(mx, my));
         for (a, label, r) in &self.buttons {
-            let over = mouse.is_some_and(|(mx, my)| self.hit(mx, my) == Some(*a));
+            let over = hit == Some(*a);
             if over {
-                cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 5.0 * scale, HOVER);
+                cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 6.0 * scale, HOVER);
             }
-            let mut tx = r.0 as f32 + 12.0 * scale;
-            if let Some(col) = swatch(*a) {
-                // Muestra: cuadro del resaltado o línea del subrayado/tachado.
+            let mut tx = r.0 as f32 + 11.0 * scale;
+            if let Some(col) = swatch(*a, self.style) {
                 let s = (10.0 * scale) as i32;
                 let yy = (r.1 + r.3) / 2 - s / 2;
-                let lt = (2.0 * scale).max(1.0) as i32;
+                let lt = match self.style.map(|st| st.markup_width).unwrap_or(1) {
+                    0 => (1.5 * scale).max(1.0) as i32,
+                    1 => (2.3 * scale).max(2.0) as i32,
+                    _ => (3.5 * scale).max(3.0) as i32,
+                };
                 match a {
-                    SelAction::Highlight => cv.fill(tx as i32, yy, tx as i32 + s, yy + s, col),
+                    SelAction::Highlight => cv.rrect(tx, yy as f32, tx + s as f32, (yy + s) as f32, 2.5 * scale, col),
                     SelAction::Underline => cv.fill(tx as i32, yy + s - lt, tx as i32 + s, yy + s, col),
                     _ => cv.fill(tx as i32, yy + s / 2 - lt / 2, tx as i32 + s, yy + s / 2 - lt / 2 + lt, col),
                 }
@@ -918,17 +1163,220 @@ impl ActionBar {
             let base = (r.1 + r.3) as f32 / 2.0 + size * 0.36;
             text.draw(cv, tx, base, label, size, TEXT);
         }
+        if let (Some(dy), Some(style)) = (self.divider_y, self.style) {
+            cv.fill(x0 + (8.0 * scale) as i32, dy, x1 - (8.0 * scale) as i32, dy + 1, EDGE);
+            // Draw vertical separator between color dots and width pills.
+            if let (Some((_, last_col)), Some((_, first_w))) = (
+                self.style_items.get(ANNOT_PALETTE.len() - 1),
+                self.style_items.get(ANNOT_PALETTE.len()),
+            ) {
+                let sx = (last_col.2 + first_w.0) / 2;
+                cv.fill(sx, last_col.1 + (4.0 * scale) as i32, sx + 1, last_col.3 - (4.0 * scale) as i32, EDGE);
+            }
+            for &(act, r) in &self.style_items {
+                let over = hit == Some(act);
+                let cx = (r.0 + r.2) as f32 * 0.5;
+                let cy = (r.1 + r.3) as f32 * 0.5;
+                match act {
+                    SelAction::SetColor(idx) => {
+                        let active = style.markup_color == idx;
+                        let hex = ANNOT_PALETTE[idx].hex;
+                        if active {
+                            cv.circle(cx, cy, 8.2 * scale, 0xFFFFFF);
+                            cv.circle(cx, cy, 6.7 * scale, BG);
+                        } else if over {
+                            cv.circle(cx, cy, 8.0 * scale, BORDER);
+                        } else if hex == 0x374151 {
+                            cv.circle(cx, cy, 6.7 * scale, 0x6B7280);
+                        }
+                        cv.circle(cx, cy, if active { 5.4 * scale } else { 5.8 * scale }, hex);
+                    }
+                    SelAction::SetWidth(wi) => {
+                        let active = style.markup_width == wi;
+                        if active {
+                            cv.rrect_framed(
+                                r.0 as f32 + 1.0,
+                                r.1 as f32 + 2.0 * scale,
+                                r.2 as f32 - 1.0,
+                                r.3 as f32 - 2.0 * scale,
+                                5.0 * scale,
+                                ACTIVE_BG,
+                                ACTIVE_BORDER,
+                            );
+                        } else if over {
+                            cv.rrect(
+                                r.0 as f32 + 1.0,
+                                r.1 as f32 + 2.0 * scale,
+                                r.2 as f32 - 1.0,
+                                r.3 as f32 - 2.0 * scale,
+                                5.0 * scale,
+                                HOVER,
+                            );
+                        }
+                        let bar_h = match wi {
+                            0 => (1.4 * scale).max(1.0),
+                            1 => (2.6 * scale).max(2.0),
+                            _ => (4.2 * scale).max(3.0),
+                        };
+                        let col = if active { ACTIVE_ICON } else { TEXT };
+                        cv.rrect(
+                            cx - 7.0 * scale,
+                            cy - bar_h * 0.5,
+                            cx + 7.0 * scale,
+                            cy + bar_h * 0.5,
+                            bar_h * 0.5,
+                            col,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
-/// Color de muestra de los botones que marcan texto.
-fn swatch(a: SelAction) -> Option<u32> {
+/// Color swatch shown inside text-markup buttons of `ActionBar`.
+fn swatch(a: SelAction, style: Option<AnnotStyle>) -> Option<u32> {
+    if let Some(st) = style {
+        let hex = st.markup_swatch().hex;
+        return match a {
+            SelAction::Highlight | SelAction::Underline | SelAction::StrikeOut => Some(hex),
+            _ => None,
+        };
+    }
     match a {
-        SelAction::Highlight => Some(0xFFD400),
-        SelAction::Underline => Some(0x3D7BFF),
-        SelAction::StrikeOut => Some(0xFF4A4A),
+        SelAction::Highlight => Some(0xFCD34D),
+        SelAction::Underline => Some(0x60A5FA),
+        SelAction::StrikeOut => Some(0xF87171),
         _ => None,
     }
+}
+
+/// Hit result for the floating drawing style bar (shown when Pen, Rect, Ellipse,
+/// Arrow, or Cover is active).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleHit {
+    Color(usize),
+    Width(usize),
+}
+
+/// Floating contextual pill for choosing drawing color and stroke thickness.
+pub struct StyleBar {
+    pub rect: IRect,
+    items: Vec<(StyleHit, IRect)>,
+}
+
+impl StyleBar {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<StyleHit> {
+        let (x, y) = (x as i32, y as i32);
+        self.items
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(h, _)| *h)
+    }
+}
+
+/// Draws a sleek floating style pill centered at the top of the document canvas
+/// for selecting annotation color and stroke width (`cover_mode = true` shows
+/// cover/whiteout fill colors without stroke width buttons).
+pub fn draw_style_bar(
+    cv: &mut Canvas,
+    style: AnnotStyle,
+    cover_mode: bool,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> StyleBar {
+    let colors: Vec<u32> = if cover_mode {
+        COVER_PALETTE.iter().map(|(h, _)| *h).collect()
+    } else {
+        ANNOT_PALETTE.iter().map(|c| c.hex).collect()
+    };
+    let active_color = if cover_mode { style.cover_color } else { style.draw_color };
+    let pad = (8.0 * scale) as i32;
+    let dot_step = (26.0 * scale) as i32;
+    let sep_w = if cover_mode { 0 } else { (14.0 * scale) as i32 };
+    let wbtn = if cover_mode { 0 } else { (28.0 * scale) as i32 };
+    let h = (36.0 * scale) as i32;
+    let w = pad * 2 + colors.len() as i32 * dot_step + sep_w + 3 * wbtn;
+    let x0 = ((cv.w as i32 - w) / 2).max(8);
+    let y0 = (10.0 * scale) as i32;
+    let rect = (x0, y0, x0 + w, y0 + h);
+
+    cv.rrect_framed(x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32, 10.0 * scale, SURFACE_DARK, BORDER);
+
+    let mut items = Vec::new();
+    let mut x = x0 + pad;
+    let cy = y0 as f32 + h as f32 * 0.5;
+    for (i, &hex) in colors.iter().enumerate() {
+        let r = (x, y0 + (4.0 * scale) as i32, x + dot_step, y0 + h - (4.0 * scale) as i32);
+        let over = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+        });
+        let cx = (r.0 + r.2) as f32 * 0.5;
+        let active = active_color == i;
+        if active {
+            cv.circle(cx, cy, 8.8 * scale, ACCENT);
+            cv.circle(cx, cy, 7.2 * scale, SURFACE_DARK);
+        } else if over {
+            cv.circle(cx, cy, 8.4 * scale, BORDER);
+        } else if hex == 0x374151 || hex == 0x111827 {
+            cv.circle(cx, cy, 7.1 * scale, 0x6B7280);
+        }
+        cv.circle(cx, cy, if active { 5.8 * scale } else { 6.2 * scale }, hex);
+        items.push((StyleHit::Color(i), r));
+        x += dot_step;
+    }
+
+    if !cover_mode {
+        let sx = x + sep_w / 2;
+        cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
+        x += sep_w;
+        for wi in 0..3 {
+            let r = (x, y0 + (4.0 * scale) as i32, x + wbtn, y0 + h - (4.0 * scale) as i32);
+            let over = mouse.is_some_and(|(mx, my)| {
+                let (mx, my) = (mx as i32, my as i32);
+                mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+            });
+            let active = style.draw_width == wi;
+            if active {
+                cv.rrect_framed(
+                    r.0 as f32 + 1.0,
+                    r.1 as f32 + 1.0,
+                    r.2 as f32 - 1.0,
+                    r.3 as f32 - 1.0,
+                    6.0 * scale,
+                    ACTIVE_BG,
+                    ACTIVE_BORDER,
+                );
+            } else if over {
+                cv.rrect(
+                    r.0 as f32 + 1.0,
+                    r.1 as f32 + 1.0,
+                    r.2 as f32 - 1.0,
+                    r.3 as f32 - 1.0,
+                    6.0 * scale,
+                    HOVER,
+                );
+            }
+            let cx = (r.0 + r.2) as f32 * 0.5;
+            let dot_r = match wi {
+                0 => 2.2 * scale,
+                1 => 3.6 * scale,
+                _ => 5.2 * scale,
+            };
+            cv.circle(cx, cy, dot_r, if active { ACTIVE_ICON } else { TEXT });
+            items.push((StyleHit::Width(wi), r));
+            x += wbtn;
+        }
+    }
+
+    StyleBar { rect, items }
 }
 
 /// Marco de una anotación seleccionada, con tiradores en las esquinas.
@@ -1254,6 +1702,7 @@ pub enum Tool {
     Cover,
     Measure,
     MeasureList,
+    Reload,
     Search,
     Layers,
     Settings,
@@ -1284,6 +1733,7 @@ impl Tool {
             Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Reload => pick("Reload from disk (Cmd+R · auto-reloads on external edits)", "Recargar desde disco (Cmd+R · recarga automática)", "Von Festplatte neu laden (Cmd+R · lädt automatisch neu)", "Recharger depuis le disque (Cmd+R · rechargement auto)", "Recarregar do disco (Cmd+R · recarrega automaticamente)", "Ricarica dal disco (Cmd+R · ricarica automatica)"),
             Tool::Search => pick("Search (Cmd+F)", "Buscar (Cmd+F)", "Suchen (Cmd+F)", "Rechercher (Cmd+F)", "Pesquisar (Cmd+F)", "Cerca (Cmd+F)"),
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
             Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
@@ -1311,6 +1761,7 @@ impl Tool {
             Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Reload => pick("Reload from disk (F5 / Ctrl+R · auto-reloads on external edits)", "Recargar desde disco (F5 / Ctrl+R · recarga automática)", "Von Festplatte neu laden (F5 / Strg+R · lädt automatisch neu)", "Recharger depuis le disque (F5 / Ctrl+R · rechargement auto)", "Recarregar do disco (F5 / Ctrl+R · recarrega automaticamente)", "Ricarica dal disco (F5 / Ctrl+R · ricarica automatica)"),
             Tool::Search => pick("Search (Ctrl+F)", "Buscar (Ctrl+F)", "Suchen (Strg+F)", "Rechercher (Ctrl+F)", "Pesquisar (Ctrl+F)", "Cerca (Ctrl+F)"),
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
             Tool::Layers => pick("Layers (L)", "Capas (L)", "Ebenen (L)", "Calques (L)", "Camadas (L)", "Livelli (L)"),
@@ -1371,8 +1822,293 @@ impl Toolbar {
     }
 }
 
-const BAR: u32 = 0x1D1F23;
-const BAR_EDGE: u32 = 0x30333B;
+const TAB_STRIP: u32 = 0x13151B;
+const BAR: u32 = 0x1C1F26;
+const BAR_EDGE: u32 = 0x2B303B;
+const ACTIVE_BG: u32 = 0x223554;
+const ACTIVE_BORDER: u32 = 0x3C63A6;
+const ACTIVE_ICON: u32 = 0x9EC5FF;
+
+/// Tab descriptor passed to `draw_tab_bar`.
+pub struct TabItem<'a> {
+    pub title: &'a str,
+    pub dirty: bool,
+    pub active: bool,
+}
+
+/// Hit result for clicking the top document tab bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabHit {
+    Select(usize),
+    Close(usize),
+    NewTab,
+}
+
+/// Rendered browser-style multi-PDF tab bar.
+pub struct TabBar {
+    tabs: Vec<(usize, IRect, IRect)>,
+    new_btn: IRect,
+    height: i32,
+}
+
+impl TabBar {
+    pub fn height(scale: f32) -> u32 {
+        (34.0 * scale) as u32
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<TabHit> {
+        let (x, y) = (x as i32, y as i32);
+        if y < 0 || y >= self.height {
+            return None;
+        }
+        let nb = self.new_btn;
+        if x >= nb.0 && x < nb.2 && y >= nb.1 && y < nb.3 {
+            return Some(TabHit::NewTab);
+        }
+        for &(i, r, cr) in &self.tabs {
+            if x >= cr.0 && x < cr.2 && y >= cr.1 && y < cr.3 {
+                return Some(TabHit::Close(i));
+            }
+            if x >= r.0 && x < r.2 && y >= r.1 && y < r.3 {
+                return Some(TabHit::Select(i));
+            }
+        }
+        None
+    }
+
+    /// Returns the tab index under `(x, y)` regardless of whether the cursor is
+    /// on its label or close button (used for middle-click closing).
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        let (x, y) = (x as i32, y as i32);
+        self.tabs
+            .iter()
+            .find(|(_, r, _)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(i, _, _)| *i)
+    }
+}
+
+/// Draws a modern browser-style tab strip at `y = 0..TabBar::height(scale)`.
+pub fn draw_tab_bar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    items: &[TabItem<'_>],
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> TabBar {
+    let h = TabBar::height(scale) as i32;
+    let w = cv.w as i32;
+    cv.fill(0, 0, w, h, TAB_STRIP);
+    cv.fill(0, h - 1, w, h, BAR_EDGE);
+
+    let pad_l = (8.0 * scale) as i32;
+    let top_gap = (5.0 * scale) as i32;
+    let gap = (3.0 * scale) as i32;
+    let new_w = (30.0 * scale) as i32;
+    let count = items.len().max(1) as i32;
+    let avail = (w - pad_l * 2 - new_w - gap * count).max(60);
+    let max_tw = (210.0 * scale) as i32;
+    let min_tw = (86.0 * scale) as i32;
+    let tw = (avail / count).clamp(min_tw, max_tw);
+
+    let close_sz = (18.0 * scale) as i32;
+    let size = 12.0 * scale;
+    let mut tabs = Vec::with_capacity(items.len());
+    let mut x = pad_l;
+
+    for (i, tab) in items.iter().enumerate() {
+        let r = (x, top_gap, x + tw, h);
+        let cr = (
+            r.2 - close_sz - (6.0 * scale) as i32,
+            (r.1 + r.3 - close_sz) / 2,
+            r.2 - (6.0 * scale) as i32,
+            (r.1 + r.3 + close_sz) / 2,
+        );
+        let over_tab = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+        });
+        let over_close = mouse.is_some_and(|(mx, my)| {
+            let (mx, my) = (mx as i32, my as i32);
+            mx >= cr.0 && mx < cr.2 && my >= cr.1 && my < cr.3
+        });
+
+        if tab.active {
+            // Active tab blends seamlessly into the toolbar right below it.
+            cv.rrect_top(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 8.0 * scale, BAR_EDGE);
+            cv.rrect_top(
+                r.0 as f32 + 1.0,
+                r.1 as f32 + 1.0,
+                r.2 as f32 - 1.0,
+                r.3 as f32,
+                7.0 * scale,
+                BAR,
+            );
+            // Subtle top accent highlight on the active tab.
+            cv.rrect(
+                r.0 as f32 + 10.0 * scale,
+                r.1 as f32 + 1.0,
+                r.2 as f32 - 10.0 * scale,
+                r.1 as f32 + (2.5 * scale).max(2.0),
+                1.5 * scale,
+                ACCENT,
+            );
+        } else if over_tab {
+            cv.rrect_top(r.0 as f32, r.1 as f32 + 1.0, r.2 as f32, (r.3 - 1) as f32, 7.0 * scale, 0x1B1E26);
+        } else if i + 1 < items.len() && !items[i + 1].active {
+            // Subtle divider between adjacent inactive tabs.
+            let dx = r.2 + gap / 2;
+            cv.fill(dx, r.1 + (6.0 * scale) as i32, dx + 1, r.3 - (6.0 * scale) as i32, 0x262A34);
+        }
+
+        let mut tx = r.0 as f32 + 10.0 * scale;
+        let cy = (r.1 + r.3) as f32 * 0.5;
+        if tab.dirty {
+            cv.circle(tx + 3.0 * scale, cy, 3.0 * scale, 0xF5B041);
+            tx += 11.0 * scale;
+        }
+        let max_label_w = (cr.0 as f32 - tx - 4.0 * scale).max(20.0 * scale);
+        let shown = text.fit(tab.title, size, max_label_w);
+        let col = if tab.active { TEXT } else if over_tab { 0xD1D6E0 } else { DIM };
+        text.draw(cv, tx, cy + size * 0.35, &shown, size, col);
+
+        if tab.active || over_tab {
+            let (ccx, ccy) = ((cr.0 + cr.2) as f32 * 0.5, (cr.1 + cr.3) as f32 * 0.5);
+            if over_close {
+                cv.circle(ccx, ccy, 8.0 * scale, 0x452A30);
+            }
+            let d = 3.4 * scale;
+            let lw = (1.4 * scale).max(1.1);
+            let xcol = if over_close { 0xFF8A8A } else if tab.active { 0xB8BFCC } else { DIM };
+            draw_stroke(cv, &[(ccx - d, ccy - d), (ccx + d, ccy + d)], lw, xcol);
+            draw_stroke(cv, &[(ccx + d, ccy - d), (ccx - d, ccy + d)], lw, xcol);
+        }
+
+        tabs.push((i, r, cr));
+        x += tw + gap;
+    }
+
+    // '+' New Tab button right after the last tab.
+    let nb = (
+        x + (2.0 * scale) as i32,
+        top_gap + (2.0 * scale) as i32,
+        (x + (2.0 * scale) as i32 + new_w).min(w - (4.0 * scale) as i32),
+        h - (4.0 * scale) as i32,
+    );
+    let over_new = mouse.is_some_and(|(mx, my)| {
+        let (mx, my) = (mx as i32, my as i32);
+        mx >= nb.0 && mx < nb.2 && my >= nb.1 && my < nb.3
+    });
+    if over_new {
+        cv.rrect(nb.0 as f32, nb.1 as f32, nb.2 as f32, nb.3 as f32, 6.0 * scale, HOVER);
+    }
+    let (nx, ny) = ((nb.0 + nb.2) as f32 * 0.5, (nb.1 + nb.3) as f32 * 0.5);
+    let ps = 5.0 * scale;
+    let pw = (1.5 * scale).max(1.2);
+    let pcol = if over_new { TEXT } else { DIM };
+    draw_stroke(cv, &[(nx - ps, ny), (nx + ps, ny)], pw, pcol);
+    draw_stroke(cv, &[(nx, ny - ps), (nx, ny + ps)], pw, pcol);
+
+    TabBar { tabs, new_btn: nb, height: h }
+}
+
+/// Draws a clean modern empty-state welcome card on the document viewport when
+/// no PDF is open.
+pub fn draw_welcome(cv: &mut Canvas, text: &mut Text, scale: f32) {
+    use crate::i18n::pick;
+    cv.fill(0, 0, cv.w as i32, cv.h as i32, 0x20232B);
+    let card_w = (420.0 * scale).min(cv.w as f32 - 32.0 * scale).max(220.0 * scale);
+    let card_h = 190.0 * scale;
+    let x0 = (cv.w as f32 - card_w) * 0.5;
+    let y0 = (cv.h as f32 - card_h) * 0.46;
+    cv.rrect_framed(x0, y0, x0 + card_w, y0 + card_h, 14.0 * scale, 0x191C23, 0x2E3442);
+
+    // Subtle PDF icon badge centered at the top of the card.
+    let icx = x0 + card_w * 0.5;
+    let icy = y0 + 52.0 * scale;
+    cv.rrect_framed(
+        icx - 22.0 * scale,
+        icy - 22.0 * scale,
+        icx + 22.0 * scale,
+        icy + 22.0 * scale,
+        11.0 * scale,
+        ACTIVE_BG,
+        ACTIVE_BORDER,
+    );
+    let ds = 10.0 * scale;
+    let lw = (1.7 * scale).max(1.3);
+    draw_stroke(
+        cv,
+        &[
+            (icx - ds * 0.7, icy - ds),
+            (icx + ds * 0.25, icy - ds),
+            (icx + ds * 0.75, icy - ds * 0.45),
+            (icx + ds * 0.75, icy + ds),
+            (icx - ds * 0.7, icy + ds),
+            (icx - ds * 0.7, icy - ds),
+        ],
+        lw,
+        ACTIVE_ICON,
+    );
+    draw_stroke(
+        cv,
+        &[
+            (icx + ds * 0.2, icy - ds),
+            (icx + ds * 0.2, icy - ds * 0.45),
+            (icx + ds * 0.75, icy - ds * 0.45),
+        ],
+        lw,
+        ACTIVE_ICON,
+    );
+
+    let title = "Cota PDF";
+    let tsize = 18.0 * scale;
+    let tw = text.width(title, tsize);
+    text.draw(cv, icx - tw * 0.5, y0 + 106.0 * scale, title, tsize, TEXT);
+
+    #[cfg(target_os = "macos")]
+    let hint = pick(
+        "Drop PDF files here or press Cmd+O to open",
+        "Arrastra tus PDF aquí o pulsa Cmd+O para abrir",
+        "PDF-Dateien hier ablegen oder Cmd+O drücken",
+        "Déposez des PDF ici ou appuyez sur Cmd+O",
+        "Arraste arquivos PDF aqui ou pressione Cmd+O",
+        "Trascina qui i file PDF o premi Cmd+O",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let hint = pick(
+        "Drop PDF files here or press Ctrl+O to open",
+        "Arrastra tus PDF aquí o pulsa Ctrl+O para abrir",
+        "PDF-Dateien hier ablegen oder Strg+O drücken",
+        "Déposez des PDF ici ou appuyez sur Ctrl+O",
+        "Arraste arquivos PDF aqui ou pressione Ctrl+O",
+        "Trascina qui i file PDF o premi Ctrl+O",
+    );
+    let hsize = 13.0 * scale;
+    let hw = text.width(hint, hsize);
+    text.draw(cv, icx - hw * 0.5, y0 + 134.0 * scale, hint, hsize, DIM);
+
+    #[cfg(target_os = "macos")]
+    let sub = pick(
+        "Cmd+T new tab  ·  Cmd+R reload  ·  Cmd+F search",
+        "Cmd+T nueva pestaña  ·  Cmd+R recargar  ·  Cmd+F buscar",
+        "Cmd+T neuer Tab  ·  Cmd+R neu laden  ·  Cmd+F suchen",
+        "Cmd+T nouvel onglet  ·  Cmd+R recharger  ·  Cmd+F chercher",
+        "Cmd+T nova aba  ·  Cmd+R recarregar  ·  Cmd+F buscar",
+        "Cmd+T nuova scheda  ·  Cmd+R ricarica  ·  Cmd+F cerca",
+    );
+    #[cfg(not(target_os = "macos"))]
+    let sub = pick(
+        "Ctrl+T new tab  ·  F5 reload  ·  Ctrl+F search",
+        "Ctrl+T nueva pestaña  ·  F5 recargar  ·  Ctrl+F buscar",
+        "Strg+T neuer Tab  ·  F5 neu laden  ·  Strg+F suchen",
+        "Ctrl+T nouvel onglet  ·  F5 recharger  ·  Ctrl+F chercher",
+        "Ctrl+T nova aba  ·  F5 recarregar  ·  Ctrl+F buscar",
+        "Ctrl+T nuova scheda  ·  F5 ricarica  ·  Ctrl+F cerca",
+    );
+    let ssize = 11.5 * scale;
+    let sw = text.width(sub, ssize);
+    text.draw(cv, icx - sw * 0.5, y0 + 160.0 * scale, sub, ssize, 0x676E7E);
+}
 
 /// Rectángulo hueco.
 fn frame(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, c: u32) {
@@ -1402,200 +2138,254 @@ fn arc_band(cx: f32, cy: f32, r: f32, t: f32, a0: f32, a1: f32) -> Vec<(f32, f32
     p
 }
 
-/// Dibuja el icono de una herramienta centrado en (cx, cy); `s` = medio lado.
+/// Draws a crisp modern outline vector icon centered at `(cx, cy)` with half-size `s`.
 fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
-    let t = (s / 6.0).max(1.2);
+    let lw = (s * 0.185).max(1.4);
+    let r2 = (s * 0.24).max(1.8);
     match tool {
         Tool::Thumbs => {
-            frame(cv, cx - s, cy - s * 0.8, cx + s, cy + s * 0.8, t, c);
-            cv.fill((cx - s) as i32, (cy - s * 0.8) as i32, (cx - s * 0.25) as i32, (cy + s * 0.8) as i32, c);
+            // Modern rounded sidebar outline with inner vertical divider and miniature lines.
+            cv.rrect_stroke(cx - s * 0.92, cy - s * 0.76, cx + s * 0.92, cy + s * 0.76, r2, lw, c);
+            draw_stroke(cv, &[(cx - s * 0.24, cy - s * 0.74), (cx - s * 0.24, cy + s * 0.74)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.66, cy - s * 0.32), (cx - s * 0.46, cy - s * 0.32)], lw * 0.9, c);
+            draw_stroke(cv, &[(cx - s * 0.66, cy), (cx - s * 0.46, cy)], lw * 0.9, c);
+            draw_stroke(cv, &[(cx - s * 0.66, cy + s * 0.32), (cx - s * 0.46, cy + s * 0.32)], lw * 0.9, c);
         }
         Tool::Open => {
-            // Carpeta: pestaña y cuerpo.
-            cv.poly(
-                &[
-                    (cx - s, cy - s * 0.7),
-                    (cx - s * 0.25, cy - s * 0.7),
-                    (cx, cy - s * 0.4),
-                    (cx + s, cy - s * 0.4),
-                    (cx + s, cy + s * 0.75),
-                    (cx - s, cy + s * 0.75),
-                ],
-                c,
-            );
-            cv.fill(
-                (cx - s + t) as i32,
-                (cy - s * 0.15) as i32,
-                (cx + s - t) as i32,
-                (cy - s * 0.15 + t) as i32,
-                BAR,
-            );
+            // Crisp outline folder icon.
+            let pts = [
+                (cx - s * 0.92, cy - s * 0.62),
+                (cx - s * 0.24, cy - s * 0.62),
+                (cx - s * 0.02, cy - s * 0.36),
+                (cx + s * 0.92, cy - s * 0.36),
+                (cx + s * 0.92, cy + s * 0.68),
+                (cx - s * 0.92, cy + s * 0.68),
+                (cx - s * 0.92, cy - s * 0.62),
+            ];
+            draw_stroke(cv, &pts, lw, c);
         }
         Tool::Save => {
-            frame(cv, cx - s * 0.85, cy - s * 0.85, cx + s * 0.85, cy + s * 0.85, t, c);
-            cv.fill((cx - s * 0.45) as i32, (cy - s * 0.85) as i32, (cx + s * 0.4) as i32, (cy - s * 0.2) as i32, c);
-            frame(cv, cx - s * 0.5, cy + s * 0.15, cx + s * 0.5, cy + s * 0.85, t, c);
+            // Clean beveled floppy-disk outline icon.
+            let pts = [
+                (cx - s * 0.82, cy - s * 0.82),
+                (cx + s * 0.44, cy - s * 0.82),
+                (cx + s * 0.82, cy - s * 0.44),
+                (cx + s * 0.82, cy + s * 0.82),
+                (cx - s * 0.82, cy + s * 0.82),
+                (cx - s * 0.82, cy - s * 0.82),
+            ];
+            draw_stroke(cv, &pts, lw, c);
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.42, cy - s * 0.82),
+                    (cx - s * 0.42, cy - s * 0.26),
+                    (cx + s * 0.28, cy - s * 0.26),
+                    (cx + s * 0.28, cy - s * 0.82),
+                ],
+                lw * 0.9,
+                c,
+            );
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.46, cy + s * 0.82),
+                    (cx - s * 0.46, cy + s * 0.16),
+                    (cx + s * 0.46, cy + s * 0.16),
+                    (cx + s * 0.46, cy + s * 0.82),
+                ],
+                lw * 0.9,
+                c,
+            );
         }
         Tool::Undo => {
-            // Flecha curva hacia la izquierda.
-            let r = s * 0.62;
-            cv.poly(&arc_band(cx + s * 0.1, cy + s * 0.15, r, t * 1.3, -2.6, 1.3), c);
-            let (ax, ay) = (cx + s * 0.1 + r * (-2.6f32).cos(), cy + s * 0.15 + r * (-2.6f32).sin());
-            cv.poly(&[(ax - s * 0.55, ay + s * 0.05), (ax + s * 0.35, ay - s * 0.45), (ax + s * 0.25, ay + s * 0.5)], c);
+            // Smooth curved undo arrow with clean chevron head.
+            let pts = arc(cx + s * 0.08, cy + s * 0.16, s * 0.62, -2.50, 1.15, 22);
+            draw_stroke(cv, &pts, lw, c);
+            let (ax, ay) = pts[0];
+            draw_stroke(
+                cv,
+                &[(ax + s * 0.02, ay - s * 0.44), (ax - s * 0.06, ay + s * 0.02), (ax + s * 0.40, ay + s * 0.06)],
+                lw,
+                c,
+            );
         }
-        Tool::PrevPage => cv.poly(&[(cx - s * 0.7, cy + s * 0.4), (cx + s * 0.7, cy + s * 0.4), (cx, cy - s * 0.5)], c),
-        Tool::NextPage => cv.poly(&[(cx - s * 0.7, cy - s * 0.4), (cx + s * 0.7, cy - s * 0.4), (cx, cy + s * 0.5)], c),
+        Tool::Reload => {
+            // Crisp circular refresh arrow (290-degree arc + clean chevron head).
+            let r = s * 0.68;
+            let pts = arc(cx, cy, r, -0.55, 4.55, 26);
+            draw_stroke(cv, &pts, lw, c);
+            let (ax, ay) = pts[0];
+            draw_stroke(
+                cv,
+                &[(ax - s * 0.46, ay - s * 0.02), (ax + s * 0.04, ay + s * 0.04), (ax + s * 0.06, ay - s * 0.46)],
+                lw,
+                c,
+            );
+        }
+        Tool::PrevPage => {
+            // Sleek anti-aliased upward chevron.
+            draw_stroke(cv, &[(cx - s * 0.56, cy + s * 0.26), (cx, cy - s * 0.30), (cx + s * 0.56, cy + s * 0.26)], lw * 1.05, c);
+        }
+        Tool::NextPage => {
+            // Sleek anti-aliased downward chevron.
+            draw_stroke(cv, &[(cx - s * 0.56, cy - s * 0.26), (cx, cy + s * 0.30), (cx + s * 0.56, cy - s * 0.26)], lw * 1.05, c);
+        }
         Tool::ZoomOut | Tool::ZoomIn => {
-            cv.fill((cx - s * 0.75) as i32, (cy - t / 2.0) as i32, (cx + s * 0.75) as i32, (cy + t / 2.0).ceil() as i32, c);
+            draw_stroke(cv, &[(cx - s * 0.66, cy), (cx + s * 0.66, cy)], lw * 1.05, c);
             if tool == Tool::ZoomIn {
-                cv.fill((cx - t / 2.0) as i32, (cy - s * 0.75) as i32, (cx + t / 2.0).ceil() as i32, (cy + s * 0.75) as i32, c);
+                draw_stroke(cv, &[(cx, cy - s * 0.66), (cx, cy + s * 0.66)], lw * 1.05, c);
             }
         }
         Tool::FitPage => {
-            frame(cv, cx - s * 0.6, cy - s * 0.85, cx + s * 0.6, cy + s * 0.85, t, c);
-            cv.fill((cx - s * 0.3) as i32, (cy - s * 0.35) as i32, (cx + s * 0.3) as i32, (cy - s * 0.35 + t) as i32, c);
-            cv.fill((cx - s * 0.3) as i32, (cy + s * 0.05) as i32, (cx + s * 0.3) as i32, (cy + s * 0.05 + t) as i32, c);
+            // Clean page outline with subtle content lines.
+            cv.rrect_stroke(cx - s * 0.64, cy - s * 0.84, cx + s * 0.64, cy + s * 0.84, r2 * 0.9, lw, c);
+            draw_stroke(cv, &[(cx - s * 0.30, cy - s * 0.30), (cx + s * 0.30, cy - s * 0.30)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx - s * 0.30, cy + s * 0.06), (cx + s * 0.30, cy + s * 0.06)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx - s * 0.30, cy + s * 0.40), (cx + s * 0.08, cy + s * 0.40)], lw * 0.85, c);
         }
         Tool::FitWidth => {
-            cv.fill((cx - s) as i32, (cy - s * 0.7) as i32, (cx - s + t) as i32, (cy + s * 0.7) as i32, c);
-            cv.fill((cx + s - t) as i32, (cy - s * 0.7) as i32, (cx + s) as i32, (cy + s * 0.7) as i32, c);
-            cv.fill((cx - s * 0.5) as i32, (cy - t / 2.0) as i32, (cx + s * 0.5) as i32, (cy + t / 2.0).ceil() as i32, c);
-            cv.poly(&[(cx - s * 0.75, cy), (cx - s * 0.35, cy - s * 0.35), (cx - s * 0.35, cy + s * 0.35)], c);
-            cv.poly(&[(cx + s * 0.75, cy), (cx + s * 0.35, cy - s * 0.35), (cx + s * 0.35, cy + s * 0.35)], c);
+            // Two vertical boundary rails with clean double-headed horizontal arrow.
+            draw_stroke(cv, &[(cx - s * 0.90, cy - s * 0.66), (cx - s * 0.90, cy + s * 0.66)], lw, c);
+            draw_stroke(cv, &[(cx + s * 0.90, cy - s * 0.66), (cx + s * 0.90, cy + s * 0.66)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.56, cy), (cx + s * 0.56, cy)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.28, cy - s * 0.30), (cx - s * 0.58, cy), (cx - s * 0.28, cy + s * 0.30)], lw, c);
+            draw_stroke(cv, &[(cx + s * 0.28, cy - s * 0.30), (cx + s * 0.58, cy), (cx + s * 0.28, cy + s * 0.30)], lw, c);
         }
         Tool::Search => {
-            let r = s * 0.5;
-            cv.poly(&arc_band(cx - s * 0.15, cy - s * 0.15, r, t * 1.2, 0.0, std::f32::consts::TAU), c);
+            let r = s * 0.52;
+            let (ox, oy) = (cx - s * 0.16, cy - s * 0.16);
+            cv.poly(&arc_band(ox, oy, r, lw, 0.0, std::f32::consts::TAU), c);
             let d = std::f32::consts::FRAC_1_SQRT_2;
-            let (hx, hy) = (cx - s * 0.15 + r * d, cy - s * 0.15 + r * d);
-            cv.poly(
-                &[
-                    (hx - t * 0.6, hy + t * 0.6),
-                    (hx + t * 0.6, hy - t * 0.6),
-                    (cx + s * 0.85 + t * 0.6, cy + s * 0.85 - t * 0.6),
-                    (cx + s * 0.85 - t * 0.6, cy + s * 0.85 + t * 0.6),
-                ],
-                c,
-            );
+            draw_stroke(cv, &[(ox + r * d, oy + r * d), (cx + s * 0.82, cy + s * 0.82)], lw * 1.1, c);
         }
         Tool::Layers => {
-            for (k, dy) in [(0, -0.45f32), (1, 0.0), (2, 0.45)] {
-                let col = if k == 0 { c } else { c };
-                let y = cy + dy * s;
-                cv.poly(
-                    &[(cx - s * 0.9, y), (cx, y - s * 0.35), (cx + s * 0.9, y), (cx, y + s * 0.35)],
-                    col,
-                );
-                if k < 2 {
-                    // Separación entre capas.
-                    cv.poly(
-                        &[
-                            (cx - s * 0.9, y + s * 0.22),
-                            (cx, y + s * 0.57),
-                            (cx + s * 0.9, y + s * 0.22),
-                            (cx + s * 0.9, y + s * 0.3),
-                            (cx, y + s * 0.65),
-                            (cx - s * 0.9, y + s * 0.3),
-                        ],
-                        BAR,
-                    );
-                }
-            }
+            // Clean Lucide-style outlined 3-layer stack.
+            let dy = s * 0.36;
+            draw_stroke(
+                cv,
+                &[
+                    (cx, cy - s * 0.80),
+                    (cx + s * 0.88, cy - s * 0.34),
+                    (cx, cy + s * 0.12),
+                    (cx - s * 0.88, cy - s * 0.34),
+                    (cx, cy - s * 0.80),
+                ],
+                lw * 0.95,
+                c,
+            );
+            draw_stroke(
+                cv,
+                &[(cx - s * 0.86, cy + s * 0.04), (cx, cy + s * 0.48), (cx + s * 0.86, cy + s * 0.04)],
+                lw * 0.95,
+                c,
+            );
+            draw_stroke(
+                cv,
+                &[(cx - s * 0.86, cy + dy + s * 0.02), (cx, cy + dy + s * 0.46), (cx + s * 0.86, cy + dy + s * 0.02)],
+                lw * 0.95,
+                c,
+            );
         }
         Tool::AddText => {
-            // Una "T".
-            cv.fill((cx - s * 0.75) as i32, (cy - s * 0.8) as i32, (cx + s * 0.75) as i32, (cy - s * 0.8 + t * 1.3) as i32, c);
-            cv.fill((cx - t * 0.65) as i32, (cy - s * 0.8) as i32, (cx + t * 0.65).ceil() as i32, (cy + s * 0.85) as i32, c);
+            // Crisp typographic 'T' with subtle serifs.
+            draw_stroke(cv, &[(cx - s * 0.68, cy - s * 0.56), (cx - s * 0.68, cy - s * 0.76), (cx + s * 0.68, cy - s * 0.76), (cx + s * 0.68, cy - s * 0.56)], lw, c);
+            draw_stroke(cv, &[(cx, cy - s * 0.76), (cx, cy + s * 0.78)], lw * 1.05, c);
+            draw_stroke(cv, &[(cx - s * 0.30, cy + s * 0.78), (cx + s * 0.30, cy + s * 0.78)], lw, c);
         }
         Tool::Sign => {
-            // Pluma inclinada sobre una línea.
-            cv.poly(
+            // Diagonal pen outline over a signature line.
+            draw_stroke(
+                cv,
                 &[
-                    (cx - s * 0.7, cy + s * 0.45),
-                    (cx + s * 0.45, cy - s * 0.7),
-                    (cx + s * 0.75, cy - s * 0.4),
-                    (cx - s * 0.4, cy + s * 0.75),
-                    (cx - s * 0.85, cy + s * 0.85),
+                    (cx - s * 0.72, cy + s * 0.52),
+                    (cx - s * 0.56, cy + s * 0.12),
+                    (cx + s * 0.38, cy - s * 0.82),
+                    (cx + s * 0.74, cy - s * 0.46),
+                    (cx - s * 0.20, cy + s * 0.48),
+                    (cx - s * 0.72, cy + s * 0.52),
                 ],
+                lw * 0.95,
                 c,
             );
-            cv.fill((cx - s) as i32, (cy + s * 0.95) as i32, (cx + s) as i32, (cy + s * 0.95 + t) as i32, c);
+            draw_stroke(cv, &[(cx - s * 0.88, cy + s * 0.86), (cx + s * 0.88, cy + s * 0.86)], lw, c);
         }
         Tool::Note => {
-            // Bocadillo con colita.
-            cv.poly(
+            // Clean outline speech/comment bubble with two text strokes.
+            draw_stroke(
+                cv,
                 &[
-                    (cx - s * 0.9, cy - s * 0.75),
-                    (cx + s * 0.9, cy - s * 0.75),
-                    (cx + s * 0.9, cy + s * 0.45),
-                    (cx - s * 0.1, cy + s * 0.45),
-                    (cx - s * 0.55, cy + s * 0.95),
-                    (cx - s * 0.5, cy + s * 0.45),
-                    (cx - s * 0.9, cy + s * 0.45),
+                    (cx - s * 0.82, cy - s * 0.72),
+                    (cx + s * 0.82, cy - s * 0.72),
+                    (cx + s * 0.82, cy + s * 0.40),
+                    (cx - s * 0.10, cy + s * 0.40),
+                    (cx - s * 0.58, cy + s * 0.82),
+                    (cx - s * 0.52, cy + s * 0.40),
+                    (cx - s * 0.82, cy + s * 0.40),
+                    (cx - s * 0.82, cy - s * 0.72),
                 ],
+                lw * 0.95,
                 c,
             );
-            for k in [-0.35f32, 0.0] {
-                let y = cy + k * s;
-                cv.fill((cx - s * 0.55) as i32, y as i32, (cx + s * 0.55) as i32, (y + t * 0.9) as i32, BAR);
-            }
+            draw_stroke(cv, &[(cx - s * 0.44, cy - s * 0.28), (cx + s * 0.44, cy - s * 0.28)], lw * 0.85, c);
+            draw_stroke(cv, &[(cx - s * 0.44, cy + s * 0.04), (cx + s * 0.22, cy + s * 0.04)], lw * 0.85, c);
         }
         Tool::Pen => {
-            // Trazo ondulado.
+            // Smooth calligraphic wave stroke.
             let pts: Vec<(f32, f32)> = (0..=24)
                 .map(|i| {
                     let f = i as f32 / 24.0;
-                    (cx - s * 0.9 + f * s * 1.8, cy + s * 0.15 - (f * 7.0).sin() * s * 0.45 + f * s * 0.3)
+                    (cx - s * 0.84 + f * s * 1.68, cy + s * 0.14 - (f * 6.6).sin() * s * 0.44 + f * s * 0.24)
                 })
                 .collect();
-            draw_stroke(cv, &pts, t * 1.3, c);
+            draw_stroke(cv, &pts, lw * 1.05, c);
         }
-        Tool::Rect => frame(cv, cx - s * 0.85, cy - s * 0.65, cx + s * 0.85, cy + s * 0.65, t * 1.1, c),
-        Tool::Ellipse => cv.poly(&arc_band(cx, cy, s * 0.72, t * 1.2, 0.0, std::f32::consts::TAU), c),
+        Tool::Rect => {
+            cv.rrect_stroke(cx - s * 0.84, cy - s * 0.64, cx + s * 0.84, cy + s * 0.64, r2, lw, c);
+        }
+        Tool::Ellipse => {
+            cv.poly(&arc_band(cx, cy, s * 0.70, lw, 0.0, std::f32::consts::TAU), c);
+        }
         Tool::Cover => {
-            // Hoja con un rectángulo blanco encima.
-            frame(cv, cx - s * 0.75, cy - s * 0.95, cx + s * 0.75, cy + s * 0.95, t, c);
-            for k in [-0.5f32, -0.15, 0.2, 0.55] {
-                let y = cy + k * s;
-                cv.fill((cx - s * 0.45) as i32, y as i32, (cx + s * 0.45) as i32, (y + t * 0.9) as i32, c);
-            }
-            cv.fill((cx - s * 0.95) as i32, (cy - s * 0.35) as i32, (cx + s * 0.95) as i32, (cy + s * 0.35) as i32, c);
-            cv.fill((cx - s * 0.95 + t) as i32, (cy - s * 0.35 + t) as i32, (cx + s * 0.95 - t) as i32, (cy + s * 0.35 - t) as i32, 0xFFFFFF);
+            // Document outline with a clean opaque whiteout rectangle across the middle.
+            cv.rrect_stroke(cx - s * 0.66, cy - s * 0.88, cx + s * 0.66, cy + s * 0.88, r2 * 0.8, lw * 0.9, c);
+            draw_stroke(cv, &[(cx - s * 0.34, cy - s * 0.46), (cx + s * 0.34, cy - s * 0.46)], lw * 0.8, c);
+            draw_stroke(cv, &[(cx - s * 0.34, cy + s * 0.50), (cx + s * 0.34, cy + s * 0.50)], lw * 0.8, c);
+            cv.rrect_framed(cx - s * 0.90, cy - s * 0.28, cx + s * 0.90, cy + s * 0.28, r2 * 0.6, 0xFFFFFF, c);
         }
         Tool::Arrow => {
-            let (ax, ay, bx, by) = (cx - s * 0.75, cy + s * 0.75, cx + s * 0.75, cy - s * 0.75);
-            draw_stroke(cv, &[(ax, ay), (bx, by)], t * 1.2, c);
-            draw_stroke(cv, &[(bx - s * 0.7, by), (bx, by), (bx, by + s * 0.7)], t * 1.2, c);
+            let (ax, ay, bx, by) = (cx - s * 0.70, cy + s * 0.70, cx + s * 0.70, cy - s * 0.70);
+            draw_stroke(cv, &[(ax, ay), (bx, by)], lw, c);
+            draw_stroke(cv, &[(bx - s * 0.62, by), (bx, by), (bx, by + s * 0.62)], lw, c);
         }
         Tool::Measure => {
-            // Cota: línea con topes.
-            cv.fill((cx - s) as i32, (cy - t / 2.0) as i32, (cx + s) as i32, (cy + t / 2.0).ceil() as i32, c);
-            for x in [cx - s, cx + s - t] {
-                cv.fill(x as i32, (cy - s * 0.55) as i32, (x + t).ceil() as i32, (cy + s * 0.55) as i32, c);
-            }
-            cv.poly(&[(cx - s + t, cy), (cx - s * 0.5, cy - s * 0.3), (cx - s * 0.5, cy + s * 0.3)], c);
-            cv.poly(&[(cx + s - t, cy), (cx + s * 0.5, cy - s * 0.3), (cx + s * 0.5, cy + s * 0.3)], c);
+            // Precision architectural dimension line with clean end-ticks and chevrons.
+            draw_stroke(cv, &[(cx - s * 0.88, cy), (cx + s * 0.88, cy)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.88, cy - s * 0.52), (cx - s * 0.88, cy + s * 0.52)], lw, c);
+            draw_stroke(cv, &[(cx + s * 0.88, cy - s * 0.52), (cx + s * 0.88, cy + s * 0.52)], lw, c);
+            draw_stroke(cv, &[(cx - s * 0.52, cy - s * 0.26), (cx - s * 0.84, cy), (cx - s * 0.52, cy + s * 0.26)], lw * 0.9, c);
+            draw_stroke(cv, &[(cx + s * 0.52, cy - s * 0.26), (cx + s * 0.84, cy), (cx + s * 0.52, cy + s * 0.26)], lw * 0.9, c);
         }
         Tool::MeasureList => {
-            // Lista: viñetas y renglones.
+            // Clean 3-row bullet list with antialiased circular dots.
             for k in [-1.0f32, 0.0, 1.0] {
-                let y = cy + k * s * 0.6;
-                cv.fill((cx - s) as i32, (y - t * 0.7) as i32, (cx - s + t * 1.6).ceil() as i32, (y + t * 0.9).ceil() as i32, c);
-                cv.fill((cx - s * 0.45) as i32, (y - t / 2.0) as i32, (cx + s) as i32, (y + t / 2.0).ceil() as i32, c);
+                let y = cy + k * s * 0.58;
+                cv.circle(cx - s * 0.74, y, (lw * 0.72).max(1.3), c);
+                draw_stroke(cv, &[(cx - s * 0.34, y), (cx + s * 0.88, y)], lw, c);
             }
         }
         Tool::Settings => {
             // Crisp gear icon: antialiased ring + 8 radial teeth.
-            cv.poly(&arc_band(cx, cy, s * 0.54, t * 1.15, 0.0, std::f32::consts::TAU), c);
-            let r_in = s * 0.62;
-            let r_out = s * 0.96;
+            cv.poly(&arc_band(cx, cy, s * 0.50, lw, 0.0, std::f32::consts::TAU), c);
+            let r_in = s * 0.58;
+            let r_out = s * 0.90;
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::FRAC_PI_4;
                 let (ca, sa) = (a.cos(), a.sin());
                 draw_stroke(
                     cv,
                     &[(cx + ca * r_in, cy + sa * r_in), (cx + ca * r_out, cy + sa * r_out)],
-                    t * 1.25,
+                    lw * 1.1,
                     c,
                 );
             }
@@ -1683,8 +2473,7 @@ pub fn draw_tag(cv: &mut Canvas, text: &mut Text, x: f64, y: f64, label: &str, s
     text.draw(cv, x0 + pad, y0 + h * 0.5 + size * 0.36, label, size, TEXT);
 }
 
-/// Dibuja la barra de herramientas (ancho de `cv`, alto `Toolbar::height`).
-/// Si el ratón está sobre un botón, dibuja también su ayuda debajo.
+/// Draws the toolbar at `y = 0` (width of `cv`, height `Toolbar::height`).
 pub fn draw_toolbar(
     cv: &mut Canvas,
     text: &mut Text,
@@ -1692,21 +2481,34 @@ pub fn draw_toolbar(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> Toolbar {
+    draw_toolbar_at(cv, text, st, mouse, 0, scale)
+}
+
+/// Draws the toolbar starting at vertical offset `y_off` (e.g. below `TabBar`).
+/// When hovering a button, renders a crisp tooltip directly beneath the bar.
+pub fn draw_toolbar_at(
+    cv: &mut Canvas,
+    text: &mut Text,
+    st: &ToolbarState,
+    mouse: Option<(f64, f64)>,
+    y_off: i32,
+    scale: f32,
+) -> Toolbar {
     let h = Toolbar::height(scale) as i32;
     let w = cv.w as i32;
-    cv.fill(0, 0, w, h, BAR);
-    cv.fill(0, h - 1, w, h, BAR_EDGE);
+    cv.fill(0, y_off, w, y_off + h, BAR);
+    cv.fill(0, y_off + h - 1, w, y_off + h, BAR_EDGE);
     let bw = (38.0 * scale) as i32;
     let bh = (32.0 * scale) as i32;
-    let y0 = (h - bh) / 2;
+    let y0 = y_off + (h - bh) / 2;
     let gap = (10.0 * scale) as i32;
-    let s = 8.5 * scale;
+    let s = 8.2 * scale;
     let mut items: Vec<(Tool, IRect, bool)> = Vec::new();
     let mut x = (6.0 * scale) as i32;
     let d = st.has_doc;
     let sep = |x: &mut i32, cv: &mut Canvas| {
         *x += gap / 2;
-        cv.fill(*x, y0 + bh / 5, *x + (1.0 * scale).max(1.0) as i32, y0 + bh - bh / 5, 0x3A3C42);
+        cv.fill(*x, y0 + bh / 4, *x + (1.0 * scale).max(1.0) as i32, y0 + bh - bh / 4, 0x313644);
         *x += gap / 2;
     };
     let mut push = |x: &mut i32, t: Tool, on: bool, wid: i32| {
@@ -1742,16 +2544,18 @@ pub fn draw_toolbar(
     push(&mut x, Tool::Arrow, d, bw);
     push(&mut x, Tool::Cover, d, bw);
     sep(&mut x, cv);
-    // Medir con su desplegable (▾).
+    // Measure dropdown button.
     push(&mut x, Tool::Measure, d, bw + (10.0 * scale) as i32);
     push(&mut x, Tool::MeasureList, d, bw);
-    // Right side: search, layers, and settings.
+    // Right side: reload, search, layers, and settings.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
     rx -= bw;
     items.push((Tool::Layers, (rx, y0, rx + bw, y0 + bh), d && st.has_layers));
     rx -= bw;
     items.push((Tool::Search, (rx, y0, rx + bw, y0 + bh), d));
+    rx -= bw;
+    items.push((Tool::Reload, (rx, y0, rx + bw, y0 + bh), d));
 
     let hover = mouse.and_then(|(mx, my)| {
         let (mx, my) = (mx as i32, my as i32);
@@ -1770,23 +2574,22 @@ pub fn draw_toolbar(
         };
         let over = hover == Some((*t, true)) && *on;
         if *t == Tool::PageField {
-            // Campo "12 / 247" (o lo que se está escribiendo).
             let fx0 = r.0 as f32 + 4.0 * scale;
             let fx1 = r.2 as f32 - 4.0 * scale;
             let fy0 = r.1 as f32 + 3.0 * scale;
             let fy1 = r.3 as f32 - 3.0 * scale;
             let editing = st.goto.is_some();
             if editing {
-                cv.rrect_framed(fx0, fy0, fx1, fy1, 6.0 * scale, 0xFFFFFF, ACCENT);
+                cv.rrect_framed(fx0, fy0, fx1, fy1, 7.0 * scale, 0xFFFFFF, ACCENT);
             } else {
                 cv.rrect_framed(
                     fx0,
                     fy0,
                     fx1,
                     fy1,
-                    6.0 * scale,
-                    0x16181C,
-                    if over { 0x585D68 } else { 0x343842 },
+                    7.0 * scale,
+                    0x14171D,
+                    if over { 0x4E5668 } else { 0x2F3440 },
                 );
             }
             let label = match &st.goto {
@@ -1813,9 +2616,9 @@ pub fn draw_toolbar(
                 r.1 as f32 + 1.0 * scale,
                 r.2 as f32 - 2.0 * scale,
                 r.3 as f32 - 1.0 * scale,
-                6.0 * scale,
-                0x283A56,
-                0x3F6194,
+                7.0 * scale,
+                ACTIVE_BG,
+                ACTIVE_BORDER,
             );
         } else if over {
             cv.rrect(
@@ -1823,31 +2626,29 @@ pub fn draw_toolbar(
                 r.1 as f32 + 1.0 * scale,
                 r.2 as f32 - 2.0 * scale,
                 r.3 as f32 - 1.0 * scale,
-                6.0 * scale,
-                0x2E313A,
+                7.0 * scale,
+                HOVER,
             );
         }
         let col = if !on {
-            0x555964
+            0x4F5563
         } else if active {
-            0x9CC2FF
+            ACTIVE_ICON
         } else {
             TEXT
         };
         let (mut cx, cy) = ((r.0 + r.2) as f32 / 2.0, (r.1 + r.3) as f32 / 2.0);
         if *t == Tool::Measure {
-            // Flechita del desplegable a la derecha.
             cx -= 5.0 * scale;
-            let (ax, ay, k) = (r.2 as f32 - 9.0 * scale, cy + 1.0 * scale, 3.0 * scale);
-            cv.poly(&[(ax - k, ay - k * 0.6), (ax + k, ay - k * 0.6), (ax, ay + k * 0.6)], col);
+            let (ax, ay, k) = (r.2 as f32 - 9.0 * scale, cy + 1.0 * scale, 2.8 * scale);
+            draw_stroke(cv, &[(ax - k, ay - k * 0.4), (ax, ay + k * 0.5), (ax + k, ay - k * 0.4)], (1.3 * scale).max(1.0), col);
         }
         icon(cv, *t, cx, cy, s, col);
         if *t == Tool::Save && st.dirty {
-            // Punto de "cambios sin guardar".
             cv.circle(r.2 as f32 - 7.5 * scale, r.1 as f32 + 6.5 * scale, 2.8 * scale, 0xF5B041);
         }
     }
-    // Zoom en porcentaje.
+    // Zoom percentage pill.
     if d {
         let label = format!("{:.0}%", st.zoom_pct);
         let size = 12.5 * scale;
@@ -1855,7 +2656,7 @@ pub fn draw_toolbar(
         let base = (y0 + y0 + bh) as f32 / 2.0 + size * 0.36;
         text.draw(cv, zoom_x as f32 + (zoom_w as f32 - lw) / 2.0, base, &label, size, TEXT);
     }
-    // Ayuda del botón bajo el ratón.
+    // Tooltip under hovered button.
     if let Some((t, _)) = hover {
         let bar = Toolbar { items: items.clone() };
         if let Some((_, r, _)) = bar.item_at(mouse.unwrap().0, mouse.unwrap().1) {
@@ -1864,8 +2665,8 @@ pub fn draw_toolbar(
             let tw = text.width(tip, size) as i32 + (18.0 * scale) as i32;
             let th = (26.0 * scale) as i32;
             let tx = ((r.0 + r.2) / 2 - tw / 2).clamp(6, (w - tw - 6).max(6));
-            let ty = h + (6.0 * scale) as i32;
-            cv.rrect_framed(tx as f32, ty as f32, (tx + tw) as f32, (ty + th) as f32, 6.0 * scale, SURFACE_DARK, BORDER);
+            let ty = y_off + h + (6.0 * scale) as i32;
+            cv.rrect_framed(tx as f32, ty as f32, (tx + tw) as f32, (ty + th) as f32, 7.0 * scale, SURFACE_DARK, BORDER);
             text.draw(
                 cv,
                 tx as f32 + 9.0 * scale,

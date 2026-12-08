@@ -1,0 +1,368 @@
+//! Integration tests for desktop viewer UX upgrades:
+//! - Reload from disk (preserving scroll/zoom and surviving mid-write LaTeX files)
+//! - Custom annotation colors and stroke widths (markup, pen, shapes)
+//! - Multi-PDF tab bar, modernized toolbar with Reload, and style bars
+
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use visor_core::motor::annot::{add_markup_styled, list, Markup, Shape};
+use visor_core::motor::render::geom::Pt;
+use visor_core::motor::Document;
+use visor_core::ui::{
+    draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, ActionBar, AnnotStyle, Canvas, SelAction, StyleHit,
+    TabBar, TabHit, TabItem, Text, Tool, ToolbarState, ANNOT_PALETTE,
+};
+use visor_core::Viewer;
+
+fn build_pdf(pages: &[&str]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = vec![0usize];
+    let mut add = |body: &[u8], out: &mut Vec<u8>| -> usize {
+        let id = offs.len();
+        offs.push(out.len());
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+        id
+    };
+
+    let font_id = add(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        &mut out,
+    );
+    let mut content_ids = Vec::new();
+    for text in pages {
+        let stream = format!("BT /F1 14 Tf 72 700 Td ({text}) Tj ET");
+        let body = format!(
+            "<< /Length {} >>\nstream\n{stream}\nendstream",
+            stream.len()
+        );
+        content_ids.push(add(body.as_bytes(), &mut out));
+    }
+    let pages_id = 2 + pages.len() * 2;
+    let mut page_ids = Vec::new();
+    for cid in content_ids {
+        let body = format!(
+            "<< /Type /Page /Parent {pages_id} 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 {font_id} 0 R >> >> /Contents {cid} 0 R >>"
+        );
+        page_ids.push(add(body.as_bytes(), &mut out));
+    }
+    let kids: String = page_ids
+        .iter()
+        .map(|id| format!("{id} 0 R"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let actual_pages_id = add(
+        format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {} >>",
+            page_ids.len()
+        )
+        .as_bytes(),
+        &mut out,
+    );
+    assert_eq!(actual_pages_id, pages_id);
+    let catalog_id = add(
+        format!("<< /Type /Catalog /Pages {pages_id} 0 R >>").as_bytes(),
+        &mut out,
+    );
+
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+    for &o in &offs[1..] {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root {catalog_id} 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offs.len()
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+fn temp_pdf_path(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    std::env::temp_dir().join(format!("cota_test_{name}_{nanos}.pdf"))
+}
+
+#[test]
+fn reload_from_disk_preserves_view_and_handles_partial_writes() {
+    let path = temp_pdf_path("reload");
+    std::fs::write(&path, build_pdf(&["Draft v1 page 1", "Draft v1 page 2"])).unwrap();
+
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 800 * 600];
+    let _ = v.render(&mut fb, 800, 600);
+    v.zoom_at(1.5, 400.0, 300.0);
+    v.goto_page(1);
+    let saved_zoom = v.zoom();
+    let saved_y = v.scroll_v().0;
+    assert_eq!(v.current_page(), 1);
+
+    // Simulate a half-written LaTeX output file: reload must fail cleanly without corrupting state.
+    std::fs::write(&path, b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog").unwrap();
+    assert!(v.reload_from_disk(&path, b"").is_err());
+    assert_eq!(v.page_count(), 2);
+    assert_eq!(v.current_page(), 1);
+
+    // Now write a complete updated PDF with a 3rd page and new text.
+    std::fs::write(
+        &path,
+        build_pdf(&["Final v2 page 1", "Final v2 page 2", "Final v2 page 3"]),
+    )
+    .unwrap();
+    v.reload_from_disk(&path, b"").unwrap();
+    assert_eq!(v.page_count(), 3);
+    assert!(!v.is_dirty());
+    assert!((v.zoom() - saved_zoom).abs() < 1e-6);
+    assert!((v.scroll_v().0 - saved_y).abs() < 1e-3);
+    assert_eq!(v.current_page(), 1);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn styled_markup_color_and_width_scale() {
+    let bytes = build_pdf(&["Custom markup styling test"]);
+    let doc = Document::from_bytes(bytes).unwrap();
+    let quad = [
+        Pt::new(72.0, 695.0),
+        Pt::new(220.0, 695.0),
+        Pt::new(220.0, 712.0),
+        Pt::new(72.0, 712.0),
+    ];
+
+    let thin = add_markup_styled(&doc, 0, &[quad], Markup::Underline, [0.15, 0.44, 0.90], 0.7).unwrap();
+    let thick = add_markup_styled(&doc, 0, &[quad], Markup::Underline, [0.84, 0.14, 0.14], 1.75).unwrap();
+    assert_ne!(thin, thick);
+
+    let doc_thin = Document::from_bytes(thin).unwrap();
+    let doc_thick = Document::from_bytes(thick).unwrap();
+    let ann_thin = list(&doc_thin, 0).unwrap();
+    let ann_thick = list(&doc_thick, 0).unwrap();
+    assert_eq!(ann_thin.len(), 1);
+    assert_eq!(ann_thick.len(), 1);
+    assert_eq!(ann_thin[0].subtype, "Underline");
+    assert_eq!(ann_thick[0].subtype, "Underline");
+
+    // Verify the custom color RGB is written into the /C dictionary entry.
+    let obj = doc_thick.get(ann_thick[0].id).unwrap();
+    let c_arr = obj.as_dict().unwrap().get(b"C").unwrap().as_array().unwrap();
+    assert!((c_arr[0].as_f64().unwrap() - 0.84).abs() < 0.02);
+    assert!((c_arr[1].as_f64().unwrap() - 0.14).abs() < 0.02);
+}
+
+#[test]
+fn styled_drawing_and_shape_annotations() {
+    let path = temp_pdf_path("styled_draw");
+    std::fs::write(&path, build_pdf(&["Canvas page"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+
+    v.add_drawing_styled(
+        0,
+        &[Pt::new(100.0, 500.0), Pt::new(180.0, 520.0)],
+        ANNOT_PALETTE[2].stroke,
+        3.8,
+    )
+    .unwrap();
+    v.add_shape_styled(
+        0,
+        Shape::Arrow,
+        Pt::new(120.0, 400.0),
+        Pt::new(260.0, 460.0),
+        ANNOT_PALETTE[1].stroke,
+        2.0,
+    )
+    .unwrap();
+    assert!(v.is_dirty());
+    let annots = v.annotations(0);
+    assert_eq!(annots.len(), 2);
+    assert_eq!(annots[0].subtype, "Ink");
+    assert_eq!(annots[1].subtype, "Line");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn tab_bar_and_toolbar_hit_testing_matches_ci_coords() {
+    let (w, h) = (1400usize, 900usize);
+    let mut px = vec![0u32; w * h];
+    let mut cv = Canvas { px: &mut px, w, h };
+    let Some(mut text) = Text::new(false) else {
+        // Headless CI without system fonts can skip rasterizer text hit checks.
+        return;
+    };
+
+    let tabs = [
+        TabItem { title: "thesis.pdf", dirty: false, active: true },
+        TabItem { title: "notes.pdf", dirty: true, active: false },
+    ];
+    let tb_tabs = draw_tab_bar(&mut cv, &mut text, &tabs, None, 1.0);
+    let tab_h = TabBar::height(1.0) as i32;
+    assert_eq!(tab_h, 34);
+    assert_eq!(tb_tabs.hit(40.0, 18.0), Some(TabHit::Select(0)));
+    assert_eq!(tb_tabs.hit(250.0, 18.0), Some(TabHit::Select(1)));
+    assert_eq!(tb_tabs.tab_at(250.0, 18.0), Some(1));
+    // Close button on the right edge of tab 0 (~x=200)
+    assert_eq!(tb_tabs.hit(203.0, 18.0), Some(TabHit::Close(0)));
+    // New tab '+' button right after tab 1 (~x=445)
+    assert_eq!(tb_tabs.hit(445.0, 18.0), Some(TabHit::NewTab));
+
+    let st = ToolbarState {
+        has_doc: true,
+        page: 0,
+        pages: 5,
+        zoom_pct: 100.0,
+        dirty: true,
+        can_undo: true,
+        has_layers: true,
+        thumbs_on: false,
+        layers_on: false,
+        measures_on: false,
+        search_on: false,
+        goto: None,
+        placing: None,
+    };
+    let toolbar = draw_toolbar_at(&mut cv, &mut text, &st, None, tab_h, 1.0);
+    // Verify Linux Xvfb CI coordinates match AddText and Settings exactly.
+    assert_eq!(toolbar.hit(593.0, 56.0), Some(Tool::AddText));
+    assert_eq!(toolbar.hit(1375.0, 56.0), Some(Tool::Settings));
+    // Reload button sits to the left of Search (3 slots left of Settings).
+    assert_eq!(toolbar.hit(1375.0 - 38.0 * 3.0, 56.0), Some(Tool::Reload));
+
+    // Smoke-test welcome screen drawing.
+    draw_welcome(&mut cv, &mut text, 1.0);
+}
+
+#[test]
+fn action_bar_and_style_bar_hit_testing() {
+    let (w, h) = (900usize, 600usize);
+    let mut px = vec![0u32; w * h];
+    let mut cv = Canvas { px: &mut px, w, h };
+    let Some(mut text) = Text::new(false) else {
+        return;
+    };
+
+    let style = AnnotStyle::default();
+    let ab = ActionBar::layout_styled(&text, (300.0, 220.0, 520.0, 240.0), (w as i32, h as i32), style, 1.0);
+    ab.draw(&mut cv, &mut text, None, 1.0);
+    // Row 2 contains color swatches and width pills inside `ab.rect`.
+    let row2_y = (ab.rect.3 - 15) as f64;
+    let mut saw_color = false;
+    let mut saw_width = false;
+    for x in ab.rect.0..ab.rect.2 {
+        match ab.hit(x as f64, row2_y) {
+            Some(SelAction::SetColor(_)) => saw_color = true,
+            Some(SelAction::SetWidth(_)) => saw_width = true,
+            _ => {}
+        }
+    }
+    assert!(saw_color && saw_width);
+
+    let sb = draw_style_bar(&mut cv, style, false, None, 1.0);
+    let cy = ((sb.rect.1 + sb.rect.3) / 2) as f64;
+    let mut sb_color = false;
+    let mut sb_width = false;
+    for x in sb.rect.0..sb.rect.2 {
+        match sb.hit(x as f64, cy) {
+            Some(StyleHit::Color(_)) => sb_color = true,
+            Some(StyleHit::Width(_)) => sb_width = true,
+            None => {}
+        }
+    }
+    assert!(sb_color && sb_width);
+}
+
+#[test]
+#[ignore]
+fn render_visual_preview() {
+    let Ok(out_path) = std::env::var("COTA_PREVIEW_PNG") else {
+        return;
+    };
+    let (w, h) = (1400usize, 820usize);
+    let mut px = vec![0x262932u32; w * h];
+    let mut text = Text::new(false).expect("system font required for visual preview");
+
+    // Draw a crisp mock PDF paper sheet in the viewport so we see contrast & floating controls.
+    let tab_h = TabBar::height(1.0) as i32;
+    let bar_h = visor_core::ui::Toolbar::height(1.0) as i32;
+    let top = (tab_h + bar_h) as usize;
+    {
+        let mut cv = Canvas { px: &mut px, w, h };
+        // Paper shadow & sheet
+        cv.rrect(366.0, (top + 36) as f32, 1044.0, (h - 24) as f32, 4.0, 0x16181F);
+        cv.rrect(360.0, (top + 30) as f32, 1040.0, (h - 30) as f32, 3.0, 0xFFFFFF);
+        text.draw(&mut cv, 420.0, (top + 100) as f32, "LaTeX Paper Draft — Section 3: Results", 24.0, 0x111827);
+        text.draw(&mut cv, 420.0, (top + 142) as f32, "Auto-reloads instantly when pdflatex finishes compiling while keeping", 15.0, 0x374151);
+        text.draw(&mut cv, 420.0, (top + 166) as f32, "your exact scroll offset and zoom level untouched.", 15.0, 0x374151);
+        // Simulated selected text highlight
+        cv.fill(420, (top + 286) as i32, 760, (top + 308) as i32, 0xCBE0FF);
+        text.draw(&mut cv, 420.0, (top + 302) as f32, "Custom highlight, underline & strikeout styles", 16.0, 0x111827);
+        // Simulated colored highlight & thick underline examples
+        cv.fill(420, (top + 356) as i32, 700, (top + 378) as i32, 0x8CF0A6);
+        text.draw(&mut cv, 420.0, (top + 372) as f32, "Green highlight with Multiply blending", 15.0, 0x111827);
+        text.draw(&mut cv, 420.0, (top + 412) as f32, "Thick vivid blue underline annotation", 15.0, 0x111827);
+        cv.fill(420, (top + 416) as i32, 680, (top + 420) as i32, 0x2670E6);
+    }
+
+    // Draw floating StyleBar & styled ActionBar inside the document viewport.
+    {
+        let vh = h - top;
+        let mut view = vec![0u32; w * vh];
+        view.copy_from_slice(&px[top * w..]);
+        let mut vcv = Canvas { px: &mut view, w, h: vh };
+        let style = AnnotStyle {
+            markup_color: 1, // Green
+            markup_width: 2, // Thick
+            draw_color: 2,   // Blue
+            draw_width: 1,   // Medium
+            cover_color: 0,
+        };
+        let _ = draw_style_bar(&mut vcv, style, false, None, 1.0);
+        let ab = ActionBar::layout_styled(&text, (420.0, 286.0, 760.0, 308.0), (w as i32, vh as i32), style, 1.0);
+        ab.draw(&mut vcv, &mut text, None, 1.0);
+        px[top * w..].copy_from_slice(&view);
+    }
+
+    // Draw TabBar + modernized Toolbar on top.
+    {
+        let mut cv = Canvas { px: &mut px, w, h };
+        let tabs = [
+            TabItem { title: "thesis_v3.pdf", dirty: false, active: true },
+            TabItem { title: "architecture_plan.pdf", dirty: true, active: false },
+            TabItem { title: "references_2026.pdf", dirty: false, active: false },
+        ];
+        let _ = draw_tab_bar(&mut cv, &mut text, &tabs, Some((320.0, 18.0)), 1.0);
+        let st = ToolbarState {
+            has_doc: true,
+            page: 2,
+            pages: 18,
+            zoom_pct: 125.0,
+            dirty: true,
+            can_undo: true,
+            has_layers: true,
+            thumbs_on: false,
+            layers_on: false,
+            measures_on: false,
+            search_on: false,
+            goto: None,
+            placing: Some(Tool::Pen),
+        };
+        let _ = draw_toolbar_at(&mut cv, &mut text, &st, Some((1261.0, 56.0)), tab_h, 1.0);
+    }
+
+    // Encode 0RGB buffer into PNG via motor's Pixmap.
+    let mut pm = visor_core::motor::render::Pixmap::new(w as u32, h as u32);
+    for (i, &c) in px.iter().enumerate() {
+        pm.data[i * 4] = ((c >> 16) & 0xFF) as u8;
+        pm.data[i * 4 + 1] = ((c >> 8) & 0xFF) as u8;
+        pm.data[i * 4 + 2] = (c & 0xFF) as u8;
+        pm.data[i * 4 + 3] = 255;
+    }
+    std::fs::write(&out_path, pm.encode_png()).unwrap();
+}

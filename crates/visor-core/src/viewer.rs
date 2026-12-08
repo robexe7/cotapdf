@@ -983,8 +983,42 @@ impl Viewer {
 
     /// Cambia el documento por otra versiÃ³n (tras editar o deshacer) sin
     /// mover la vista: mismas pÃ¡ginas, mismo zoom y posiciÃ³n, mismas capas.
+    /// Reloads the PDF from `path` (e.g. after external LaTeX recompilation),
+    /// preserving the current zoom and scroll position clamped to the updated
+    /// document bounds. Leaves the current view intact if the file cannot yet
+    /// be parsed (for example, while an external compiler is mid-write).
+    pub fn reload_from_disk(&mut self, path: &Path, password: &[u8]) -> motor::Result<()> {
+        let doc = Document::open_with_password(path, password)?;
+        let saved_x = self.x;
+        let saved_y = self.y;
+        let saved_zoom = self.zoom;
+        let saved_settled = self.settled;
+        let signed = motor::forms::is_signed(&doc);
+        self.replace_doc(doc, Scope::All)?;
+        self.zoom = saved_zoom;
+        self.settled = saved_settled;
+        self.set_scroll_x(saved_x);
+        self.set_scroll_y(saved_y);
+        self.history.clear();
+        self.redo_history.clear();
+        self.dirty = false;
+        self.saved_rev = self.rev;
+        self.edits = 0;
+        self.signed = signed;
+        self.edit_ok = false;
+        *self.measure_cache.lk() = None;
+        if let Some(n) = path.file_name() {
+            self.title = n.to_string_lossy().into_owned();
+        }
+        Ok(())
+    }
+
     fn replace_document(&mut self, bytes: Vec<u8>, scope: Scope) -> motor::Result<()> {
         let doc = Document::from_bytes(bytes)?;
+        self.replace_doc(doc, scope)
+    }
+
+    fn replace_doc(&mut self, doc: Document, scope: Scope) -> motor::Result<()> {
         // La visibilidad de las capas que el usuario cambiÃ³.
         let old_layers = self.engine.shared.doc.layers();
         for l in &old_layers {
@@ -1290,16 +1324,26 @@ impl Viewer {
 
     /// Marca el texto seleccionado (resaltar, subrayar, tachar...).
     pub fn markup_selection(&mut self, kind: Markup) -> motor::Result<()> {
-        let sel = self
-            .selection
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
         let rgb = match kind {
             Markup::Highlight => [1.0, 0.83, 0.0],
             Markup::Underline => [0.1, 0.35, 0.9],
             Markup::StrikeOut => [0.85, 0.1, 0.1],
             Markup::Squiggly => [0.85, 0.1, 0.1],
         };
+        self.markup_selection_styled(kind, rgb, 1.0)
+    }
+
+    /// Marks the selected text with a custom RGB color (`0..=1`) and thickness multiplier.
+    pub fn markup_selection_styled(
+        &mut self,
+        kind: Markup,
+        rgb: [f32; 3],
+        width_scale: f64,
+    ) -> motor::Result<()> {
+        let sel = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| motor::Error::invalid("no hay texto seleccionado"))?;
         let (s, e) = sel.ordered();
         let mut bytes: Option<Vec<u8>> = None;
         for p in s.0..=e.0 {
@@ -1311,13 +1355,19 @@ impl Viewer {
             if quads.is_empty() {
                 continue;
             }
-            // Cada pÃ¡gina se aÃ±ade sobre el resultado de la anterior.
             let next = match &bytes {
                 Some(prev) => {
                     let d = Document::from_bytes(prev.clone())?;
-                    motor::annot::add_markup(&d, p, &quads, kind, rgb)?
+                    motor::annot::add_markup_styled(&d, p, &quads, kind, rgb, width_scale)?
                 }
-                None => motor::annot::add_markup(&self.engine.shared.doc, p, &quads, kind, rgb)?,
+                None => motor::annot::add_markup_styled(
+                    &self.engine.shared.doc,
+                    p,
+                    &quads,
+                    kind,
+                    rgb,
+                    width_scale,
+                )?,
             };
             bytes = Some(next);
         }
@@ -1335,13 +1385,37 @@ impl Viewer {
 
     /// Forma entre dos puntos de la pÃ¡gina.
     pub fn add_shape(&mut self, page: usize, kind: Shape, a: Pt, b: Pt) -> motor::Result<()> {
-        let b = motor::annot::add_shape(&self.engine.shared.doc, page, kind, a, b, 1.5, DRAW_COLOR, None)?;
+        self.add_shape_styled(page, kind, a, b, DRAW_COLOR, 1.5)
+    }
+
+    /// Shape between two page points with custom stroke color & width (in PDF points).
+    pub fn add_shape_styled(
+        &mut self,
+        page: usize,
+        kind: Shape,
+        a: Pt,
+        b: Pt,
+        rgb: [f32; 3],
+        width: f64,
+    ) -> motor::Result<()> {
+        let b = motor::annot::add_shape(&self.engine.shared.doc, page, kind, a, b, width, rgb, None)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 
-    /// Dibujo a mano alzada (un trazo).
+    /// Freehand drawing stroke using default color & width.
     pub fn add_drawing(&mut self, page: usize, stroke: &[Pt]) -> motor::Result<()> {
-        let b = motor::annot::add_ink(&self.engine.shared.doc, page, &[stroke.to_vec()], 1.5, DRAW_COLOR)?;
+        self.add_drawing_styled(page, stroke, DRAW_COLOR, 1.5)
+    }
+
+    /// Freehand drawing stroke with custom color & width (in PDF points).
+    pub fn add_drawing_styled(
+        &mut self,
+        page: usize,
+        stroke: &[Pt],
+        rgb: [f32; 3],
+        width: f64,
+    ) -> motor::Result<()> {
+        let b = motor::annot::add_ink(&self.engine.shared.doc, page, &[stroke.to_vec()], width, rgb)?;
         self.apply_bytes(b, Scope::Annotations(vec![page]))
     }
 

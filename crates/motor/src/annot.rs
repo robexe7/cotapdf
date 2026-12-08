@@ -68,8 +68,21 @@ pub fn add_highlight(doc: &Document, page: usize, quads: &[[Pt; 4]], rgb: [f32; 
     add_markup(doc, page, quads, Markup::Highlight, rgb)
 }
 
-/// Marca de texto (resaltar, subrayar, tachar u ondulado) sobre `quads`.
+/// Text markup (highlight, underline, strikeout, or squiggly) over `quads`.
 pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    add_markup_styled(doc, page, quads, kind, rgb, 1.0)
+}
+
+/// Text markup over `quads` with a customizable stroke thickness multiplier
+/// (`width_scale`, e.g. `0.7` thin, `1.0` normal, `1.6` thick) for line markups.
+pub fn add_markup_styled(
+    doc: &Document,
+    page: usize,
+    quads: &[[Pt; 4]],
+    kind: Markup,
+    rgb: [f32; 3],
+    width_scale: f64,
+) -> Result<Vec<u8>> {
     if quads.is_empty() {
         return Err(Error::invalid("no hay nada que marcar"));
     }
@@ -84,6 +97,7 @@ pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, 
             y1 = y1.max(p.y as f64);
         }
     }
+    let scale = width_scale.clamp(0.4, 3.0);
     let mut c = Vec::new();
     let mut res = Dict::new();
     match kind {
@@ -115,8 +129,8 @@ pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, 
                 let uy = (t0.y - b0.y) as f64;
                 let h = (ux * ux + uy * uy).sqrt().max(0.1);
                 let at = |p: Pt, t: f64| (p.x as f64 + ux * t, p.y as f64 + uy * t);
-                // Grosor: proporcional a la letra, con un mínimo visible.
-                let th = (h * 0.065).max(0.6) / h;
+                // Line thickness proportional to glyph height, scaled by `width_scale`.
+                let th = (h * 0.065 * scale).max(0.6 * scale) / h;
                 match kind {
                     Markup::Underline | Markup::StrikeOut => {
                         // La línea base queda a ~20 % de la altura; la mitad de
