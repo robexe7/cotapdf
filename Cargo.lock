@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "motor"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aes",
  "flate2",
@@ -1399,14 +1399,14 @@ dependencies = [
 
 [[package]]
 name = "motor-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "motor",
 ]
 
 [[package]]
 name = "movil"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "android_logger",
  "jni 0.21.1",
@@ -2722,7 +2722,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "visor"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "arboard",
  "embed-resource",
@@ -2734,7 +2734,7 @@ dependencies = [
 
 [[package]]
 name = "visor-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "motor",
 ]
