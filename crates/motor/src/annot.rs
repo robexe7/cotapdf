@@ -626,9 +626,10 @@ impl AnnotInfo {
         !matches!(self.subtype.as_str(), "Link" | "Widget" | "Popup")
     }
 
-    /// Se le puede cambiar el tamaño arrastrando (rectángulos y elipses).
+    /// Whether the annotation can be resized by dragging its bounding handles
+    /// (rectangles, ellipses, and ink/signature annotations).
     pub fn resizable(&self) -> bool {
-        matches!(self.subtype.as_str(), "Square" | "Circle")
+        matches!(self.subtype.as_str(), "Square" | "Circle" | "Ink")
     }
 
     /// Rectángulo para tapar.
@@ -871,18 +872,12 @@ pub fn add_cover(doc: &Document, page: usize, a: Pt, b: Pt, rgb: [f32; 3]) -> Re
     up.apply(doc)
 }
 
-/// Cambia la caja de un rectángulo o una elipse (`rect` = caja exterior en
-/// coordenadas de la página) y rehace su apariencia con su color, relleno y
-/// grosor de siempre.
+/// Resizes a rectangle, ellipse, or ink/signature annotation to `rect` (outer
+/// bounding box in page coordinates) and rebuilds its `/AP` appearance stream.
 pub fn set_rect(doc: &Document, id: ObjRef, rect: [f64; 4]) -> Result<Vec<u8>> {
     writable(doc)?;
     let obj = doc.get(id)?;
     let mut d = obj.as_dict().cloned().ok_or_else(|| Error::invalid("no es una anotación"))?;
-    let ellipse = match d.get_name(b"Subtype") {
-        Some(b"Square") => false,
-        Some(b"Circle") => true,
-        _ => return Err(Error::invalid("solo se pueden redimensionar rectángulos y elipses")),
-    };
     let rect = [rect[0].min(rect[2]), rect[1].min(rect[3]), rect[0].max(rect[2]), rect[1].max(rect[3])];
     let color = |key: &[u8]| -> Option<[f32; 3]> {
         let a = d.get(key).and_then(|o| doc.resolve(o).ok()).and_then(|r| r.as_array().map(|a| a.to_vec()))?;
@@ -898,6 +893,128 @@ pub fn set_rect(doc: &Document, id: ObjRef, rect: [f64; 4]) -> Result<Vec<u8>> {
         .and_then(|o| doc.resolve(o).ok())
         .and_then(|b| b.as_dict().and_then(|b| b.get(b"W")).and_then(|w| w.as_f64()))
         .unwrap_or(1.0);
+
+    if d.get_name(b"Subtype") == Some(b"Ink") {
+        let ink_obj = d
+            .get(b"InkList")
+            .ok_or_else(|| Error::invalid("ink annotation missing InkList"))?;
+        let ink_res = doc.resolve(ink_obj)?;
+        let raw_strokes = ink_res
+            .as_array()
+            .ok_or_else(|| Error::invalid("invalid InkList"))?;
+        let mut strokes: Vec<Vec<(f64, f64)>> = Vec::with_capacity(raw_strokes.len());
+        let (mut sx0, mut sy0, mut sx1, mut sy1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for s in raw_strokes {
+            let s_res = doc.resolve(s)?;
+            let Some(nums) = s_res.as_array() else { continue };
+            let mut pts = Vec::new();
+            for pair in nums.chunks_exact(2) {
+                if let (Some(px), Some(py)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                    sx0 = sx0.min(px);
+                    sy0 = sy0.min(py);
+                    sx1 = sx1.max(px);
+                    sy1 = sy1.max(py);
+                    pts.push((px, py));
+                }
+            }
+            if !pts.is_empty() {
+                strokes.push(pts);
+            }
+        }
+        if strokes.is_empty() {
+            return Err(Error::invalid("empty InkList"));
+        }
+        let target_w = (rect[2] - rect[0]).max(4.0);
+        let target_h = (rect[3] - rect[1]).max(4.0);
+        let old_w = (sx1 - sx0).max(1e-3);
+        let old_h = (sy1 - sy0).max(1e-3);
+        let scale_hint = ((target_w / old_w).min(target_h / old_h)).sqrt();
+        let new_w = (w * scale_hint).clamp(0.5, 24.0);
+        let pad = (new_w * 0.6).min(target_w * 0.25).min(target_h * 0.25);
+        let (tx0, ty0, tx1, ty1) = (rect[0] + pad, rect[1] + pad, rect[2] - pad, rect[3] - pad);
+        let inner_w = (tx1 - tx0).max(1.0);
+        let inner_h = (ty1 - ty0).max(1.0);
+
+        let scaled: Vec<Vec<(f64, f64)>> = strokes
+            .iter()
+            .map(|st| {
+                st.iter()
+                    .map(|&(px, py)| {
+                        let nx = if (sx1 - sx0).abs() > 1e-3 {
+                            tx0 + (px - sx0) / (sx1 - sx0) * inner_w
+                        } else {
+                            (tx0 + tx1) * 0.5
+                        };
+                        let ny = if (sy1 - sy0).abs() > 1e-3 {
+                            ty0 + (py - sy0) / (sy1 - sy0) * inner_h
+                        } else {
+                            (ty0 + ty1) * 0.5
+                        };
+                        (nx, ny)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let rgb = color(b"C").unwrap_or([0.06, 0.12, 0.35]);
+        let highlighter = d
+            .get(b"Subj")
+            .and_then(|o| o.as_string())
+            .map(text_string)
+            .is_some_and(|s| s == "Subrayador");
+        let mut c = Vec::new();
+        let mut res = Dict::new();
+        if highlighter {
+            c.extend_from_slice(b"/GS0 gs ");
+            let mut gs = Dict::new();
+            gs.insert(b"BM".to_vec(), Object::Name(b"Multiply".to_vec()));
+            let mut gss = Dict::new();
+            gss.insert(b"GS0".to_vec(), Object::Dict(gs));
+            res.insert(b"ExtGState".to_vec(), Object::Dict(gss));
+        }
+        rgb_op(&mut c, rgb, b"RG");
+        write_real(new_w, &mut c);
+        c.extend_from_slice(b" w 1 J 1 j\n");
+        for s in &scaled {
+            for (i, &(px, py)) in s.iter().enumerate() {
+                write_real(px, &mut c);
+                c.push(b' ');
+                write_real(py, &mut c);
+                c.extend_from_slice(if i == 0 { b" m\n" } else { b" l\n" });
+            }
+            if s.len() == 1 {
+                write_real(s[0].0 + 0.01, &mut c);
+                c.push(b' ');
+                write_real(s[0].1, &mut c);
+                c.extend_from_slice(b" l\n");
+            }
+            c.extend_from_slice(b"S\n");
+        }
+        let mut up = Update::new(doc);
+        let ap = up.add(appearance(rect, &c, res));
+        d.insert(b"Rect".to_vec(), Object::Array(rect.iter().map(|&v| real(v)).collect()));
+        d.insert(
+            b"InkList".to_vec(),
+            Object::Array(
+                scaled
+                    .iter()
+                    .map(|s| Object::Array(s.iter().flat_map(|&(px, py)| [real(px), real(py)]).collect()))
+                    .collect(),
+            ),
+        );
+        let mut bs = Dict::new();
+        bs.insert(b"W".to_vec(), real(new_w));
+        d.insert(b"BS".to_vec(), Object::Dict(bs));
+        set_ap(&mut d, ap);
+        up.set(id, Object::Dict(d));
+        return up.apply(doc);
+    }
+
+    let ellipse = match d.get_name(b"Subtype") {
+        Some(b"Square") => false,
+        Some(b"Circle") => true,
+        _ => return Err(Error::invalid("solo se pueden redimensionar rectángulos, elipses y firmas")),
+    };
     let (stroke_rgb, fill) = (color(b"C"), color(b"IC"));
     let m = w / 2.0;
     let inner = [rect[0] + m, rect[1] + m, rect[2] - m, rect[3] - m];

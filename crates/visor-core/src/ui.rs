@@ -3992,21 +3992,35 @@ pub struct SignPad {
 }
 
 impl SignPad {
-    /// Panel centrado en una ventana de `w`×`h`.
+    /// Modal signature drawing dialog centered in a `w`×`h` window.
     pub fn new(w: i32, h: i32, scale: f32) -> SignPad {
+        use crate::i18n::pick;
         let pw = ((560.0 * scale) as i32).min(w - 20);
         let ph = (320.0 * scale) as i32;
         let x0 = (w - pw) / 2;
         let y0 = ((h - ph) / 2).max(10);
         let m = (20.0 * scale) as i32;
-        let area = (x0 + m, y0 + (44.0 * scale) as i32, x0 + pw - m, y0 + ph - (64.0 * scale) as i32);
-        let bh = (32.0 * scale) as i32;
+        let area = (x0 + m, y0 + (46.0 * scale) as i32, x0 + pw - m, y0 + ph - (66.0 * scale) as i32);
+        let bh = (34.0 * scale) as i32;
         let by = y0 + ph - m / 2 - bh - (6.0 * scale) as i32;
-        let bw = (110.0 * scale) as i32;
+        let bw = (124.0 * scale) as i32;
+        let gap = (10.0 * scale) as i32;
         let buttons = vec![
-            (PadButton::Clear, "Borrar", (x0 + m, by, x0 + m + bw, by + bh)),
-            (PadButton::Cancel, "Cancelar", (x0 + pw - m - 2 * bw - 10, by, x0 + pw - m - bw - 10, by + bh)),
-            (PadButton::Accept, "Usar firma", (x0 + pw - m - bw, by, x0 + pw - m, by + bh)),
+            (
+                PadButton::Clear,
+                pick("Clear", "Borrar", "Löschen", "Effacer", "Limpar", "Cancella"),
+                (x0 + m, by, x0 + m + (104.0 * scale) as i32, by + bh),
+            ),
+            (
+                PadButton::Cancel,
+                pick("Cancel", "Cancelar", "Abbrechen", "Annuler", "Cancelar", "Annulla"),
+                (x0 + pw - m - 2 * bw - gap, by, x0 + pw - m - bw - gap, by + bh),
+            ),
+            (
+                PadButton::Accept,
+                pick("Use signature", "Usar firma", "Verwenden", "Utiliser", "Usar assinatura", "Usa firma"),
+                (x0 + pw - m - bw, by, x0 + pw - m, by + bh),
+            ),
         ];
         SignPad {
             strokes: Vec::new(),
@@ -4067,18 +4081,47 @@ impl SignPad {
     }
 
     pub fn draw(&self, cv: &mut Canvas, text: &mut Text, mouse: Option<(f64, f64)>, scale: f32) {
-        // Oscurece lo de detrás.
+        use crate::i18n::pick;
+        // Dim the background behind the modal dialog.
         for p in cv.px.iter_mut() {
             let (r, g, b) = (*p >> 16 & 0xFF, *p >> 8 & 0xFF, *p & 0xFF);
             *p = (r * 2 / 5) << 16 | (g * 2 / 5) << 8 | (b * 2 / 5);
         }
         let (x0, y0, x1, y1) = self.rect;
-        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 10.0 * scale, BG, BORDER);
-        text.draw(cv, x0 as f32 + 20.0 * scale, y0 as f32 + 28.0 * scale, "Dibuja tu firma", 15.0 * scale, TEXT);
+        cv.rrect_framed(x0 as f32, y0 as f32, x1 as f32, y1 as f32, 12.0 * scale, BG, BORDER);
+        let title = pick(
+            "Draw your signature",
+            "Dibuja tu firma",
+            "Unterschrift zeichnen",
+            "Dessinez votre signature",
+            "Desenhe sua assinatura",
+            "Disegna la tua firma",
+        );
+        text.draw(cv, x0 as f32 + 20.0 * scale, y0 as f32 + 30.0 * scale, title, 15.0 * scale, TEXT);
         let (a0, a1, a2, a3) = self.area;
-        cv.rrect(a0 as f32, a1 as f32, a2 as f32, a3 as f32, 6.0 * scale, 0xFFFFFF);
-        // Línea de firma.
-        cv.fill(a0 + 20, a3 - (40.0 * scale) as i32, a2 - 20, a3 - (40.0 * scale) as i32 + 1, 0xB0B4BC);
+        cv.rrect(a0 as f32, a1 as f32, a2 as f32, a3 as f32, 8.0 * scale, 0xFFFFFF);
+        // Baseline guide.
+        cv.fill(a0 + 20, a3 - (40.0 * scale) as i32, a2 - 20, a3 - (40.0 * scale) as i32 + 1, 0xC6CBD4);
+        if self.strokes.is_empty() {
+            let hint = pick(
+                "Sign here with your mouse or trackpad",
+                "Firma aquí con el ratón o trackpad",
+                "Hier mit Maus oder Trackpad unterschreiben",
+                "Signez ici avec la souris ou le trackpad",
+                "Assine aqui com o mouse ou trackpad",
+                "Firma qui con il mouse o il trackpad",
+            );
+            let hsz = 13.0 * scale;
+            let hw = text.width(hint, hsz);
+            text.draw(
+                cv,
+                (a0 + a2) as f32 * 0.5 - hw * 0.5,
+                (a1 + a3) as f32 * 0.5 - 6.0 * scale,
+                hint,
+                hsz,
+                0x9CA3AF,
+            );
+        }
         for s in &self.strokes {
             let pts: Vec<(f32, f32)> = s.iter().map(|&(x, y)| (x + a0 as f32, y + a1 as f32)).collect();
             draw_stroke(cv, &pts, 2.6 * scale, 0x10204A);
@@ -4089,13 +4132,153 @@ impl SignPad {
             let col = match (accent, hover == Some(*b)) {
                 (true, true) => 0x5E9BFF,
                 (true, false) => ACCENT,
-                (false, true) => 0x3E424D,
+                (false, true) => HOVER,
                 (false, false) => BUTTON,
             };
-            cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 6.0 * scale, col);
+            cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 7.0 * scale, col);
             let size = 13.0 * scale;
             let lw = text.width(label, size);
-            text.draw(cv, (r.0 + r.2) as f32 / 2.0 - lw / 2.0, (r.1 + r.3) as f32 / 2.0 + size * 0.36, label, size, 0xFFFFFF);
+            text.draw(
+                cv,
+                (r.0 + r.2) as f32 / 2.0 - lw / 2.0,
+                (r.1 + r.3) as f32 / 2.0 + size * 0.36,
+                label,
+                size,
+                0xFFFFFF,
+            );
         }
     }
+}
+
+/// Actions in the floating signature placement bar (resize before placing,
+/// redraw/change saved signature, or delete stored signature).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignBarHit {
+    Smaller,
+    Larger,
+    Redraw,
+    DeleteSaved,
+}
+
+/// Rendered floating bar shown at the top of the document viewport while
+/// placing a saved signature.
+pub struct SignBar {
+    pub rect: IRect,
+    items: Vec<(SignBarHit, IRect)>,
+}
+
+impl SignBar {
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x as i32, y as i32);
+        x >= self.rect.0 && x < self.rect.2 && y >= self.rect.1 && y < self.rect.3
+    }
+
+    pub fn hit(&self, x: f64, y: f64) -> Option<SignBarHit> {
+        let (x, y) = (x as i32, y as i32);
+        self.items
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(h, _)| *h)
+    }
+}
+
+/// Draws the floating signature toolbar: live width adjustment (`−  150pt  +`),
+/// `Change signature`, and `Delete`.
+pub fn draw_sign_bar(
+    cv: &mut Canvas,
+    text: &mut Text,
+    sign_width_pt: f64,
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> SignBar {
+    use crate::i18n::pick;
+    let size = 12.5 * scale;
+    let pad = (8.0 * scale) as i32;
+    let btn_pad = (10.0 * scale) as i32;
+    let step_w = (28.0 * scale) as i32;
+    let val_lbl = format!("{:.0} pt", sign_width_pt);
+    let val_w = (text.width(&val_lbl, size) as i32 + (12.0 * scale) as i32).max((52.0 * scale) as i32);
+    let sep_w = (12.0 * scale) as i32;
+    let redraw_lbl = pick(
+        "Change signature",
+        "Cambiar firma",
+        "Unterschrift ändern",
+        "Changer de signature",
+        "Alterar assinatura",
+        "Cambia firma",
+    );
+    let delete_lbl = pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina");
+    let redraw_w = text.width(redraw_lbl, size) as i32 + btn_pad * 2;
+    let delete_w = text.width(delete_lbl, size) as i32 + btn_pad * 2;
+    let h = (36.0 * scale) as i32;
+    let w = pad * 2 + step_w * 2 + val_w + sep_w + redraw_w + (6.0 * scale) as i32 + delete_w;
+    let x0 = ((cv.w as i32 - w) / 2).max(8);
+    let y0 = (10.0 * scale) as i32;
+    let rect = (x0, y0, x0 + w, y0 + h);
+
+    cv.rrect_framed(x0 as f32, y0 as f32, (x0 + w) as f32, (y0 + h) as f32, 10.0 * scale, SURFACE_DARK, BORDER);
+
+    let mut items = Vec::new();
+    let mut x = x0 + pad;
+    let by0 = y0 + (4.0 * scale) as i32;
+    let by1 = y0 + h - (4.0 * scale) as i32;
+    let cy = (by0 + by1) as f32 * 0.5;
+    let base = cy + size * 0.35;
+    let is_over = |r: IRect| {
+        mouse.is_some_and(|(mx, my)| {
+            let (ix, iy) = (mx as i32, my as i32);
+            ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+        })
+    };
+
+    // '−' smaller button
+    let r_minus = (x, by0, x + step_w, by1);
+    if is_over(r_minus) {
+        cv.rrect(r_minus.0 as f32, r_minus.1 as f32, r_minus.2 as f32, r_minus.3 as f32, 6.0 * scale, HOVER);
+    }
+    let mcx = (r_minus.0 + r_minus.2) as f32 * 0.5;
+    draw_stroke(cv, &[(mcx - 5.0 * scale, cy), (mcx + 5.0 * scale, cy)], (1.6 * scale).max(1.2), TEXT);
+    items.push((SignBarHit::Smaller, r_minus));
+    x += step_w;
+
+    // Width readout ("150 pt")
+    let vw = text.width(&val_lbl, size);
+    text.draw(cv, x as f32 + (val_w as f32 - vw) * 0.5, base, &val_lbl, size, TEXT);
+    x += val_w;
+
+    // '+' larger button
+    let r_plus = (x, by0, x + step_w, by1);
+    if is_over(r_plus) {
+        cv.rrect(r_plus.0 as f32, r_plus.1 as f32, r_plus.2 as f32, r_plus.3 as f32, 6.0 * scale, HOVER);
+    }
+    let pcx = (r_plus.0 + r_plus.2) as f32 * 0.5;
+    draw_stroke(cv, &[(pcx - 5.0 * scale, cy), (pcx + 5.0 * scale, cy)], (1.6 * scale).max(1.2), TEXT);
+    draw_stroke(cv, &[(pcx, cy - 5.0 * scale), (pcx, cy + 5.0 * scale)], (1.6 * scale).max(1.2), TEXT);
+    items.push((SignBarHit::Larger, r_plus));
+    x += step_w;
+
+    // Vertical divider
+    let sx = x + sep_w / 2;
+    cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
+    x += sep_w;
+
+    // 'Change signature' button
+    let r_redraw = (x, by0, x + redraw_w, by1);
+    if is_over(r_redraw) {
+        cv.rrect(r_redraw.0 as f32, r_redraw.1 as f32, r_redraw.2 as f32, r_redraw.3 as f32, 6.0 * scale, HOVER);
+    }
+    text.draw(cv, (r_redraw.0 + btn_pad) as f32, base, redraw_lbl, size, ACTIVE_ICON);
+    items.push((SignBarHit::Redraw, r_redraw));
+    x += redraw_w + (6.0 * scale) as i32;
+
+    // 'Delete' saved signature button
+    let r_del = (x, by0, x + delete_w, by1);
+    let over_del = is_over(r_del);
+    if over_del {
+        cv.rrect(r_del.0 as f32, r_del.1 as f32, r_del.2 as f32, r_del.3 as f32, 6.0 * scale, 0x452A30);
+    }
+    text.draw(cv, (r_del.0 + btn_pad) as f32, base, delete_lbl, size, if over_del { 0xFF8A8A } else { DIM });
+    items.push((SignBarHit::DeleteSaved, r_del));
+
+    SignBar { rect, items }
 }

@@ -10,9 +10,10 @@ use visor_core::motor::annot::{add_markup_styled, list, Markup, Shape};
 use visor_core::motor::render::geom::Pt;
 use visor_core::motor::Document;
 use visor_core::ui::{
-    draw_color_picker, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, hsv_to_u32, parse_hex,
-    u32_to_hsv, ActionBar, AnnotStyle, Canvas, ColorPickerState, PickerDrag, SelAction, StyleHit, StyleTarget, TabBar,
-    TabHit, TabItem, Text, Tool, ToolbarState, ANNOT_PALETTE,
+    draw_color_picker, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex,
+    hsv_to_u32, parse_hex, u32_to_hsv, ActionBar, AnnotStyle, Canvas, ColorPickerState, PadButton, PickerDrag,
+    SelAction, SignBarHit, SignPad, StyleHit, StyleTarget, TabBar, TabHit, TabItem, Text, Tool, ToolbarState,
+    ANNOT_PALETTE,
 };
 use visor_core::Viewer;
 
@@ -312,6 +313,87 @@ fn action_bar_and_style_bar_hit_testing() {
         layout.hit_drag(((wr.0 + wr.2) / 2) as f64, ((wr.1 + wr.3) / 2) as f64),
         Some(PickerDrag::Width)
     );
+}
+
+#[test]
+fn signature_ink_annotation_is_resizable_and_scales_strokes() {
+    let path = temp_pdf_path("sig_resize");
+    std::fs::write(&path, build_pdf(&["Signature line: ____________"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+
+    let strokes = vec![
+        vec![Pt::new(100.0, 200.0), Pt::new(250.0, 240.0)],
+        vec![Pt::new(140.0, 210.0), Pt::new(210.0, 220.0)],
+    ];
+    v.add_ink(0, &strokes, 1.6).unwrap();
+    let annots = v.annotations(0);
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].subtype, "Ink");
+    assert!(annots[0].resizable(), "placed Ink/signature must be resizable");
+
+    let new_rect = [120.0, 180.0, 200.0, 230.0];
+    v.resize_annot(0, annots[0].id, new_rect).unwrap();
+    let after = v.annotations(0);
+    assert_eq!(after.len(), 1);
+    for i in 0..4 {
+        assert!((after[0].rect[i] - new_rect[i]).abs() < 0.05);
+    }
+
+    // Verify all scaled InkList stroke points lie strictly inside the resized rect.
+    let doc = Document::from_bytes(v.document_data().to_vec()).unwrap();
+    let pts = visor_core::motor::annot::ink_points(&doc, after[0].id);
+    assert_eq!(pts.len(), 4);
+    for p in pts {
+        assert!(p.x as f64 >= new_rect[0] && p.x as f64 <= new_rect[2]);
+        assert!(p.y as f64 >= new_rect[1] && p.y as f64 <= new_rect[3]);
+    }
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn sign_pad_localized_and_sign_bar_hit_testing() {
+    visor_core::i18n::set(visor_core::i18n::Lang::En);
+    let (w, h) = (900usize, 600usize);
+    let mut px = vec![0u32; w * h];
+    let mut cv = Canvas { px: &mut px, w, h };
+    let Some(mut text) = Text::new(false) else {
+        return;
+    };
+
+    let pad = SignPad::new(w as i32, h as i32, 1.0);
+    pad.draw(&mut cv, &mut text, None, 1.0);
+    let mut saw_clear = false;
+    let mut saw_cancel = false;
+    let mut saw_accept = false;
+    for y in (0..h).step_by(6) {
+        for x in (0..w).step_by(6) {
+            match pad.hit(x as f64, y as f64) {
+                Some(PadButton::Clear) => saw_clear = true,
+                Some(PadButton::Cancel) => saw_cancel = true,
+                Some(PadButton::Accept) => saw_accept = true,
+                None => {}
+            }
+        }
+    }
+    assert!(saw_clear && saw_cancel && saw_accept);
+
+    let sb = draw_sign_bar(&mut cv, &mut text, 150.0, None, 1.0);
+    let cy = ((sb.rect.1 + sb.rect.3) / 2) as f64;
+    let mut saw_small = false;
+    let mut saw_large = false;
+    let mut saw_redraw = false;
+    let mut saw_del = false;
+    for x in sb.rect.0..sb.rect.2 {
+        match sb.hit(x as f64, cy) {
+            Some(SignBarHit::Smaller) => saw_small = true,
+            Some(SignBarHit::Larger) => saw_large = true,
+            Some(SignBarHit::Redraw) => saw_redraw = true,
+            Some(SignBarHit::DeleteSaved) => saw_del = true,
+            None => {}
+        }
+    }
+    assert!(saw_small && saw_large && saw_redraw && saw_del);
 }
 
 #[test]

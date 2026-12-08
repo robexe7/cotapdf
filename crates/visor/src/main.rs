@@ -20,13 +20,13 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_style_bar,
-    draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, group_layers, ActionBar, AnnotStyle, ColorPickerLayout,
-    ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, PanelAction, PickerDrag,
-    Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge, draw_stroke, draw_tag,
-    IRect, Menu, PadButton, SelAction, StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, annot_actions,
-    freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, ANNOT_PALETTE, COVER_PALETTE,
-    DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
+    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, EditorBox, draw_search_bar, draw_sign_bar,
+    draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex, group_layers, ActionBar, AnnotStyle,
+    ColorPickerLayout, ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow,
+    PanelAction, PickerDrag, Scrollbar, draw_annot_frame, draw_note_popup, handle_at, resized_box, draw_scale_badge,
+    draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, SignBar, SignBarHit, StyleBar, StyleHit, StyleTarget,
+    TabBar, TabHit, TabItem, annot_actions, freetext_actions, SignPad, Text, ThumbAction, Thumbs, Tool, Toolbar,
+    ToolbarState, ANNOT_PALETTE, COVER_PALETTE, DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
 };
 use visor_core::motor::annot::{AnnotInfo, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
@@ -94,6 +94,8 @@ struct App {
     active_tab: usize,
     tab_bar: Option<TabBar>,
     style_bar: Option<StyleBar>,
+    sign_bar: Option<SignBar>,
+    sign_width: f64,
     color_picker: Option<ColorPickerState>,
     color_picker_layout: Option<ColorPickerLayout>,
     annot_style: AnnotStyle,
@@ -377,6 +379,23 @@ fn save_signature(sig: &[Vec<(f32, f32)>]) {
         .map(|s| s.iter().map(|(x, y)| format!("{x:.4},{y:.4}")).collect::<Vec<_>>().join(" "))
         .collect();
     let _ = std::fs::write(p, text.join("\n"));
+}
+
+fn delete_saved_signature_file() {
+    if let Some(p) = signature_path() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn sign_place_hint() -> &'static str {
+    visor_core::i18n::pick(
+        "Click to place signature · +/− resize · N draw new · Esc cancel",
+        "Clic para colocar la firma · +/− tamaño · N dibujar otra · Esc cancela",
+        "Klicken zum Platzieren · +/− Größe · N neu zeichnen · Esc Abbrechen",
+        "Cliquez pour placer la signature · +/− taille · N redessiner · Échap annule",
+        "Clique para colocar a assinatura · +/− tamanho · N desenhar nova · Esc cancela",
+        "Fai clic per inserire la firma · +/− dimensione · N ridisegna · Esc annulla",
+    )
 }
 
 /// Tamaño (ancho, alto) normalizado de una firma.
@@ -1406,15 +1425,27 @@ impl App {
         self.text_target = TextTarget::Comment(a.id);
     }
 
-    /// Coloca la firma guardada centrada en el punto de la pantalla (lx, ly).
+    /// Places the saved signature centered at screen coordinates `(lx, ly)` using `self.sign_width`.
     fn place_signature(&mut self, lx: f64, ly: f64) {
+        let sign_w = self.sign_width;
         let (Some(sig), Some(v)) = (self.signature.clone(), self.viewer.as_mut()) else { return };
         let Some((page, c)) = v.page_point(lx, ly) else {
-            *self.status.lk() = Some("Coloca la firma dentro de una página".into());
+            *self.status.lk() = Some(
+                visor_core::i18n::pick(
+                    "Place the signature inside a page",
+                    "Coloca la firma dentro de una página",
+                    "Unterschrift innerhalb einer Seite platzieren",
+                    "Placez la signature sur une page",
+                    "Coloque a assinatura dentro de uma página",
+                    "Inserisci la firma all'interno di una pagina",
+                )
+                .into(),
+            );
             return;
         };
         let (w, h) = sig_size(&sig);
-        let k = SIGN_WIDTH / w as f64;
+        let k = sign_w / w as f64;
+        let stroke_w = (1.6 * (sign_w / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
         let strokes: Vec<Vec<visor_core::motor::render::geom::Pt>> = sig
             .iter()
             .map(|s| {
@@ -1428,9 +1459,17 @@ impl App {
                     .collect()
             })
             .collect();
-        let msg = match v.add_ink(page, &strokes, 1.6) {
-            Ok(()) => "Firma colocada. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
-            Err(e) => format!("No se pudo firmar: {e}"),
+        let msg = match v.add_ink(page, &strokes, stroke_w) {
+            Ok(()) => visor_core::i18n::pick(
+                "Signature placed (click to move or resize) · Ctrl+Z undo · Ctrl+S save",
+                "Firma colocada (clic para mover o cambiar tamaño) · Ctrl+Z deshace · Ctrl+S guarda",
+                "Unterschrift platziert (klicken zum Verschieben/Skalieren) · Strg+Z Rückgängig",
+                "Signature placée (cliquer pour déplacer/redimensionner) · Ctrl+Z annuler",
+                "Assinatura colocada (clique para mover ou redimensionar) · Ctrl+Z desfaz",
+                "Firma inserita (clic per spostare o ridimensionare) · Ctrl+Z annulla",
+            )
+            .to_string(),
+            Err(e) => format!("Could not place signature: {e}"),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1651,10 +1690,12 @@ impl App {
             ),
             Tool::Measure => self.open_measure_menu(),
             Tool::Sign => {
-                if self.signature.is_some() {
+                if self.place == Some(Place::Sign) {
+                    self.place = None;
+                    *self.status.lk() = None;
+                } else if self.signature.is_some() {
                     self.place = Some(Place::Sign);
-                    *self.status.lk() =
-                        Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
+                    *self.status.lk() = Some(sign_place_hint().into());
                 } else {
                     self.open_pad();
                 }
@@ -1876,7 +1917,7 @@ impl App {
                 _ => {}
             }
         }
-        // Colocando: Esc cancela; N dibuja otra firma.
+        // Placement mode: Esc cancels; when signing, N redraws and +/− resize live.
         if self.place.is_some() {
             match key.as_ref() {
                 Key::Named(NamedKey::Escape) => {
@@ -1887,6 +1928,16 @@ impl App {
                 }
                 Key::Character("n" | "N") if self.place == Some(Place::Sign) && !ctrl => {
                     self.open_pad();
+                    self.redraw();
+                    return;
+                }
+                Key::Character("+" | "=") if self.place == Some(Place::Sign) && !ctrl => {
+                    self.sign_width = (self.sign_width * 1.15).clamp(40.0, 420.0);
+                    self.redraw();
+                    return;
+                }
+                Key::Character("-") if self.place == Some(Place::Sign) && !ctrl => {
+                    self.sign_width = (self.sign_width / 1.15).clamp(40.0, 420.0);
                     self.redraw();
                     return;
                 }
@@ -2854,6 +2905,7 @@ impl App {
                 }
                 self.action_bar = None;
                 self.style_bar = None;
+                self.sign_bar = None;
                 self.color_picker_layout = None;
                 self.editor_box = None;
                 self.top_bar = None;
@@ -3200,18 +3252,32 @@ impl App {
                             ));
                         }
                     }
-                    // Firma siguiendo al ratón antes de colocarla.
+                    // Floating signature bar (resize / change / delete saved signature).
+                    if self.place == Some(Place::Sign)
+                        && self.signature.is_some()
+                        && self.top_bar.is_none()
+                        && self.viewer.is_some()
+                    {
+                        if let Some(t) = self.ui_text.as_mut() {
+                            self.sign_bar = Some(draw_sign_bar(&mut cv, t, self.sign_width, local, scale));
+                        }
+                    }
+                    // Live signature preview following the cursor before placing.
                     if let (Some(Place::Sign), Some(sig), Some(v), Some((mx, my))) =
                         (self.place, &self.signature, self.viewer.as_ref(), local)
                     {
-                        let (w, h) = sig_size(sig);
-                        let k = (SIGN_WIDTH * v.zoom()) as f32 / w;
-                        for s in sig {
-                            let pts: Vec<(f32, f32)> = s
-                                .iter()
-                                .map(|&(x, y)| (mx as f32 + (x - w / 2.0) * k, my as f32 - (y - h / 2.0) * k))
-                                .collect();
-                            draw_stroke(&mut cv, &pts, (1.6 * v.zoom()) as f32, 0x2A3C8A);
+                        let over_sign_bar = self.sign_bar.as_ref().is_some_and(|b| b.contains(mx, my));
+                        if !over_sign_bar {
+                            let (w, h) = sig_size(sig);
+                            let k = (self.sign_width * v.zoom()) as f32 / w;
+                            let stroke_w = (1.6 * (self.sign_width / SIGN_WIDTH).sqrt()).clamp(0.8, 3.6);
+                            for s in sig {
+                                let pts: Vec<(f32, f32)> = s
+                                    .iter()
+                                    .map(|&(x, y)| (mx as f32 + (x - w / 2.0) * k, my as f32 - (y - h / 2.0) * k))
+                                    .collect();
+                                draw_stroke(&mut cv, &pts, (stroke_w * v.zoom()) as f32, 0x2A3C8A);
+                            }
                         }
                     }
                     // Campo de formulario en edición y desplegable abierto.
@@ -3707,6 +3773,7 @@ impl App {
                 // Barras y paneles que reaccionan al ratón: repintar.
                 if self.action_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
+                    || self.sign_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.color_picker_layout.is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || position.y < z.top as f64 + 40.0
@@ -3874,8 +3941,7 @@ impl App {
                                         save_signature(&sig);
                                         self.signature = Some(sig);
                                         self.place = Some(Place::Sign);
-                                        *self.status.lk() =
-                                            Some("Clic para colocar la firma · N: dibujar otra · Esc cancela".into());
+                                        *self.status.lk() = Some(sign_place_hint().into());
                                     }
                                     self.pad = None;
                                 }
@@ -4005,6 +4071,48 @@ impl App {
                                 }
                                 StyleHit::Width(w) => {
                                     self.annot_style.draw_width_pt = DRAW_WIDTH_PRESETS[w.min(DRAW_WIDTH_PRESETS.len() - 1)];
+                                }
+                            }
+                            self.redraw();
+                        }
+                        return;
+                    }
+                }
+                // Floating signature placement bar (resize / change / delete saved signature).
+                if left_down && self.in_view() {
+                    if let Some(hit) = self
+                        .sign_bar
+                        .as_ref()
+                        .filter(|sb| sb.contains(lx, ly))
+                        .map(|sb| sb.hit(lx, ly))
+                    {
+                        if let Some(hit) = hit {
+                            match hit {
+                                SignBarHit::Smaller => {
+                                    self.sign_width = (self.sign_width / 1.15).clamp(40.0, 420.0);
+                                }
+                                SignBarHit::Larger => {
+                                    self.sign_width = (self.sign_width * 1.15).clamp(40.0, 420.0);
+                                }
+                                SignBarHit::Redraw => {
+                                    self.open_pad();
+                                }
+                                SignBarHit::DeleteSaved => {
+                                    delete_saved_signature_file();
+                                    self.signature = None;
+                                    self.place = None;
+                                    self.sign_width = SIGN_WIDTH;
+                                    *self.status.lk() = Some(
+                                        visor_core::i18n::pick(
+                                            "Saved signature deleted",
+                                            "Firma guardada eliminada",
+                                            "Gespeicherte Unterschrift gelöscht",
+                                            "Signature enregistrée supprimée",
+                                            "Assinatura salva excluída",
+                                            "Firma salvata eliminata",
+                                        )
+                                        .into(),
+                                    );
                                 }
                             }
                             self.redraw();
@@ -4342,6 +4450,8 @@ fn main() {
         active_tab: 0,
         tab_bar: None,
         style_bar: None,
+        sign_bar: None,
+        sign_width: SIGN_WIDTH,
         color_picker: None,
         color_picker_layout: None,
         annot_style: AnnotStyle::default(),
