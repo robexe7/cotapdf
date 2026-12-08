@@ -20,32 +20,36 @@ use std::sync::Arc;
 
 use softbuffer::{Context, Surface};
 use visor_core::ui::{
-    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, draw_rgba_preview, EditorAction, EditorBox,
-    draw_search_bar, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at, draw_welcome, format_hex,
-    group_layers, ActionBar, AnnotStyle, ColorPickerLayout, ColorPickerState, draw_scroll_bubble, BarButton, BarHits,
-    Canvas, LayerPanel, LayerRow, PanelAction, PickerDrag, Scrollbar, draw_annot_frame, draw_note_popup, handle_at,
+    draw_color_picker, draw_inline_editor_at, draw_input_bar_at, draw_link_pill, draw_rgba_preview, EditorAction,
+    EditorBox, draw_search_bar, draw_sign_bar, draw_style_bar, draw_tab_bar, draw_toolbar_at,
+    draw_welcome_with_recents, format_hex, group_layers, ActionBar, AnnotStyle, ColorPickerLayout,
+    ColorPickerState, draw_scroll_bubble, BarButton, BarHits, Canvas, LayerPanel, LayerRow, OutlineAction,
+    OutlinePanel, PanelAction, PickerDrag, RecentEntry, Scrollbar, draw_annot_frame, draw_note_popup, handle_at,
     resized_box, draw_scale_badge, draw_stroke, draw_tag, IRect, Menu, PadButton, SelAction, SignBar, SignBarHit,
     StyleBar, StyleHit, StyleTarget, TabBar, TabHit, TabItem, annot_actions, freetext_actions, SignPad, Text,
-    ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, ANNOT_PALETTE, COVER_PALETTE, DRAW_WIDTH_PRESETS,
-    MARKUP_WIDTH_PRESETS,
+    ThumbAction, Thumbs, Tool, Toolbar, ToolbarState, WelcomeHit, WelcomeHits, ANNOT_PALETTE, COVER_PALETTE,
+    DRAW_WIDTH_PRESETS, MARKUP_WIDTH_PRESETS,
 };
 use visor_core::motor::annot::{decode_image, AnnotInfo, ImageData, Markup, Shape};
 use visor_core::motor::measure::{Scale, ScaleSource, Trust};
 use visor_core::motor::medidas::{Kind as MKind, Measure};
+use visor_core::motor::nav::{LinkInfo, NavTarget};
 use visor_core::motor::ObjRef;
 use visor_core::panel_medidas::{build_rows, describe, MeasureAction, MeasurePanel, Row as MRow, ScaleLine};
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
 
+mod print;
 mod registro;
-use visor_core::Viewer;
+mod session;
+use visor_core::{PageLayout, PageTheme, Viewer};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
-use winit::window::{CursorIcon, Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, Window, WindowId};
 
 /// Aviso de los hilos de trabajo: hay mosaicos nuevos.
 struct Wake;
@@ -59,6 +63,7 @@ struct DocTab {
     watch_dirty_notified: bool,
     layers: Vec<LayerRow>,
     thumbs: Thumbs,
+    outlines: OutlinePanel,
     panel: LayerPanel,
     mpanel: MeasurePanel,
     search_open: bool,
@@ -146,6 +151,13 @@ struct App {
     /// Barra de herramientas (dónde quedó cada botón) y miniaturas.
     toolbar: Option<Toolbar>,
     thumbs: Thumbs,
+    outlines: OutlinePanel,
+    hover_link: Option<LinkInfo>,
+    welcome_hits: Option<WelcomeHits>,
+    session: session::SessionData,
+    page_theme: PageTheme,
+    page_layout: PageLayout,
+    fullscreen: bool,
     /// Escribiendo un número de página en el campo de la barra.
     goto_focus: bool,
     /// Barras de desplazamiento (vertical, horizontal) del último fotograma.
@@ -526,6 +538,7 @@ impl App {
                 watch_dirty_notified: self.watch_dirty_notified,
                 layers: std::mem::take(&mut self.layers),
                 thumbs: std::mem::replace(&mut self.thumbs, Thumbs::new()),
+                outlines: std::mem::take(&mut self.outlines),
                 panel: std::mem::replace(&mut self.panel, LayerPanel::new()),
                 mpanel: std::mem::replace(&mut self.mpanel, MeasurePanel::new()),
                 search_open: self.search_open,
@@ -557,6 +570,8 @@ impl App {
             self.watch_dirty_notified = tab.watch_dirty_notified;
             self.layers = tab.layers;
             self.thumbs = tab.thumbs;
+            self.outlines = tab.outlines;
+            self.hover_link = None;
             self.panel = tab.panel;
             self.mpanel = tab.mpanel;
             self.search_open = tab.search_open;
@@ -595,6 +610,9 @@ impl App {
             return false;
         }
         self.clear_transient_ui();
+        if let (Some(v), Some(p)) = (self.viewer.as_ref(), self.path.as_ref()) {
+            self.session.record(p, v.current_page(), v.scroll_v().0, v.zoom());
+        }
         self.viewer = None;
         self.path = None;
         self.active_password.clear();
@@ -602,6 +620,8 @@ impl App {
         self.watch_dirty_notified = false;
         self.layers.clear();
         self.thumbs = Thumbs::new();
+        self.outlines = OutlinePanel::default();
+        self.hover_link = None;
         self.panel = LayerPanel::new();
         self.mpanel = MeasurePanel::new();
         self.search_open = false;
@@ -627,6 +647,8 @@ impl App {
                 self.watch_dirty_notified = tab.watch_dirty_notified;
                 self.layers = tab.layers;
                 self.thumbs = tab.thumbs;
+                self.outlines = tab.outlines;
+                self.hover_link = None;
                 self.panel = tab.panel;
                 self.mpanel = tab.mpanel;
                 self.search_open = tab.search_open;
@@ -640,6 +662,7 @@ impl App {
                 *self.status.lk() = None;
             }
         }
+        self.save_session_state();
         self.update_title();
         self.redraw();
         true
@@ -809,6 +832,8 @@ impl App {
                 self.editing = None;
                 self.layers = group_layers(&v.layers());
                 self.thumbs = Thumbs::new();
+                self.outlines = OutlinePanel::default();
+                self.hover_link = None;
                 self.panel = LayerPanel::new();
                 self.mpanel = MeasurePanel::new();
                 self.search_open = false;
@@ -818,9 +843,22 @@ impl App {
                 // Documents with layers (CAD drawings) open with the layer panel visible.
                 self.panel.open = !self.layers.is_empty();
                 self.measure_edit = None;
+                v.set_page_theme(self.page_theme);
+                if self.page_layout != PageLayout::Single {
+                    v.set_page_layout(self.page_layout);
+                }
+                let saved_view = self.session.view_for(&path);
+                let z_cur = self.zones();
+                v.set_viewport(z_cur.vw, z_cur.vh);
+                if let Some((pg, sy, zm)) = saved_view {
+                    if zm > 0.0 {
+                        v.restore_view(pg, sy, zm);
+                    }
+                }
                 self.viewer = Some(v);
                 self.error = None;
                 self.locked = None;
+                self.save_session_state();
                 self.offer_recovery(&path);
             }
             Err(visor_core::motor::Error::Password) => {
@@ -917,9 +955,17 @@ impl App {
             .map(|w| (w.inner_size().width.max(1), w.inner_size().height.max(1)))
             .unwrap_or((1, 1));
         let scale = self.scale();
-        let top = (self.tab_bar_height() + Toolbar::height(scale)).min(h - 1);
+        let top = if self.fullscreen {
+            0
+        } else {
+            (self.tab_bar_height() + Toolbar::height(scale)).min(h - 1)
+        };
         let left = if self.viewer.is_some() {
-            self.thumbs.width(scale).min(w / 3)
+            if self.outlines.open {
+                self.outlines.width(scale).min(w / 3)
+            } else {
+                self.thumbs.width(scale).min(w / 3)
+            }
         } else {
             0
         };
@@ -958,7 +1004,140 @@ impl App {
 
     fn over_thumbs(&self) -> bool {
         let z = self.zones();
-        self.thumbs.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+        self.thumbs.open && !self.outlines.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    fn over_outlines(&self) -> bool {
+        let z = self.zones();
+        self.outlines.open && self.mouse.x < z.left as f64 && self.mouse.y >= z.top as f64
+    }
+
+    fn save_session_state(&mut self) {
+        if let (Some(v), Some(p)) = (self.viewer.as_ref(), self.path.as_ref()) {
+            self.session.record(p, v.current_page(), v.scroll_v().0, v.zoom());
+        }
+        let mut open_paths = Vec::new();
+        for (i, slot) in self.tabs.iter().enumerate() {
+            if i == self.active_tab {
+                if let Some(p) = &self.path {
+                    open_paths.push(p.clone());
+                }
+            } else if let Some(tab) = slot {
+                self.session.record(
+                    &tab.path,
+                    tab.viewer.current_page(),
+                    tab.viewer.scroll_v().0,
+                    tab.viewer.zoom(),
+                );
+                open_paths.push(tab.path.clone());
+            }
+        }
+        self.session.open_tabs = open_paths;
+        self.session.active_tab = self.active_tab;
+        self.session.save();
+    }
+
+    fn toggle_outlines(&mut self) {
+        if self.viewer.is_none() {
+            return;
+        }
+        if self.outlines.open {
+            self.outlines.open = false;
+        } else {
+            self.thumbs.open = false;
+            self.outlines.open = true;
+        }
+        self.redraw();
+    }
+
+    fn cycle_page_layout(&mut self) {
+        let next = self.page_layout.next();
+        self.page_layout = next;
+        visor_core::i18n::save_setting("page_layout", next.code());
+        if let Some(v) = &mut self.viewer {
+            v.set_page_layout(next);
+        }
+        for tab in self.tabs.iter_mut().flatten() {
+            tab.viewer.set_page_layout(next);
+        }
+        let label = match next {
+            PageLayout::Single => visor_core::i18n::pick("Layout: Single page", "Vista: Página única", "Layout: Einzelseite", "Affichage : Page unique", "Layout: Página única", "Layout: Pagina singola"),
+            PageLayout::Facing => visor_core::i18n::pick("Layout: 2-page spread", "Vista: Doble página", "Layout: Doppelseite", "Affichage : Double page", "Layout: Página dupla", "Layout: Doppia pagina"),
+            PageLayout::Book => visor_core::i18n::pick("Layout: Book view (cover + spreads)", "Vista: Libro (portada + dobles)", "Layout: Buchansicht", "Affichage : Livre (couverture + doubles)", "Layout: Livro (capa + duplas)", "Layout: Libro (copertina + doppie)"),
+        };
+        *self.status.lk() = Some(label.into());
+        self.update_title();
+        self.redraw();
+    }
+
+    fn cycle_page_theme(&mut self) {
+        let next = self.page_theme.next();
+        self.page_theme = next;
+        visor_core::i18n::save_setting("page_theme", next.code());
+        if let Some(v) = &mut self.viewer {
+            v.set_page_theme(next);
+        }
+        for tab in self.tabs.iter_mut().flatten() {
+            tab.viewer.set_page_theme(next);
+        }
+        let label = match next {
+            PageTheme::Normal => visor_core::i18n::pick("Reading theme: Normal", "Modo lectura: Normal", "Lesemodus: Normal", "Mode lecture : Normal", "Modo leitura: Normal", "Modalità lettura: Normale"),
+            PageTheme::Sepia => visor_core::i18n::pick("Reading theme: Sepia", "Modo lectura: Sepia", "Lesemodus: Sepia", "Mode lecture : Sépia", "Modo leitura: Sépia", "Modalità lettura: Seppia"),
+            PageTheme::Dark => visor_core::i18n::pick("Reading theme: Dark", "Modo lectura: Oscuro", "Lesemodus: Dunkel", "Mode lecture : Sombre", "Modo leitura: Escuro", "Modalità lettura: Scuro"),
+        };
+        *self.status.lk() = Some(label.into());
+        self.update_title();
+        self.redraw();
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.fullscreen = !self.fullscreen;
+        if let Some(win) = &self.window {
+            win.set_fullscreen(if self.fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            });
+        }
+        self.redraw();
+    }
+
+    fn print_current(&mut self) {
+        let Some(v) = self.viewer.as_ref() else { return };
+        let title = v.title().to_string();
+        let res = print::print_document(v, self.path.as_deref(), &title);
+        let msg = match res {
+            Ok(Some(count)) => match visor_core::i18n::current() {
+                visor_core::i18n::Lang::En => format!("Sent {count} page(s) to printer"),
+                visor_core::i18n::Lang::Es => format!("Enviadas {count} página(s) a la impresora"),
+                visor_core::i18n::Lang::De => format!("{count} Seite(n) an Drucker gesendet"),
+                visor_core::i18n::Lang::Fr => format!("{count} page(s) envoyée(s) à l'imprimante"),
+                visor_core::i18n::Lang::Pt => format!("{count} página(s) enviada(s) à impressora"),
+                visor_core::i18n::Lang::It => format!("{count} pagina/e inviata/e alla stampante"),
+            },
+            Ok(None) => return,
+            Err(e) => format!("Print error: {e}"),
+        };
+        *self.status.lk() = Some(msg);
+        self.update_title();
+        self.redraw();
+    }
+
+    fn follow_nav_target(&mut self, target: NavTarget) {
+        match target {
+            NavTarget::Page { page, y_pt } => {
+                if let Some(v) = &mut self.viewer {
+                    v.jump_to_dest(page, y_pt);
+                }
+            }
+            NavTarget::Uri(uri) => {
+                if let Err(e) = print::open_external_uri(&uri) {
+                    *self.status.lk() = Some(e);
+                }
+            }
+        }
+        self.update_title();
+        self.redraw();
     }
 
     fn open_pad(&mut self) {
@@ -1791,7 +1970,16 @@ impl App {
     /// Acción de un botón de la barra de herramientas.
     fn tool(&mut self, t: Tool) {
         match t {
-            Tool::Thumbs => self.thumbs.open = !self.thumbs.open,
+            Tool::Thumbs => {
+                if !self.thumbs.open {
+                    self.outlines.open = false;
+                }
+                self.thumbs.open = !self.thumbs.open;
+            }
+            Tool::Outlines => self.toggle_outlines(),
+            Tool::Spread => self.cycle_page_layout(),
+            Tool::PageTheme => self.cycle_page_theme(),
+            Tool::Print => self.print_current(),
             Tool::Open => self.open_files_dialog(),
             Tool::Reload => self.reload_current(false),
             Tool::Save => self.save(),
@@ -2291,8 +2479,28 @@ impl App {
                 self.switch_tab_delta(if self.mods.shift_key() { -1 } else { 1 });
             }
             Key::Named(NamedKey::F5) => self.reload_current(false),
+            Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+            Key::Named(NamedKey::ArrowLeft) if self.mods.alt_key() => {
+                if let Some(v) = &mut self.viewer {
+                    let _ = v.nav_back();
+                }
+            }
+            Key::Named(NamedKey::ArrowRight) if self.mods.alt_key() => {
+                if let Some(v) = &mut self.viewer {
+                    let _ = v.nav_forward();
+                }
+            }
+            Key::Character("d" | "D") if self.mods.alt_key() && !ctrl => {
+                self.cycle_page_theme();
+            }
             Key::Character(c) if ctrl => match c {
                 "o" | "O" | "t" | "T" => self.open_files_dialog(),
+                "p" | "P" => self.print_current(),
+                "b" | "B" => self.toggle_outlines(),
+                "g" | "G" => {
+                    self.goto_focus = true;
+                    self.goto.clear();
+                }
                 "r" | "R" => self.reload_current(false),
                 "+" | "=" => self.zoom_center(1.25),
                 "-" => self.zoom_center(0.8),
@@ -2305,6 +2513,7 @@ impl App {
                     }
                 }
                 "2" => self.viewer.as_mut().map(|v| v.fit_width()).unwrap_or(()),
+                "3" => self.cycle_page_layout(),
                 "l" | "L" => self.toggle_panel(),
                 "f" | "F" => self.search_open = true,
                 "c" | "C" => self.copy(),
@@ -2346,11 +2555,13 @@ impl App {
                     if !self.tabs.is_empty() {
                         self.close_tab(self.active_tab);
                     } else {
+                        self.save_session_state();
                         el.exit();
                     }
                 }
                 "q" | "Q" => {
                     if self.confirm_discard_all() {
+                        self.save_session_state();
                         el.exit();
                     }
                 }
@@ -2358,6 +2569,16 @@ impl App {
             },
             Key::Character(c) if c == "l" || c == "L" => self.toggle_panel(),
             Key::Character(c) if c == "m" || c == "M" => self.toggle_measures(),
+            Key::Character("j" | "J") if self.goto.is_empty() && !self.goto_focus => {
+                if let Some(v) = &mut self.viewer {
+                    v.scroll_by(0.0, 96.0);
+                }
+            }
+            Key::Character("k" | "K") if self.goto.is_empty() && !self.goto_focus => {
+                if let Some(v) = &mut self.viewer {
+                    v.scroll_by(0.0, -96.0);
+                }
+            }
             Key::Character(c) if c.chars().all(|ch| ch.is_ascii_digit()) => {
                 if self.goto.len() < 9 {
                     self.goto.push_str(c);
@@ -2388,6 +2609,10 @@ impl App {
                 self.thumb_action(ThumbAction::Delete);
             }
             Key::Named(NamedKey::Escape) => {
+                if self.fullscreen && self.goto.is_empty() && !self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
+                    self.toggle_fullscreen();
+                    return;
+                }
                 self.thumbs.selected.clear();
                 self.goto.clear();
                 self.goto_focus = false;
@@ -2401,7 +2626,11 @@ impl App {
             Key::Named(k) => {
                 let Some(v) = &mut self.viewer else { return };
                 match k {
-                    NamedKey::PageDown | NamedKey::Space => v.scroll_by(0.0, height * 0.9),
+                    NamedKey::PageDown => v.scroll_by(0.0, height * 0.9),
+                    NamedKey::Space => {
+                        let dir = if self.mods.shift_key() { -1.0 } else { 1.0 };
+                        v.scroll_by(0.0, height * 0.9 * dir);
+                    }
                     NamedKey::PageUp => v.scroll_by(0.0, -height * 0.9),
                     NamedKey::ArrowDown => v.scroll_by(0.0, 80.0),
                     NamedKey::ArrowUp => v.scroll_by(0.0, -80.0),
@@ -2963,8 +3192,27 @@ impl ApplicationHandler<Wake> for App {
         self.window = Some(window);
         self.surface = Some(surface);
         let initial = std::mem::take(&mut self.pending_open);
-        for p in initial {
-            self.open(p);
+        if initial.is_empty() {
+            // Restore previous session's open tabs when launching with no CLI files.
+            let prev_tabs: Vec<PathBuf> = self
+                .session
+                .open_tabs
+                .iter()
+                .filter(|p| p.is_file())
+                .take(8)
+                .cloned()
+                .collect();
+            let prev_active = self.session.active_tab;
+            for p in prev_tabs {
+                self.open(p);
+            }
+            if prev_active < self.tabs.len() {
+                self.activate_tab(prev_active);
+            }
+        } else {
+            for p in initial {
+                self.open(p);
+            }
         }
         self.update_title();
     }
@@ -3019,6 +3267,7 @@ impl App {
         match event {
             WindowEvent::CloseRequested => {
                 if self.confirm_discard_all() {
+                    self.save_session_state();
                     el.exit();
                 }
             }
@@ -3078,8 +3327,36 @@ impl App {
                                 w: vw,
                                 h: vh,
                             };
-                            draw_welcome(&mut cv, t, scale);
+                            let existing: Vec<(String, String, usize)> = self
+                                .session
+                                .existing_recents()
+                                .into_iter()
+                                .take(7)
+                                .map(|r| {
+                                    let name = r
+                                        .path
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| r.path.to_string_lossy().into_owned());
+                                    let folder = r
+                                        .path
+                                        .parent()
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_default();
+                                    (name, folder, r.page)
+                                })
+                                .collect();
+                            let entries: Vec<RecentEntry<'_>> = existing
+                                .iter()
+                                .map(|(n, f, p)| RecentEntry {
+                                    name: n.as_str(),
+                                    folder: f.as_str(),
+                                    page: *p,
+                                })
+                                .collect();
+                            self.welcome_hits = Some(draw_welcome_with_recents(&mut cv, t, &entries, local, scale));
                         } else {
+                            self.welcome_hits = None;
                             view_px.fill(0x20232B);
                         }
                         None
@@ -3646,6 +3923,14 @@ impl App {
                             }
                         }
                     }
+                    // Link destination preview pill in the bottom-left corner.
+                    if let (Some(link), Some(t)) = (&self.hover_link, self.ui_text.as_mut()) {
+                        let lbl = match &link.target {
+                            NavTarget::Uri(u) => u.clone(),
+                            NavTarget::Page { page, .. } => format!("Page {}", page + 1),
+                        };
+                        draw_link_pill(&mut cv, t, &lbl, scale);
+                    }
                     // Custom HSV / #HEX color & continuous width popover (above floating bars).
                     if let (Some(picker), Some(t)) = (&self.color_picker, self.ui_text.as_mut()) {
                         let keep = match picker.target {
@@ -3667,7 +3952,7 @@ impl App {
                         buf[o..o + vw].copy_from_slice(&self.view_buf[row * vw..(row + 1) * vw]);
                     }
                 }
-                // 2. Miniaturas a la izquierda.
+                // 2. Left sidebar: Bookmarks/Outlines or Page Thumbnails.
                 if z.left > 0 {
                     if let (Some(v), Some(t)) = (self.viewer.as_ref(), self.ui_text.as_mut()) {
                         let lw = z.left as usize;
@@ -3679,24 +3964,35 @@ impl App {
                         };
                         let m = (self.mouse.x < z.left as f64)
                             .then(|| (self.mouse.x as f32, (self.mouse.y - z.top as f64) as f32));
-                        let n = v.page_count();
-                        let cur = v.current_page();
-                        let (a, b) = self.thumbs.draw(
-                            &mut cv,
-                            t,
-                            n,
-                            cur,
-                            &|i| v.page_aspect(i),
-                            &|i| v.thumbnail(i),
-                            m,
-                            scale,
-                        );
-                        for row in 0..vh {
-                            let o = (row + z.top as usize) * fw;
-                            buf[o..o + lw].copy_from_slice(&self.thumb_buf[row * lw..(row + 1) * lw]);
-                        }
-                        if let Some(v) = self.viewer.as_mut() {
-                            v.want_thumbnails(a, b);
+                        if self.outlines.open {
+                            self.outlines.draw(&mut cv, t, v.outlines(), v.current_page(), m, scale);
+                            for row in 0..vh {
+                                let o = (row + z.top as usize) * fw;
+                                buf[o..o + lw].copy_from_slice(&self.thumb_buf[row * lw..(row + 1) * lw]);
+                            }
+                            if let Some(v) = self.viewer.as_mut() {
+                                v.want_thumbnails(1, 0);
+                            }
+                        } else {
+                            let n = v.page_count();
+                            let cur = v.current_page();
+                            let (a, b) = self.thumbs.draw(
+                                &mut cv,
+                                t,
+                                n,
+                                cur,
+                                &|i| v.page_aspect(i),
+                                &|i| v.thumbnail(i),
+                                m,
+                                scale,
+                            );
+                            for row in 0..vh {
+                                let o = (row + z.top as usize) * fw;
+                                buf[o..o + lw].copy_from_slice(&self.thumb_buf[row * lw..(row + 1) * lw]);
+                            }
+                            if let Some(v) = self.viewer.as_mut() {
+                                v.want_thumbnails(a, b);
+                            }
                         }
                     }
                 } else if let Some(v) = self.viewer.as_mut() {
@@ -3728,6 +4024,7 @@ impl App {
                 // Panel de firma (encima de todo, al final).
                 let pad_frame = self.pad.is_some();
                 // 4. Barra de herramientas (su ayuda puede caer sobre el documento).
+                if !self.fullscreen {
                 if let Some(t) = self.ui_text.as_mut() {
                     let st = match &self.viewer {
                         Some(v) => ToolbarState {
@@ -3739,9 +4036,13 @@ impl App {
                             can_undo: v.can_undo(),
                             has_layers: !self.layers.is_empty(),
                             thumbs_on: self.thumbs.open,
+                            outlines_on: self.outlines.open,
+                            has_outlines: v.has_outlines(),
                             layers_on: self.panel.open && !self.mpanel.open,
                             measures_on: self.mpanel.open,
                             search_on: self.search_open,
+                            page_layout: self.page_layout,
+                            page_theme: self.page_theme,
                             goto: (self.goto_focus || !self.goto.is_empty()).then(|| self.goto.clone()),
                             placing: self.place.map(|p| match p {
                                 Place::Text => Tool::AddText,
@@ -3759,18 +4060,10 @@ impl App {
                         },
                         None => ToolbarState {
                             has_doc: false,
-                            page: 0,
-                            pages: 0,
                             zoom_pct: 100.0,
-                            dirty: false,
-                            can_undo: false,
-                            has_layers: false,
-                            thumbs_on: false,
-                            layers_on: false,
-                            measures_on: false,
-                            search_on: false,
-                            goto: None,
-                            placing: None,
+                            page_layout: self.page_layout,
+                            page_theme: self.page_theme,
+                            ..Default::default()
                         },
                     };
                     let mut cv = Canvas {
@@ -3812,6 +4105,10 @@ impl App {
                     if let Some(sm) = &self.settings_menu {
                         sm.draw(&mut cv, t, m, scale);
                     }
+                }
+                } else {
+                    self.tab_bar = None;
+                    self.toolbar = None;
                 }
                 if pad_frame {
                     if let (Some(pad), Some(t)) = (self.pad.as_ref(), self.ui_text.as_mut()) {
@@ -3860,6 +4157,15 @@ impl App {
                         self.mpanel.wheel(dy as f32, &rows, h, scale);
                     } else {
                         self.panel.wheel(dy as f32, self.layers.len(), h, scale);
+                    }
+                    self.redraw();
+                    return;
+                }
+                if self.over_outlines() {
+                    let h = self.zones().vh;
+                    let scale = self.scale();
+                    if let Some(v) = self.viewer.as_ref() {
+                        self.outlines.wheel(dy as f32, v.outlines(), h, scale);
                     }
                     self.redraw();
                     return;
@@ -4021,7 +4327,8 @@ impl App {
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || position.y < z.top as f64 + 40.0
                     || self.mouse.y < z.top as f64 + 40.0
-                    || (self.thumbs.open && (position.x < z.left as f64 || self.mouse.x < z.left as f64))
+                    || ((self.thumbs.open || self.outlines.open) && (position.x < z.left as f64 || self.mouse.x < z.left as f64))
+                    || self.viewer.is_none()
                     || [self.scrollbars.0, self.scrollbars.1]
                         .iter()
                         .flatten()
@@ -4054,9 +4361,17 @@ impl App {
                     self.cursor_text = false;
                     self.cursor_field = false;
                 }
+                let link = (inside && self.place.is_none())
+                    .then(|| self.viewer.as_ref().and_then(|v| v.link_at(new.0, new.1)))
+                    .flatten();
+                if link != self.hover_link {
+                    self.hover_link = link.clone();
+                    self.redraw();
+                }
                 if !self.dragging && !self.cursor_cross && handle.is_none() {
                     let field = inside
-                        && (annot.as_ref().is_some_and(|(_, a)| !is_text_markup(&a.subtype))
+                        && (link.is_some()
+                            || annot.as_ref().is_some_and(|(_, a)| !is_text_markup(&a.subtype))
                             || self
                                 .viewer
                                 .as_ref()
@@ -4097,7 +4412,7 @@ impl App {
             }
             WindowEvent::MouseInput {
                 state,
-                button: button @ (MouseButton::Left | MouseButton::Middle),
+                button: button @ (MouseButton::Left | MouseButton::Middle | MouseButton::Right),
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
@@ -4530,6 +4845,49 @@ impl App {
                     self.redraw();
                     return;
                 }
+                // Welcome screen clicks (Open PDF button or Recent Files list).
+                if left_down && self.viewer.is_none() && self.mouse.y >= self.zones().top as f64 {
+                    if let Some(hit) = self.welcome_hits.as_ref().and_then(|wh| wh.hit(lx, ly)) {
+                        match hit {
+                            WelcomeHit::OpenFile => self.open_files_dialog(),
+                            WelcomeHit::Recent(idx) => {
+                                let p = self
+                                    .session
+                                    .existing_recents()
+                                    .get(idx)
+                                    .map(|r| r.path.clone());
+                                if let Some(path) = p {
+                                    self.open(path);
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
+                // Bookmarks / Table of Contents sidebar clicks.
+                if left_down && self.over_outlines() {
+                    let z = self.zones();
+                    let scale = self.scale();
+                    let (ox, oy) = (self.mouse.x as f32, (self.mouse.y - z.top as f64) as f32);
+                    let action = self
+                        .viewer
+                        .as_ref()
+                        .and_then(|v| self.outlines.click(ox, oy, v.outlines(), scale));
+                    if let Some(act) = action {
+                        match act {
+                            OutlineAction::Toggle(path) => {
+                                if let Some(v) = self.viewer.as_ref() {
+                                    self.outlines.toggle_node(path, v.outlines());
+                                }
+                            }
+                            OutlineAction::Jump(target) => {
+                                self.follow_nav_target(target);
+                            }
+                        }
+                        self.redraw();
+                    }
+                    return;
+                }
                 // Miniaturas: botones, selección e ir a la página.
                 if left_down && self.over_thumbs() {
                     let z = self.zones();
@@ -4645,6 +5003,13 @@ impl App {
                             }
                         }
                         self.redraw();
+                        return;
+                    }
+                }
+                // Clickable PDF hyperlinks (`/Subtype /Link`) when not placing/editing.
+                if left_down && self.in_view() && self.place.is_none() {
+                    if let Some(link) = self.viewer.as_ref().and_then(|v| v.link_at(lx, ly)) {
+                        self.follow_nav_target(link.target);
                         return;
                     }
                 }
@@ -4798,6 +5163,17 @@ fn main() {
         top_bar: None,
         toolbar: None,
         thumbs: Thumbs::new(),
+        outlines: OutlinePanel::default(),
+        hover_link: None,
+        welcome_hits: None,
+        session: session::SessionData::load(),
+        page_theme: visor_core::i18n::load_setting("page_theme")
+            .and_then(|v| PageTheme::from_code(&v))
+            .unwrap_or(PageTheme::Normal),
+        page_layout: visor_core::i18n::load_setting("page_layout")
+            .and_then(|v| PageLayout::from_code(&v))
+            .unwrap_or(PageLayout::Single),
+        fullscreen: false,
         goto_focus: false,
         scrollbars: (None, None),
         drag_scroll: None,

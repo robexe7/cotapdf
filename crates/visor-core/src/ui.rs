@@ -2332,6 +2332,10 @@ pub enum Tool {
     Cover,
     Measure,
     MeasureList,
+    Outlines,
+    Spread,
+    PageTheme,
+    Print,
     Reload,
     Search,
     Layers,
@@ -2365,6 +2369,10 @@ impl Tool {
             Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Outlines => pick("Table of contents / Bookmarks (Cmd+B)", "Índice / Marcadores (Cmd+B)", "Inhaltsverzeichnis / Lesezeichen (Cmd+B)", "Table des matières / Signets (Cmd+B)", "Índice / Marcadores (Cmd+B)", "Indice / Segnalibri (Cmd+B)"),
+            Tool::Spread => pick("Page layout: Single / 2-page / Book (Cmd+3)", "Vista: 1 página / 2 páginas / Libro (Cmd+3)", "Seitenlayout: Einzeln / 2 Seiten / Buch (Cmd+3)", "Affichage : 1 page / 2 pages / Livre (Cmd+3)", "Layout: 1 página / 2 páginas / Livro (Cmd+3)", "Layout: 1 pagina / 2 pagine / Libro (Cmd+3)"),
+            Tool::PageTheme => pick("Reading theme: Normal / Sepia / Dark (Alt+D)", "Modo lectura: Normal / Sepia / Oscuro (Alt+D)", "Lesemodus: Normal / Sepia / Dunkel (Alt+D)", "Mode lecture : Normal / Sépia / Sombre (Alt+D)", "Modo leitura: Normal / Sépia / Escuro (Alt+D)", "Modalità lettura: Normale / Seppia / Scuro (Alt+D)"),
+            Tool::Print => pick("Print (Cmd+P)", "Imprimir (Cmd+P)", "Drucken (Cmd+P)", "Imprimer (Cmd+P)", "Imprimir (Cmd+P)", "Stampa (Cmd+P)"),
             Tool::Reload => pick("Reload from disk (Cmd+R · auto-reloads on external edits)", "Recargar desde disco (Cmd+R · recarga automática)", "Von Festplatte neu laden (Cmd+R · lädt automatisch neu)", "Recharger depuis le disque (Cmd+R · rechargement auto)", "Recarregar do disco (Cmd+R · recarrega automaticamente)", "Ricarica dal disco (Cmd+R · ricarica automatica)"),
             Tool::Search => pick("Search (Cmd+F)", "Buscar (Cmd+F)", "Suchen (Cmd+F)", "Rechercher (Cmd+F)", "Pesquisar (Cmd+F)", "Cerca (Cmd+F)"),
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
@@ -2395,6 +2403,10 @@ impl Tool {
             Tool::Arrow => pick("Arrow: drag from start to tip", "Flecha: arrastra desde el origen hasta la punta", "Pfeil: vom Start zur Spitze ziehen", "Flèche : glisser du début à la pointe", "Seta: arraste do início até a ponta", "Freccia: trascina dall'origine alla punta"),
             Tool::Cover => pick("Whiteout rectangle (drag). Note: underlying PDF content remains", "Tapar con un rectángulo blanco (arrastra). Ojo: lo de debajo sigue en el PDF", "Weißes Abdeckrechteck (ziehen). Hinweis: Inhalt darunter bleibt im PDF", "Masque blanc (glisser). Attention : le contenu dessous reste dans le PDF", "Cobrir com retângulo branco (arraste). Aviso: o conteúdo abaixo permanece no PDF", "Rettangolo coprente bianco (trascina). Nota: il contenuto sottostante resta nel PDF"),
             Tool::Measure => pick("Measure: distance, polyline, area, perimeter, count or calibrate scale", "Medir: distancia, tramos, área, perímetro, contar o calibrar la escala", "Messen: Strecke, Linienzug, Fläche, Umfang, Zählen oder Maßstab kalibrieren", "Mesurer : distance, polyligne, aire, périmètre, compter ou calibrer l'échelle", "Medir: distância, trechos, área, perímetro, contar ou calibrar escala", "Misura: distanza, polilinea, area, perimetro, conta o calibra scala"),
+            Tool::Outlines => pick("Table of contents / Bookmarks (Ctrl+B)", "Índice / Marcadores (Ctrl+B)", "Inhaltsverzeichnis / Lesezeichen (Strg+B)", "Table des matières / Signets (Ctrl+B)", "Índice / Marcadores (Ctrl+B)", "Indice / Segnalibri (Ctrl+B)"),
+            Tool::Spread => pick("Page layout: Single / 2-page / Book (Ctrl+3)", "Vista: 1 página / 2 páginas / Libro (Ctrl+3)", "Seitenlayout: Einzeln / 2 Seiten / Buch (Strg+3)", "Affichage : 1 page / 2 pages / Livre (Ctrl+3)", "Layout: 1 página / 2 páginas / Livro (Ctrl+3)", "Layout: 1 pagina / 2 pagine / Libro (Ctrl+3)"),
+            Tool::PageTheme => pick("Reading theme: Normal / Sepia / Dark (Alt+D)", "Modo lectura: Normal / Sepia / Oscuro (Alt+D)", "Lesemodus: Normal / Sepia / Dunkel (Alt+D)", "Mode lecture : Normal / Sépia / Sombre (Alt+D)", "Modo leitura: Normal / Sépia / Escuro (Alt+D)", "Modalità lettura: Normale / Seppia / Scuro (Alt+D)"),
+            Tool::Print => pick("Print (Ctrl+P)", "Imprimir (Ctrl+P)", "Drucken (Strg+P)", "Imprimer (Ctrl+P)", "Imprimir (Ctrl+P)", "Stampa (Ctrl+P)"),
             Tool::Reload => pick("Reload from disk (F5 / Ctrl+R · auto-reloads on external edits)", "Recargar desde disco (F5 / Ctrl+R · recarga automática)", "Von Festplatte neu laden (F5 / Strg+R · lädt automatisch neu)", "Recharger depuis le disque (F5 / Ctrl+R · rechargement auto)", "Recarregar do disco (F5 / Ctrl+R · recarrega automaticamente)", "Ricarica dal disco (F5 / Ctrl+R · ricarica automatica)"),
             Tool::Search => pick("Search (Ctrl+F)", "Buscar (Ctrl+F)", "Suchen (Strg+F)", "Rechercher (Ctrl+F)", "Pesquisar (Ctrl+F)", "Cerca (Ctrl+F)"),
             Tool::MeasureList => pick("Measure list: groups, totals & Excel CSV export (M)", "Lista de medidas: grupos, totales y exportar a Excel (M)", "Messliste: Gruppen, Summen & Excel-CSV-Export (M)", "Liste des mesures : groupes, totaux et export Excel CSV (M)", "Lista de medidas: grupos, totais e exportar CSV para Excel (M)", "Elenco misure: gruppi, totali ed esportazione CSV Excel (M)"),
@@ -2405,6 +2417,7 @@ impl Tool {
 }
 
 /// Lo que la barra necesita saber para dibujarse.
+#[derive(Default)]
 pub struct ToolbarState {
     pub has_doc: bool,
     pub page: usize,
@@ -2414,10 +2427,14 @@ pub struct ToolbarState {
     pub can_undo: bool,
     pub has_layers: bool,
     pub thumbs_on: bool,
+    pub outlines_on: bool,
+    pub has_outlines: bool,
     pub layers_on: bool,
     /// Panel de la lista de medidas abierto.
     pub measures_on: bool,
     pub search_on: bool,
+    pub page_layout: crate::layout::PageLayout,
+    pub page_theme: crate::viewer::PageTheme,
     /// Número de página que se está escribiendo (si se está escribiendo).
     pub goto: Option<String>,
     /// Herramienta de dibujo o colocación activa.
@@ -2647,18 +2664,72 @@ pub fn draw_tab_bar(
 
 /// Draws a clean modern empty-state welcome card on the document viewport when
 /// no PDF is open.
+/// Entry displayed in the Welcome screen's Recent Files list.
+pub struct RecentEntry<'a> {
+    pub name: &'a str,
+    pub folder: &'a str,
+    pub page: usize,
+}
+
+/// Interactive hit result on the Welcome screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WelcomeHit {
+    OpenFile,
+    Recent(usize),
+}
+
+/// Hit-test geometry returned by `draw_welcome_with_recents`.
+pub struct WelcomeHits {
+    pub open_btn: IRect,
+    pub recents: Vec<(usize, IRect)>,
+}
+
+impl WelcomeHits {
+    pub fn hit(&self, x: f64, y: f64) -> Option<WelcomeHit> {
+        let (x, y) = (x as i32, y as i32);
+        if x >= self.open_btn.0 && x < self.open_btn.2 && y >= self.open_btn.1 && y < self.open_btn.3 {
+            return Some(WelcomeHit::OpenFile);
+        }
+        self.recents
+            .iter()
+            .find(|(_, r)| x >= r.0 && x < r.2 && y >= r.1 && y < r.3)
+            .map(|(i, _)| WelcomeHit::Recent(*i))
+    }
+}
+
 pub fn draw_welcome(cv: &mut Canvas, text: &mut Text, scale: f32) {
+    let _ = draw_welcome_with_recents(cv, text, &[], None, scale);
+}
+
+/// Draws the modern Welcome screen with an optional clickable Recent Files list.
+pub fn draw_welcome_with_recents(
+    cv: &mut Canvas,
+    text: &mut Text,
+    recents: &[RecentEntry<'_>],
+    mouse: Option<(f64, f64)>,
+    scale: f32,
+) -> WelcomeHits {
     use crate::i18n::pick;
     cv.fill(0, 0, cv.w as i32, cv.h as i32, 0x20232B);
-    let card_w = (420.0 * scale).min(cv.w as f32 - 32.0 * scale).max(220.0 * scale);
-    let card_h = 190.0 * scale;
+    let shown_recents = recents.len().min(7);
+    let card_w = (460.0 * scale).min(cv.w as f32 - 32.0 * scale).max(240.0 * scale);
+    let card_h = 196.0 * scale;
+    let rec_row_h = 36.0 * scale;
+    let rec_head_h = 34.0 * scale;
+    let rec_card_h = if shown_recents > 0 {
+        rec_head_h + shown_recents as f32 * rec_row_h + 10.0 * scale
+    } else {
+        0.0
+    };
+    let gap_cards = if shown_recents > 0 { 16.0 * scale } else { 0.0 };
+    let total_h = card_h + gap_cards + rec_card_h;
     let x0 = (cv.w as f32 - card_w) * 0.5;
-    let y0 = (cv.h as f32 - card_h) * 0.46;
+    let y0 = ((cv.h as f32 - total_h) * 0.44).max(16.0 * scale);
     cv.rrect_framed(x0, y0, x0 + card_w, y0 + card_h, 14.0 * scale, 0x191C23, 0x2E3442);
 
     // Subtle PDF icon badge centered at the top of the card.
     let icx = x0 + card_w * 0.5;
-    let icy = y0 + 52.0 * scale;
+    let icy = y0 + 48.0 * scale;
     cv.rrect_framed(
         icx - 22.0 * scale,
         icy - 22.0 * scale,
@@ -2697,7 +2768,7 @@ pub fn draw_welcome(cv: &mut Canvas, text: &mut Text, scale: f32) {
     let title = "Cota PDF";
     let tsize = 18.0 * scale;
     let tw = text.width(title, tsize);
-    text.draw(cv, icx - tw * 0.5, y0 + 106.0 * scale, title, tsize, TEXT);
+    text.draw(cv, icx - tw * 0.5, y0 + 98.0 * scale, title, tsize, TEXT);
 
     #[cfg(target_os = "macos")]
     let hint = pick(
@@ -2719,29 +2790,97 @@ pub fn draw_welcome(cv: &mut Canvas, text: &mut Text, scale: f32) {
     );
     let hsize = 13.0 * scale;
     let hw = text.width(hint, hsize);
-    text.draw(cv, icx - hw * 0.5, y0 + 134.0 * scale, hint, hsize, DIM);
+    text.draw(cv, icx - hw * 0.5, y0 + 124.0 * scale, hint, hsize, DIM);
+
+    // Clickable "Open PDF" primary pill button.
+    let open_lbl = pick("Open PDF…", "Abrir PDF…", "PDF öffnen…", "Ouvrir un PDF…", "Abrir PDF…", "Apri PDF…");
+    let bsize = 12.5 * scale;
+    let bw = (text.width(open_lbl, bsize) + 28.0 * scale).max(110.0 * scale);
+    let bh = 30.0 * scale;
+    let bx0 = icx - bw * 0.5;
+    let by0 = y0 + 140.0 * scale;
+    let open_btn = (bx0 as i32, by0 as i32, (bx0 + bw) as i32, (by0 + bh) as i32);
+    let over_open = mouse.is_some_and(|(mx, my)| {
+        let (ix, iy) = (mx as i32, my as i32);
+        ix >= open_btn.0 && ix < open_btn.2 && iy >= open_btn.1 && iy < open_btn.3
+    });
+    cv.rrect(bx0, by0, bx0 + bw, by0 + bh, 8.0 * scale, if over_open { 0x5E9BFF } else { ACCENT });
+    let olw = text.width(open_lbl, bsize);
+    text.draw(cv, icx - olw * 0.5, by0 + bh * 0.5 + bsize * 0.35, open_lbl, bsize, 0xFFFFFF);
 
     #[cfg(target_os = "macos")]
     let sub = pick(
-        "Cmd+T new tab  ·  Cmd+R reload  ·  Cmd+F search",
-        "Cmd+T nueva pestaña  ·  Cmd+R recargar  ·  Cmd+F buscar",
-        "Cmd+T neuer Tab  ·  Cmd+R neu laden  ·  Cmd+F suchen",
-        "Cmd+T nouvel onglet  ·  Cmd+R recharger  ·  Cmd+F chercher",
-        "Cmd+T nova aba  ·  Cmd+R recarregar  ·  Cmd+F buscar",
-        "Cmd+T nuova scheda  ·  Cmd+R ricarica  ·  Cmd+F cerca",
+        "Cmd+T new tab  ·  Cmd+R reload  ·  Cmd+P print",
+        "Cmd+T nueva pestaña  ·  Cmd+R recargar  ·  Cmd+P imprimir",
+        "Cmd+T neuer Tab  ·  Cmd+R neu laden  ·  Cmd+P drucken",
+        "Cmd+T nouvel onglet  ·  Cmd+R recharger  ·  Cmd+P imprimer",
+        "Cmd+T nova aba  ·  Cmd+R recarregar  ·  Cmd+P imprimir",
+        "Cmd+T nuova scheda  ·  Cmd+R ricarica  ·  Cmd+P stampa",
     );
     #[cfg(not(target_os = "macos"))]
     let sub = pick(
-        "Ctrl+T new tab  ·  F5 reload  ·  Ctrl+F search",
-        "Ctrl+T nueva pestaña  ·  F5 recargar  ·  Ctrl+F buscar",
-        "Strg+T neuer Tab  ·  F5 neu laden  ·  Strg+F suchen",
-        "Ctrl+T nouvel onglet  ·  F5 recharger  ·  Ctrl+F chercher",
-        "Ctrl+T nova aba  ·  F5 recarregar  ·  Ctrl+F buscar",
-        "Ctrl+T nuova scheda  ·  F5 ricarica  ·  Ctrl+F cerca",
+        "Ctrl+T new tab  ·  F5 reload  ·  Ctrl+P print  ·  F11 fullscreen",
+        "Ctrl+T pestaña  ·  F5 recargar  ·  Ctrl+P imprimir  ·  F11 pantalla completa",
+        "Strg+T Tab  ·  F5 neu laden  ·  Strg+P drucken  ·  F11 Vollbild",
+        "Ctrl+T onglet  ·  F5 recharger  ·  Ctrl+P imprimer  ·  F11 plein écran",
+        "Ctrl+T aba  ·  F5 recarregar  ·  Ctrl+P imprimir  ·  F11 tela cheia",
+        "Ctrl+T scheda  ·  F5 ricarica  ·  Ctrl+P stampa  ·  F11 schermo intero",
     );
-    let ssize = 11.5 * scale;
+    let ssize = 11.0 * scale;
     let sw = text.width(sub, ssize);
-    text.draw(cv, icx - sw * 0.5, y0 + 160.0 * scale, sub, ssize, 0x676E7E);
+    text.draw(cv, icx - sw * 0.5, y0 + 186.0 * scale, sub, ssize, 0x676E7E);
+
+    // Recent files card right below.
+    let mut rec_hits = Vec::new();
+    if shown_recents > 0 {
+        let ry0 = y0 + card_h + gap_cards;
+        cv.rrect_framed(x0, ry0, x0 + card_w, ry0 + rec_card_h, 14.0 * scale, 0x191C23, 0x2E3442);
+        let head = pick("Recent files", "Archivos recientes", "Zuletzt geöffnet", "Fichiers récents", "Arquivos recentes", "File recenti");
+        let pad = 16.0 * scale;
+        text.draw(cv, x0 + pad, ry0 + 22.0 * scale, head, 12.5 * scale, DIM);
+        cv.fill((x0 + pad) as i32, (ry0 + rec_head_h) as i32, (x0 + card_w - pad) as i32, (ry0 + rec_head_h) as i32 + 1, 0x272C38);
+
+        for (idx, item) in recents.iter().take(shown_recents).enumerate() {
+            let row_y = ry0 + rec_head_h + 4.0 * scale + idx as f32 * rec_row_h;
+            let r = (
+                (x0 + 8.0 * scale) as i32,
+                row_y as i32,
+                (x0 + card_w - 8.0 * scale) as i32,
+                (row_y + rec_row_h - 2.0 * scale) as i32,
+            );
+            let over = mouse.is_some_and(|(mx, my)| {
+                let (ix, iy) = (mx as i32, my as i32);
+                ix >= r.0 && ix < r.2 && iy >= r.1 && iy < r.3
+            });
+            if over {
+                cv.rrect(r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32, 7.0 * scale, HOVER);
+            }
+            let pg_lbl = format!("p. {}", item.page + 1);
+            let pg_sz = 11.5 * scale;
+            let pg_w = text.width(&pg_lbl, pg_sz);
+            let max_name_w = (card_w - pad * 2.0 - pg_w - 16.0 * scale).max(60.0 * scale);
+            let name = text.fit(item.name, 13.0 * scale, max_name_w);
+            text.draw(cv, x0 + pad, row_y + 15.0 * scale, &name, 13.0 * scale, if over { 0xFFFFFF } else { TEXT });
+            if !item.folder.is_empty() {
+                let folder = text.fit(item.folder, 10.5 * scale, max_name_w);
+                text.draw(cv, x0 + pad, row_y + 29.0 * scale, &folder, 10.5 * scale, 0x676E7E);
+            }
+            text.draw(
+                cv,
+                x0 + card_w - pad - pg_w,
+                row_y + rec_row_h * 0.5 + pg_sz * 0.25,
+                &pg_lbl,
+                pg_sz,
+                if over { ACTIVE_ICON } else { DIM },
+            );
+            rec_hits.push((idx, r));
+        }
+    }
+
+    WelcomeHits {
+        open_btn,
+        recents: rec_hits,
+    }
 }
 
 /// Rectángulo hueco.
@@ -3044,6 +3183,64 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
                 draw_stroke(cv, &[(cx - s * 0.34, y), (cx + s * 0.88, y)], lw, c);
             }
         }
+        Tool::Outlines => {
+            // Bookmark ribbon + clean nested TOC lines.
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.82, cy - s * 0.78),
+                    (cx - s * 0.18, cy - s * 0.78),
+                    (cx - s * 0.18, cy + s * 0.82),
+                    (cx - s * 0.50, cy + s * 0.46),
+                    (cx - s * 0.82, cy + s * 0.82),
+                    (cx - s * 0.82, cy - s * 0.78),
+                ],
+                lw * 0.95,
+                c,
+            );
+            draw_stroke(cv, &[(cx + s * 0.08, cy - s * 0.54), (cx + s * 0.88, cy - s * 0.54)], lw, c);
+            draw_stroke(cv, &[(cx + s * 0.24, cy), (cx + s * 0.88, cy)], lw, c);
+            draw_stroke(cv, &[(cx + s * 0.08, cy + s * 0.54), (cx + s * 0.78, cy + s * 0.54)], lw, c);
+        }
+        Tool::Spread => {
+            // Open two-page book spread icon.
+            cv.rrect_stroke(cx - s * 0.92, cy - s * 0.72, cx, cy + s * 0.72, s * 0.20, lw, c);
+            cv.rrect_stroke(cx, cy - s * 0.72, cx + s * 0.92, cy + s * 0.72, s * 0.20, lw, c);
+        }
+        Tool::PageTheme => {
+            // Crisp crescent moon reading-mode icon.
+            let outer = arc_band(cx + s * 0.04, cy, s * 0.72, lw * 0.95, 0.55, 5.10);
+            cv.poly(&outer, c);
+            let inner = arc_band(cx + s * 0.34, cy - s * 0.16, s * 0.50, lw * 0.9, 1.35, 4.35);
+            cv.poly(&inner, c);
+        }
+        Tool::Print => {
+            // Crisp printer icon: top paper, middle body, bottom output sheet.
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.50, cy - s * 0.34),
+                    (cx - s * 0.50, cy - s * 0.86),
+                    (cx + s * 0.50, cy - s * 0.86),
+                    (cx + s * 0.50, cy - s * 0.34),
+                ],
+                lw * 0.95,
+                c,
+            );
+            cv.rrect_stroke(cx - s * 0.88, cy - s * 0.34, cx + s * 0.88, cy + s * 0.38, s * 0.24, lw, c);
+            draw_stroke(
+                cv,
+                &[
+                    (cx - s * 0.50, cy + s * 0.16),
+                    (cx - s * 0.50, cy + s * 0.86),
+                    (cx + s * 0.50, cy + s * 0.86),
+                    (cx + s * 0.50, cy + s * 0.16),
+                ],
+                lw * 0.95,
+                c,
+            );
+            cv.circle(cx + s * 0.52, cy - s * 0.04, (lw * 0.65).max(1.2), c);
+        }
         Tool::Settings => {
             // Crisp gear icon: antialiased ring + 8 radial teeth.
             cv.poly(&arc_band(cx, cy, s * 0.50, lw, 0.0, std::f32::consts::TAU), c);
@@ -3219,7 +3416,8 @@ pub fn draw_toolbar_at(
     // Measure dropdown button.
     push(&mut x, Tool::Measure, d, bw + (10.0 * scale) as i32);
     push(&mut x, Tool::MeasureList, d, bw);
-    // Right side: reload, search, layers, and settings.
+    // Right side: outlines, spread, reading theme, print, reload, search, layers, settings.
+    // Anchored from the right so left-side tools (`AddText`) and `Settings` never shift.
     let mut rx = w - (6.0 * scale) as i32 - bw;
     items.push((Tool::Settings, (rx, y0, rx + bw, y0 + bh), true));
     rx -= bw;
@@ -3228,6 +3426,23 @@ pub fn draw_toolbar_at(
     items.push((Tool::Search, (rx, y0, rx + bw, y0 + bh), d));
     rx -= bw;
     items.push((Tool::Reload, (rx, y0, rx + bw, y0 + bh), d));
+    let left_limit = x + (8.0 * scale) as i32;
+    if rx - bw >= left_limit {
+        rx -= bw;
+        items.push((Tool::Print, (rx, y0, rx + bw, y0 + bh), d));
+    }
+    if rx - bw >= left_limit {
+        rx -= bw;
+        items.push((Tool::PageTheme, (rx, y0, rx + bw, y0 + bh), d));
+    }
+    if rx - bw >= left_limit {
+        rx -= bw;
+        items.push((Tool::Spread, (rx, y0, rx + bw, y0 + bh), d));
+    }
+    if rx - bw >= left_limit {
+        rx -= bw;
+        items.push((Tool::Outlines, (rx, y0, rx + bw, y0 + bh), d));
+    }
 
     let hover = mouse.and_then(|(mx, my)| {
         let (mx, my) = (mx as i32, my as i32);
@@ -3239,6 +3454,9 @@ pub fn draw_toolbar_at(
     for (t, r, on) in &items {
         let active = match t {
             Tool::Thumbs => st.thumbs_on,
+            Tool::Outlines => st.outlines_on,
+            Tool::Spread => st.page_layout != crate::layout::PageLayout::Single,
+            Tool::PageTheme => st.page_theme != crate::viewer::PageTheme::Normal,
             Tool::Layers => st.layers_on,
             Tool::MeasureList => st.measures_on,
             Tool::Search => st.search_on,
@@ -4434,4 +4652,274 @@ pub fn draw_sign_bar(
     items.push((SignBarHit::DeleteSaved, r_del));
 
     SignBar { rect, items }
+}
+
+// ----------------------------------------------------------------------
+// Document Outlines (Table of Contents / Bookmarks) sidebar panel
+// ----------------------------------------------------------------------
+
+/// Action emitted when clicking a row in `OutlinePanel`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OutlineAction {
+    Jump(motor::nav::NavTarget),
+    Toggle(Vec<usize>),
+}
+
+struct FlatOutlineRow<'a> {
+    path: Vec<usize>,
+    depth: usize,
+    item: &'a motor::nav::OutlineItem,
+    has_children: bool,
+    expanded: bool,
+}
+
+/// Collapsible Table of Contents / Bookmarks sidebar panel.
+#[derive(Clone, Default)]
+pub struct OutlinePanel {
+    pub open: bool,
+    pub scroll: f32,
+    collapsed: std::collections::HashSet<Vec<usize>>,
+    expanded: std::collections::HashSet<Vec<usize>>,
+}
+
+impl OutlinePanel {
+    pub fn width(&self, scale: f32) -> u32 {
+        if self.open { (260.0 * scale) as u32 } else { 0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.scroll = 0.0;
+        self.collapsed.clear();
+        self.expanded.clear();
+    }
+
+    pub fn toggle_node(&mut self, path: Vec<usize>, items: &[motor::nav::OutlineItem]) {
+        let default_open = Self::node_default_open(items, &path);
+        let currently_open = self.is_expanded(&path, default_open);
+        if currently_open {
+            self.expanded.remove(&path);
+            self.collapsed.insert(path);
+        } else {
+            self.collapsed.remove(&path);
+            self.expanded.insert(path);
+        }
+    }
+
+    fn is_expanded(&self, path: &[usize], default_open: bool) -> bool {
+        if self.expanded.contains(path) {
+            true
+        } else if self.collapsed.contains(path) {
+            false
+        } else {
+            default_open
+        }
+    }
+
+    fn node_default_open(items: &[motor::nav::OutlineItem], path: &[usize]) -> bool {
+        let mut cur = items;
+        let mut last = None;
+        for &idx in path {
+            let Some(it) = cur.get(idx) else { return false };
+            last = Some(it.open);
+            cur = &it.children;
+        }
+        last.unwrap_or(false)
+    }
+
+    fn flatten<'a>(&self, items: &'a [motor::nav::OutlineItem]) -> Vec<FlatOutlineRow<'a>> {
+        let mut out = Vec::new();
+        let mut path = Vec::new();
+        self.flatten_rec(items, 0, &mut path, &mut out);
+        out
+    }
+
+    fn flatten_rec<'a>(
+        &self,
+        items: &'a [motor::nav::OutlineItem],
+        depth: usize,
+        path: &mut Vec<usize>,
+        out: &mut Vec<FlatOutlineRow<'a>>,
+    ) {
+        for (i, item) in items.iter().enumerate() {
+            path.push(i);
+            let has_children = !item.children.is_empty();
+            let expanded = has_children && self.is_expanded(path, item.open);
+            out.push(FlatOutlineRow {
+                path: path.clone(),
+                depth,
+                item,
+                has_children,
+                expanded,
+            });
+            if expanded {
+                self.flatten_rec(&item.children, depth + 1, path, out);
+            }
+            path.pop();
+        }
+    }
+
+    fn metrics(scale: f32) -> (f32, f32, f32) {
+        (42.0 * scale, 28.0 * scale, 12.5 * scale)
+    }
+
+    pub fn wheel(&mut self, dy: f32, items: &[motor::nav::OutlineItem], h: u32, scale: f32) {
+        let (head, row, _) = Self::metrics(scale);
+        let rows = self.flatten(items).len();
+        let content = rows as f32 * row;
+        let view = (h as f32 - head).max(1.0);
+        self.scroll = (self.scroll - dy).clamp(0.0, (content - view).max(0.0));
+    }
+
+    pub fn click(&self, x: f32, y: f32, items: &[motor::nav::OutlineItem], scale: f32) -> Option<OutlineAction> {
+        let (head, row, _) = Self::metrics(scale);
+        if y < head {
+            return None;
+        }
+        let rows = self.flatten(items);
+        let idx = ((y - head + self.scroll) / row) as usize;
+        let r = rows.get(idx)?;
+        let indent = 10.0 * scale + (r.depth.min(6) as f32) * 14.0 * scale;
+        if r.has_children && x >= indent - 4.0 * scale && x <= indent + 18.0 * scale {
+            return Some(OutlineAction::Toggle(r.path.clone()));
+        }
+        if let Some(target) = &r.item.target {
+            return Some(OutlineAction::Jump(target.clone()));
+        }
+        if r.has_children {
+            return Some(OutlineAction::Toggle(r.path.clone()));
+        }
+        None
+    }
+
+    pub fn draw(
+        &mut self,
+        cv: &mut Canvas,
+        text: &mut Text,
+        items: &[motor::nav::OutlineItem],
+        current_page: usize,
+        mouse: Option<(f32, f32)>,
+        scale: f32,
+    ) {
+        use crate::i18n::pick;
+        let w = cv.w as i32;
+        let h = cv.h as i32;
+        let (head, row, size) = Self::metrics(scale);
+        cv.fill(0, 0, w, h, BG);
+        cv.fill(w - (1.0 * scale).max(1.0) as i32, 0, w, h, EDGE);
+
+        let rows = self.flatten(items);
+        let content = rows.len() as f32 * row;
+        let view = (h as f32 - head).max(1.0);
+        self.scroll = self.scroll.clamp(0.0, (content - view).max(0.0));
+
+        // Find the last visible row whose page <= current_page to highlight the active section.
+        let mut active_idx: Option<usize> = None;
+        for (i, r) in rows.iter().enumerate() {
+            if let Some(motor::nav::NavTarget::Page { page, .. }) = r.item.target {
+                if page <= current_page {
+                    active_idx = Some(i);
+                }
+            }
+        }
+
+        if rows.is_empty() {
+            let empty = pick(
+                "No bookmarks in this PDF",
+                "Este PDF no tiene índice",
+                "Keine Lesezeichen in diesem PDF",
+                "Aucun signet dans ce PDF",
+                "Este PDF não tem índice",
+                "Nessun segnalibro in questo PDF",
+            );
+            let ew = text.width(empty, size);
+            text.draw(cv, (w as f32 - ew) * 0.5, head + 48.0 * scale, empty, size, DIM);
+        } else {
+            let first = (self.scroll / row) as usize;
+            let visible = (view / row) as usize + 2;
+            let hover_row = mouse
+                .filter(|&(_, my)| my >= head)
+                .map(|(_, my)| ((my - head + self.scroll) / row) as usize);
+
+            for (i, r) in rows.iter().enumerate().skip(first).take(visible) {
+                let ry = head + i as f32 * row - self.scroll;
+                if ry + row <= head {
+                    continue;
+                }
+                let is_active = active_idx == Some(i);
+                let is_hover = hover_row == Some(i);
+                if is_active {
+                    cv.fill(0, ry as i32, w - 1, (ry + row) as i32, ACTIVE_BG);
+                    cv.fill(0, ry as i32, (3.0 * scale).max(2.0) as i32, (ry + row) as i32, ACCENT);
+                } else if is_hover {
+                    cv.fill(0, ry as i32, w - 1, (ry + row) as i32, HOVER);
+                }
+
+                let indent = 10.0 * scale + (r.depth.min(6) as f32) * 14.0 * scale;
+                let cy = ry + row * 0.5;
+                if r.has_children {
+                    let cx = indent + 5.0 * scale;
+                    let k = 3.2 * scale;
+                    let lw = (1.3 * scale).max(1.1);
+                    if r.expanded {
+                        draw_stroke(cv, &[(cx - k, cy - k * 0.4), (cx, cy + k * 0.6), (cx + k, cy - k * 0.4)], lw, DIM);
+                    } else {
+                        draw_stroke(cv, &[(cx - k * 0.4, cy - k), (cx + k * 0.6, cy), (cx - k * 0.4, cy + k)], lw, DIM);
+                    }
+                }
+
+                let tx = indent + 16.0 * scale;
+                let pg_str = match r.item.target {
+                    Some(motor::nav::NavTarget::Page { page, .. }) => Some(format!("{}", page + 1)),
+                    _ => None,
+                };
+                let pg_sz = 11.0 * scale;
+                let pg_w = pg_str.as_deref().map(|s| text.width(s, pg_sz) + 12.0 * scale).unwrap_or(8.0 * scale);
+                let max_tw = (w as f32 - tx - pg_w - 8.0 * scale).max(24.0 * scale);
+                let label = text.fit(&r.item.title, size, max_tw);
+                let base = cy + size * 0.35;
+                let col = if is_active { ACTIVE_ICON } else if is_hover { 0xFFFFFF } else { TEXT };
+                text.draw(cv, tx, base, &label, size, col);
+                if let Some(ps) = pg_str {
+                    let pw = text.width(&ps, pg_sz);
+                    text.draw(cv, w as f32 - 10.0 * scale - pw, cy + pg_sz * 0.35, &ps, pg_sz, DIM);
+                }
+            }
+
+            if content > view {
+                let bh = (view * view / content).max(24.0 * scale);
+                let by = head + (view - bh) * self.scroll / (content - view);
+                let bw = 4.0 * scale;
+                cv.rrect(w as f32 - bw - 3.0 * scale, by, w as f32 - 3.0 * scale, by + bh, bw * 0.5, 0x555964);
+            }
+        }
+
+        // Header bar.
+        cv.fill(0, 0, w - 1, head as i32, BG);
+        cv.fill(0, head as i32 - 1, w - 1, head as i32, EDGE);
+        let title = pick("Contents", "Índice", "Inhalt", "Sommaire", "Índice", "Indice");
+        text.draw(cv, 14.0 * scale, 26.0 * scale, title, 14.5 * scale, TEXT);
+        if !rows.is_empty() {
+            let cnt = format!("{}", rows.len());
+            let cw = text.width(&cnt, 11.5 * scale);
+            text.draw(cv, w as f32 - 14.0 * scale - cw, 26.0 * scale, &cnt, 11.5 * scale, DIM);
+        }
+    }
+}
+
+/// Draws a sleek browser-style link destination preview pill in the bottom-left corner.
+pub fn draw_link_pill(cv: &mut Canvas, text: &mut Text, label: &str, scale: f32) {
+    let size = 11.5 * scale;
+    let pad_x = 10.0 * scale;
+    let max_w = (cv.w as f32 * 0.65).max(120.0 * scale);
+    let shown = text.fit(label, size, max_w - pad_x * 2.0);
+    let lw = text.width(&shown, size);
+    let w = lw + pad_x * 2.0;
+    let h = 24.0 * scale;
+    let x0 = 10.0 * scale;
+    let y0 = cv.h as f32 - h - 10.0 * scale;
+    if y0 < 0.0 {
+        return;
+    }
+    cv.rrect_framed(x0, y0, x0 + w, y0 + h, 6.0 * scale, SURFACE_DARK, BORDER);
+    text.draw(cv, x0 + pad_x, y0 + h * 0.5 + size * 0.35, &shown, size, ACTIVE_ICON);
 }

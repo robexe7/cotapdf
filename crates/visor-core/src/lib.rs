@@ -16,5 +16,6 @@ pub mod textedit;
 pub mod viewer;
 
 pub use motor;
-pub use viewer::{PageMeasure, Viewer};
+pub use layout::PageLayout;
+pub use viewer::{PageMeasure, PageTheme, Viewer};
 pub mod ui;

@@ -21,10 +21,47 @@ use std::sync::atomic::Ordering;
 use motor::Document;
 
 use crate::engine::{Bitmap, Budgets, Engine, Job, Scope, TileKey, TILE};
-use crate::layout::Layout;
+use crate::layout::{Layout, PageLayout};
 use crate::text::{Search, Selection, TextCache};
+use motor::nav::{LinkInfo, OutlineItem};
 use motor::render::geom::Pt;
 use std::sync::atomic::AtomicU64;
+
+/// Reading color filter applied to PDF page content (without altering UI chrome).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PageTheme {
+    #[default]
+    Normal,
+    Sepia,
+    Dark,
+}
+
+impl PageTheme {
+    pub const fn next(self) -> PageTheme {
+        match self {
+            PageTheme::Normal => PageTheme::Sepia,
+            PageTheme::Sepia => PageTheme::Dark,
+            PageTheme::Dark => PageTheme::Normal,
+        }
+    }
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            PageTheme::Normal => "normal",
+            PageTheme::Sepia => "sepia",
+            PageTheme::Dark => "dark",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<PageTheme> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(PageTheme::Normal),
+            "sepia" => Some(PageTheme::Sepia),
+            "dark" => Some(PageTheme::Dark),
+            _ => None,
+        }
+    }
+}
 
 /// Tiempo sin cambios de zoom tras el que se piden mosaicos nÃ­tidos (rueda/teclado).
 const SETTLE: Duration = Duration::from_millis(140);
@@ -115,6 +152,15 @@ pub struct Viewer {
     signed: bool,
     edit_ok: bool,
     confirm_edit: Option<Box<dyn FnMut() -> bool>>,
+    /// Reading color mode applied to rendered pages (Normal, Sepia, Dark).
+    page_theme: PageTheme,
+    /// Document outline (bookmarks / table of contents).
+    outlines: Vec<OutlineItem>,
+    /// Cached clickable `/Link` annotations per page.
+    links: std::sync::Mutex<std::collections::HashMap<usize, Arc<Vec<LinkInfo>>>>,
+    /// Navigation jump history (`Alt+Left` / `Alt+Right`) storing `(x, y, zoom)`.
+    nav_back: Vec<(f64, f64, f64)>,
+    nav_fwd: Vec<(f64, f64, f64)>,
 }
 
 /// Lo que se sabe de una hoja para medir en ella.
@@ -300,6 +346,11 @@ impl Viewer {
             signed: false,
             edit_ok: false,
             confirm_edit: None,
+            page_theme: PageTheme::Normal,
+            outlines: Vec::new(),
+            links: Default::default(),
+            nav_back: Vec::new(),
+            nav_fwd: Vec::new(),
         }
         .with_fields())
     }
@@ -314,6 +365,164 @@ impl Viewer {
         self.engine.shared.doc.layers()
     }
 
+    /// Reading color theme applied to rendered PDF pages.
+    pub fn page_theme(&self) -> PageTheme {
+        self.page_theme
+    }
+
+    /// Sets the reading color theme (`Normal`, `Sepia`, or `Dark`).
+    pub fn set_page_theme(&mut self, theme: PageTheme) {
+        self.page_theme = theme;
+    }
+
+    /// Active page spread layout (`Single`, `Facing`, or `Book`).
+    pub fn page_layout(&self) -> PageLayout {
+        self.layout.mode
+    }
+
+    /// Switches between single-page, 2-page facing spread, and book spread views,
+    /// keeping the current page in view.
+    pub fn set_page_layout(&mut self, mode: PageLayout) {
+        if self.layout.mode == mode {
+            return;
+        }
+        let p = self.current_page();
+        let sizes = self.layout.sizes.clone();
+        self.layout = Layout::with_mode(sizes, mode);
+        if !self.layout.is_empty() {
+            self.fit_page_index(p);
+        }
+    }
+
+    /// Document table of contents / bookmarks (`/Outlines`).
+    pub fn outlines(&self) -> &[OutlineItem] {
+        &self.outlines
+    }
+
+    /// Returns true if the document has any `/Outlines` bookmarks.
+    pub fn has_outlines(&self) -> bool {
+        !self.outlines.is_empty()
+    }
+
+    /// Lazily cached `/Link` annotations for `page`.
+    pub fn page_links(&self, page: usize) -> Arc<Vec<LinkInfo>> {
+        let mut cache = self.links.lk();
+        if let Some(existing) = cache.get(&page) {
+            return existing.clone();
+        }
+        let list = Arc::new(motor::nav::page_links(&self.engine.shared.doc, page));
+        cache.insert(page, list.clone());
+        list
+    }
+
+    /// Returns the clickable PDF link under viewport coordinates `(sx, sy)`, if any.
+    pub fn link_at(&self, sx: f64, sy: f64) -> Option<LinkInfo> {
+        let (page, pt) = self.page_point(sx, sy)?;
+        let links = self.page_links(page);
+        let (px, py) = (pt.x as f64, pt.y as f64);
+        links
+            .iter()
+            .find(|l| px >= l.rect[0] && px <= l.rect[2] && py >= l.rect[1] && py <= l.rect[3])
+            .cloned()
+    }
+
+    /// Jumps to a bookmark or internal link destination, pushing the previous
+    /// view onto the Back/Forward navigation stack (`Alt+Left` / `Alt+Right`).
+    pub fn jump_to_dest(&mut self, page: usize, y_pt: Option<f64>) {
+        if self.layout.is_empty() {
+            return;
+        }
+        let prev = (self.x, self.y, self.zoom);
+        if self.nav_back.last().copied() != Some(prev) {
+            self.nav_back.push(prev);
+            if self.nav_back.len() > 64 {
+                self.nav_back.remove(0);
+            }
+        }
+        self.nav_fwd.clear();
+
+        let p = page.min(self.layout.len() - 1);
+        self.touched = true;
+        let (_, top, _, ph) = self.layout.rect(p);
+        let mut target_y = top - crate::layout::GAP;
+        if let Some(pdf_y) = y_pt {
+            if let Ok(pg) = self.engine.shared.doc.page(p) {
+                let (m, _, _) = motor::render::page_matrix(&pg, 1.0);
+                let (_, ly) = m.apply(pg.crop_box.x0, pdf_y);
+                if ly.is_finite() && ly >= 0.0 && ly <= ph {
+                    target_y = (top + ly - 16.0).max(top - crate::layout::GAP);
+                }
+            }
+        }
+        self.y = target_y;
+        self.center_x_on(p);
+    }
+
+    /// Returns to the previous view before the last outline/link jump (`Alt+Left`).
+    pub fn nav_back(&mut self) -> bool {
+        let Some((x, y, z)) = self.nav_back.pop() else {
+            return false;
+        };
+        self.nav_fwd.push((self.x, self.y, self.zoom));
+        self.set_zoom_now(z);
+        self.x = x;
+        self.y = y;
+        self.touched = true;
+        self.clamp();
+        true
+    }
+
+    /// Moves forward in the jump history (`Alt+Right`).
+    pub fn nav_forward(&mut self) -> bool {
+        let Some((x, y, z)) = self.nav_fwd.pop() else {
+            return false;
+        };
+        self.nav_back.push((self.x, self.y, self.zoom));
+        self.set_zoom_now(z);
+        self.x = x;
+        self.y = y;
+        self.touched = true;
+        self.clamp();
+        true
+    }
+
+    /// Updates the known viewport size before calling `restore_view` or `fit_*`.
+    pub fn set_viewport(&mut self, w: u32, h: u32) {
+        self.w = w.max(1);
+        self.h = h.max(1);
+    }
+
+    /// Restores a previously saved `(page, scroll_y, zoom)` view position.
+    pub fn restore_view(&mut self, page: usize, y: f64, zoom: f64) {
+        if self.layout.is_empty() {
+            return;
+        }
+        if zoom.is_finite() && zoom >= MIN_ZOOM && zoom <= MAX_ZOOM {
+            self.set_zoom_now(zoom);
+        }
+        let p = page.min(self.layout.len() - 1);
+        self.touched = true;
+        self.fitted = true;
+        if y.is_finite() && y >= 0.0 {
+            self.y = y;
+            self.center_x_on(p);
+        } else {
+            self.goto_page(p);
+        }
+    }
+
+    /// Renders a single page synchronously at `dpi` into tightly packed RGBA bytes
+    /// (top-down, opaque white background) for native printing.
+    pub fn render_page_rgba(&self, page: usize, dpi: f64) -> Option<(u32, u32, Vec<u8>)> {
+        let doc = &self.engine.shared.doc;
+        let pg = doc.page(page).ok()?;
+        let zoom = (dpi / 72.0).clamp(0.5, 6.0);
+        let list = motor::render::build_display_list(doc, &pg).ok()?;
+        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let pix = motor::render::render_page_parallel(&list, &pg, zoom, 512, threads);
+        Some((pix.width, pix.height, pix.data))
+    }
+
     // ------------------------------------------------------------------
     // Texto: coordenadas, bÃºsqueda y selecciÃ³n
     // ------------------------------------------------------------------
@@ -324,7 +533,7 @@ impl Viewer {
             return None;
         }
         let z = self.zoom;
-        let i = self.layout.page_at(self.y + sy / z);
+        let i = self.layout.page_at_point(self.x + sx / z, self.y + sy / z);
         let (px, py, pw, ph) = self.layout.rect(i);
         let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
         if lx < -8.0 || ly < -8.0 || lx > pw * z + 8.0 || ly > ph * z + 8.0 {
@@ -441,7 +650,7 @@ impl Viewer {
             return None;
         }
         let z = self.zoom;
-        let i = self.layout.page_at(self.y + sy / z);
+        let i = self.layout.page_at_point(self.x + sx / z, self.y + sy / z);
         let (px, py, _, _) = self.layout.rect(i);
         let (lx, ly) = (sx - (px - self.x) * z, sy - (py - self.y) * z);
         let page = self.engine.shared.doc.page(i).ok()?;
@@ -736,6 +945,7 @@ impl Viewer {
         self.signed = motor::forms::is_signed(&self.engine.shared.doc);
         self.connect_texts();
         self.fields = motor::forms::fields(&self.engine.shared.doc);
+        self.outlines = motor::nav::outlines(&self.engine.shared.doc);
         let d = &self.engine.shared.doc;
         self.page_ids = (0..d.page_count()).filter_map(|i| d.page(i).ok().map(|p| p.id)).collect();
         self
@@ -812,8 +1022,8 @@ impl Viewer {
         if self.layout.is_empty() {
             return None;
         }
-        let first = self.layout.page_at(self.y);
-        let last = self.layout.page_at(self.y + self.h as f64 / self.zoom);
+        let vis = self.layout.visible_pages(self.y, self.y + self.h as f64 / self.zoom);
+        let (first, last) = (*vis.start(), *vis.end());
         let mut bx: Option<(f64, f64, f64, f64)> = None;
         for p in first..=last {
             let (Some((a, b)), Some(t)) = (sel.page_range(p), self.texts.get(p)) else {
@@ -970,8 +1180,8 @@ impl Viewer {
             return Vec::new();
         }
         let z = self.zoom;
-        let first = self.layout.page_at(self.y);
-        let last = self.layout.page_at(self.y + self.h as f64 / z);
+        let vis = self.layout.visible_pages(self.y, self.y + self.h as f64 / z);
+        let (first, last) = (*vis.start(), *vis.end());
         (first..=last)
             .filter(|&i| self.engine.shared.is_failed(i))
             .map(|i| {
@@ -1149,10 +1359,20 @@ impl Viewer {
         self.engine.replace(doc, &scope, Box::new(move || n2()));
         if relayout {
             let p = self.current_page();
-            self.layout = Layout::new(sizes);
+            let mode = self.layout.mode;
+            self.layout = Layout::with_mode(sizes, mode);
             self.sizes_rx = None;
             if !self.layout.is_empty() {
                 self.goto_page(p.min(self.layout.len() - 1));
+            }
+        }
+        if matches!(scope, Scope::All) || relayout {
+            self.outlines = motor::nav::outlines(&self.engine.shared.doc);
+            self.links.lk().clear();
+        } else if let Scope::Annotations(pages) = &scope {
+            let mut l = self.links.lk();
+            for &p in pages {
+                l.remove(&p);
             }
         }
         // El texto solo cambia si cambiÃ³ el dibujo de alguna pÃ¡gina.
@@ -2428,28 +2648,35 @@ impl Viewer {
             return;
         }
         let p = p.min(self.layout.len() - 1);
-        let (_, top, pw, ph) = self.layout.rect(p);
-        let z = (self.w as f64 / (pw + 2.0 * crate::layout::GAP))
-            .min(self.h as f64 / (ph + 2.0 * crate::layout::GAP));
+        let (_, top, _, _) = self.layout.rect(p);
+        let (rw, rh) = self.layout.row_size(p);
+        let z = (self.w as f64 / (rw + 2.0 * crate::layout::GAP))
+            .min(self.h as f64 / (rh + 2.0 * crate::layout::GAP));
         self.set_zoom_now(z);
         self.y = top - crate::layout::GAP;
         self.center_x_on(p);
     }
 
-    /// Ajusta al ancho de la pÃ¡gina actual.
+    /// Ajusta al ancho de la pÃ¡gina (o doble pÃ¡gina) actual.
     pub fn fit_width(&mut self) {
+        if self.layout.is_empty() {
+            return;
+        }
         let p = self.current_page();
-        let (_, top, pw, _) = self.layout.rect(p);
-        let z = self.w as f64 / (pw + 2.0 * crate::layout::GAP);
+        let (_, top, _, _) = self.layout.rect(p);
+        let (rw, _) = self.layout.row_size(p);
+        let z = self.w as f64 / (rw + 2.0 * crate::layout::GAP);
         self.set_zoom_now(z);
         self.y = top - crate::layout::GAP;
         self.center_x_on(p);
     }
 
-    /// Centra horizontalmente la pÃ¡gina `p` (Ãºtil con pÃ¡ginas de tamaÃ±os distintos).
+    /// Centra horizontalmente la fila que contiene la pÃ¡gina `p`.
     fn center_x_on(&mut self, p: usize) {
-        let (px, _, pw, _) = self.layout.rect(p);
-        self.x = px + pw / 2.0 - self.w as f64 / self.zoom / 2.0;
+        let row_first = self.layout.page_at(self.layout.rect(p).1 + 0.5);
+        let (px, _, _, _) = self.layout.rect(row_first);
+        let (rw, _) = self.layout.row_size(row_first);
+        self.x = px + rw / 2.0 - self.w as f64 / self.zoom / 2.0;
         self.clamp();
     }
 
@@ -2553,7 +2780,8 @@ impl Viewer {
         let p = self.current_page();
         let (_, top, _, ph) = self.layout.rect(p);
         let frac = (self.y - top) / ph;
-        self.layout = Layout::new(sizes);
+        let mode = self.layout.mode;
+        self.layout = Layout::with_mode(sizes, mode);
         let (_, top, _, ph) = self.layout.rect(p);
         self.y = top + frac * ph;
         if self.touched {
@@ -2636,8 +2864,8 @@ impl Viewer {
         if self.layout.is_empty() {
             fill_bg(fb, &mut bg_filled);
         } else {
-            let first = self.layout.page_at(self.y);
-            let last = self.layout.page_at(self.y + h as f64 / z);
+            let vis = self.layout.visible_pages(self.y, self.y + h as f64 / z);
+            let (first, last) = (*vis.start(), *vis.end());
             let mut single_full_cover = false;
             if first == last {
                 let (px, py, pw, ph) = self.layout.rect(first);
@@ -2727,6 +2955,9 @@ impl Viewer {
                         if let Some(b) = bmp {
                             blit_span(fb, stride, fw, fh, &b, ox, oy, ox_end, oy_end, s);
                         }
+                    }
+                    if self.page_theme != PageTheme::Normal {
+                        apply_page_theme(fb, stride, fw, fh, sx, sy, sw, sh, self.page_theme);
                     }
                     // Mantener caliente la vista previa en la LRU para que nunca se expulse al hacer zoom.
                     if !shared.touch_tile(&pj) {
@@ -2843,6 +3074,9 @@ impl Viewer {
                             }
                         }
                     }
+                }
+                if self.page_theme != PageTheme::Normal {
+                    apply_page_theme(fb, stride, fw, fh, sx, sy, sw, sh, self.page_theme);
                 }
             }
 
@@ -3170,4 +3404,62 @@ fn seg_dist(a: (f64, f64), b: (f64, f64), p: (f64, f64)) -> f64 {
     let len2 = dx * dx + dy * dy;
     let t = if len2 > 0.0 { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0) } else { 0.0 };
     (a.0 + t * dx - p.0).hypot(a.1 + t * dy - p.1)
+}
+
+/// Applies the active reading color filter (`Sepia` or hue-preserving `Dark`
+/// lightness inversion) strictly inside a rendered page rectangle.
+fn apply_page_theme(
+    fb: &mut [u32],
+    stride: usize,
+    fw: usize,
+    fh: usize,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    theme: PageTheme,
+) {
+    let x0 = (x.floor() as isize).clamp(0, fw as isize) as usize;
+    let y0 = (y.floor() as isize).clamp(0, fh as isize) as usize;
+    let x1 = ((x + w).ceil() as isize).clamp(0, fw as isize) as usize;
+    let y1 = ((y + h).ceil() as isize).clamp(0, fh as isize) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    match theme {
+        PageTheme::Normal => {}
+        PageTheme::Sepia => {
+            for row in y0..y1 {
+                let slice = &mut fb[row * stride + x0..row * stride + x1];
+                for px in slice {
+                    let c = *px;
+                    let r = (((c >> 16) & 0xFF) * 246) / 255;
+                    let g = (((c >> 8) & 0xFF) * 236) / 255;
+                    let b = ((c & 0xFF) * 214) / 255;
+                    *px = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+        PageTheme::Dark => {
+            for row in y0..y1 {
+                let slice = &mut fb[row * stride + x0..row * stride + x1];
+                for px in slice {
+                    let c = *px;
+                    let r = (c >> 16) & 0xFF;
+                    let g = (c >> 8) & 0xFF;
+                    let b = c & 0xFF;
+                    let mn = r.min(g).min(b);
+                    let mx = r.max(g).max(b);
+                    let sum = mn + mx;
+                    let ri = 255 + r - sum;
+                    let gi = 255 + g - sum;
+                    let bi = 255 + b - sum;
+                    let ro = 26 + (ri * 204) / 255;
+                    let go = 29 + (gi * 203) / 255;
+                    let bo = 36 + (bi * 202) / 255;
+                    *px = (ro << 16) | (go << 8) | bo;
+                }
+            }
+        }
+    }
 }

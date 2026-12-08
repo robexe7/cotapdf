@@ -224,9 +224,13 @@ fn tab_bar_and_toolbar_hit_testing_matches_ci_coords() {
         can_undo: true,
         has_layers: true,
         thumbs_on: false,
+        outlines_on: false,
+        has_outlines: true,
         layers_on: false,
         measures_on: false,
         search_on: false,
+        page_layout: visor_core::PageLayout::Single,
+        page_theme: visor_core::PageTheme::Normal,
         goto: None,
         placing: None,
     };
@@ -234,8 +238,12 @@ fn tab_bar_and_toolbar_hit_testing_matches_ci_coords() {
     // Verify Linux Xvfb CI coordinates match AddText and Settings exactly.
     assert_eq!(toolbar.hit(593.0, 56.0), Some(Tool::AddText));
     assert_eq!(toolbar.hit(1375.0, 56.0), Some(Tool::Settings));
-    // Reload button sits to the left of Search (3 slots left of Settings).
+    // Reload, Print, PageTheme, Spread, and Outlines sit cleanly to the left of Search.
     assert_eq!(toolbar.hit(1375.0 - 38.0 * 3.0, 56.0), Some(Tool::Reload));
+    assert_eq!(toolbar.hit(1375.0 - 38.0 * 4.0, 56.0), Some(Tool::Print));
+    assert_eq!(toolbar.hit(1375.0 - 38.0 * 5.0, 56.0), Some(Tool::PageTheme));
+    assert_eq!(toolbar.hit(1375.0 - 38.0 * 6.0, 56.0), Some(Tool::Spread));
+    assert_eq!(toolbar.hit(1375.0 - 38.0 * 7.0, 56.0), Some(Tool::Outlines));
 
     // Smoke-test welcome screen drawing.
     draw_welcome(&mut cv, &mut text, 1.0);
@@ -481,6 +489,155 @@ fn edit_text_line_and_word_selection() {
 }
 
 #[test]
+fn outlines_links_and_nav_history_work() {
+    use visor_core::motor::nav::NavTarget;
+    use visor_core::ui::{OutlineAction, OutlinePanel};
+
+    // Build a 2-page PDF with an outline tree + internal link + external URI link.
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offs = vec![0usize];
+    let mut add = |body: &[u8], out: &mut Vec<u8>| -> usize {
+        let id = offs.len();
+        offs.push(out.len());
+        out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+        id
+    };
+    let _p1 = add(b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Annots [4 0 R] >>", &mut out);
+    let _p2 = add(b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>", &mut out);
+    let _pages = add(b"<< /Type /Pages /Kids [1 0 R 2 0 R] /Count 2 >>", &mut out);
+    let _link = add(b"<< /Type /Annot /Subtype /Link /Rect [100 600 300 640] /Dest [2 0 R /XYZ 0 700 0] >>", &mut out);
+    let _oroot = add(b"<< /Type /Outlines /First 6 0 R /Last 7 0 R /Count 2 >>", &mut out);
+    let _o1 = add(b"<< /Title (Intro) /Parent 5 0 R /Next 7 0 R /Dest [1 0 R /Fit] >>", &mut out);
+    let _o2 = add(b"<< /Title (Appendix) /Parent 5 0 R /Prev 6 0 R /Dest [2 0 R /XYZ 0 700 0] >>", &mut out);
+    let _cat = add(b"<< /Type /Catalog /Pages 3 0 R /Outlines 5 0 R >>", &mut out);
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+    for &o in &offs[1..] {
+        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 8 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len()).as_bytes());
+
+    let path = temp_pdf_path("nav_outlines");
+    std::fs::write(&path, out).unwrap();
+
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 800 * 1000];
+    let _ = v.render(&mut fb, 800, 1000);
+    assert!(v.has_outlines());
+    assert_eq!(v.outlines().len(), 2);
+
+    // Hit-test link on page 1 -> target is page 2 (index 1).
+    let (sx, sy) = v.page_to_screen(0, Pt::new(150.0, 620.0)).unwrap();
+    let link = v.link_at(sx, sy).expect("link hit on page 1");
+    assert_eq!(link.target, NavTarget::Page { page: 1, y_pt: Some(700.0) });
+
+    // Jump to page 2 and verify Alt+Left / Alt+Right history works.
+    assert_eq!(v.current_page(), 0);
+    v.jump_to_dest(1, Some(700.0));
+    assert_eq!(v.current_page(), 1);
+    assert!(v.nav_back());
+    assert_eq!(v.current_page(), 0);
+    assert!(v.nav_forward());
+    assert_eq!(v.current_page(), 1);
+
+    // OutlinePanel draw + click row 2 -> Jump to Appendix (page 1).
+    if let Some(mut text) = Text::new(false) {
+        let mut panel = OutlinePanel::default();
+        panel.open = true;
+        let mut pbuf = vec![0u32; 260 * 500];
+        let mut cv = Canvas { px: &mut pbuf, w: 260, h: 500 };
+        panel.draw(&mut cv, &mut text, v.outlines(), 0, None, 1.0);
+        // Header is 42 px, row height is 28 px -> row 1 ("Appendix") center is at y = 42 + 28 + 14 = 84.
+        let act = panel.click(80.0, 84.0, v.outlines(), 1.0);
+        assert_eq!(act, Some(OutlineAction::Jump(NavTarget::Page { page: 1, y_pt: Some(700.0) })));
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn dark_and_sepia_reading_themes_transform_page_pixels() {
+    use visor_core::PageTheme;
+
+    let path = temp_pdf_path("themes");
+    std::fs::write(&path, build_pdf(&["Reading theme test"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 600 * 800];
+
+    let sample_center = |v: &mut Viewer, fb: &mut [u32]| -> (u32, u32, u32) {
+        let _ = v.render(fb, 600, 800);
+        let px = fb[400 * 600 + 300];
+        ((px >> 16) & 0xFF, (px >> 8) & 0xFF, px & 0xFF)
+    };
+
+    v.set_page_theme(PageTheme::Normal);
+    let (nr, ng, nb) = sample_center(&mut v, &mut fb);
+    assert_eq!((nr, ng, nb), (255, 255, 255));
+
+    v.set_page_theme(PageTheme::Sepia);
+    let (sr, sg, sb) = sample_center(&mut v, &mut fb);
+    assert!(sr > sg && sg > sb, "sepia should be warm: {:?}", (sr, sg, sb));
+
+    v.set_page_theme(PageTheme::Dark);
+    let (dr, dg, db) = sample_center(&mut v, &mut fb);
+    assert!(dr < 40 && dg < 45 && db < 50, "dark paper should be dark slate: {:?}", (dr, dg, db));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn two_page_spread_and_print_rasterization() {
+    use visor_core::PageLayout;
+
+    let path = temp_pdf_path("spread_print");
+    std::fs::write(&path, build_pdf(&["Page One", "Page Two", "Page Three"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 1200 * 800];
+    let _ = v.render(&mut fb, 1200, 800);
+
+    v.set_page_layout(PageLayout::Facing);
+    let _ = v.render(&mut fb, 1200, 800);
+    // In Facing mode, page 0 is on the left half and page 1 is on the right half.
+    let left_pt = v.page_point(350.0, 400.0).expect("left page hit");
+    let right_pt = v.page_point(850.0, 400.0).expect("right page hit");
+    assert_eq!(left_pt.0, 0);
+    assert_eq!(right_pt.0, 1);
+
+    v.set_page_layout(PageLayout::Book);
+    let _ = v.render(&mut fb, 1200, 800);
+    assert_eq!(v.page_layout(), PageLayout::Book);
+
+    // Synchronous rasterization for native printing at 150 DPI.
+    let (pw, ph, rgba) = v.render_page_rgba(0, 150.0).expect("render page for print");
+    assert!(pw > 1000 && ph > 1000);
+    assert_eq!(rgba.len(), (pw * ph * 4) as usize);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn welcome_screen_recent_files_hit_testing() {
+    use visor_core::ui::{draw_welcome_with_recents, RecentEntry, WelcomeHit};
+
+    let Some(mut text) = Text::new(false) else {
+        return;
+    };
+    let mut px = vec![0u32; 1000 * 700];
+    let mut cv = Canvas { px: &mut px, w: 1000, h: 700 };
+    let recents = [
+        RecentEntry { name: "paper.pdf", folder: "C:/Docs", page: 4 },
+        RecentEntry { name: "blueprint.pdf", folder: "C:/CAD", page: 0 },
+    ];
+    let hits = draw_welcome_with_recents(&mut cv, &mut text, &recents, None, 1.0);
+    let ob = hits.open_btn;
+    assert_eq!(hits.hit((ob.0 + ob.2) as f64 * 0.5, (ob.1 + ob.3) as f64 * 0.5), Some(WelcomeHit::OpenFile));
+    assert_eq!(hits.recents.len(), 2);
+    let r1 = hits.recents[1].1;
+    assert_eq!(hits.hit((r1.0 + r1.2) as f64 * 0.5, (r1.1 + r1.3) as f64 * 0.5), Some(WelcomeHit::Recent(1)));
+}
+
+#[test]
 #[ignore]
 fn render_visual_preview() {
     let Ok(out_path) = std::env::var("COTA_PREVIEW_PNG") else {
@@ -551,9 +708,13 @@ fn render_visual_preview() {
             can_undo: true,
             has_layers: true,
             thumbs_on: false,
+            outlines_on: false,
+            has_outlines: true,
             layers_on: false,
             measures_on: false,
             search_on: false,
+            page_layout: visor_core::PageLayout::Single,
+            page_theme: visor_core::PageTheme::Normal,
             goto: None,
             placing: Some(Tool::Pen),
         };

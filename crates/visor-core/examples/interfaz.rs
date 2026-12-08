@@ -81,6 +81,7 @@ fn main() {
         search_on: false,
         goto: None,
         placing: Some(visor_core::ui::Tool::Measure),
+        ..Default::default()
     };
     let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };
     // Ratón sobre "Página entera" para ver la ayuda.

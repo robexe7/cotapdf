@@ -173,6 +173,8 @@ pub struct Document {
     pages: Vec<OnceLock<Arc<Page>>>,
     /// Lista completa de páginas, solo si el árbol tiene /Count incorrectos.
     flat_pages: OnceLock<Vec<(ObjRef, Inherited)>>,
+    /// Lazily populated map from page object number to 0-based page index (for outlines & links).
+    page_index_map: OnceLock<HashMap<u32, usize>>,
     /// Descifrado (si el PDF está cifrado).
     crypt: Option<Crypt>,
     /// Número del diccionario /Encrypt (nunca se descifra).
@@ -275,6 +277,7 @@ impl Document {
             nodes: Mutex::new(HashMap::new()),
             pages: Vec::new(),
             flat_pages: OnceLock::new(),
+            page_index_map: OnceLock::new(),
             crypt: None,
             encrypt_num: None,
             layers: OnceLock::new(),
@@ -894,6 +897,18 @@ impl Document {
     // ------------------------------------------------------------------
     // Páginas
     // ------------------------------------------------------------------
+
+    /// Resolves a page object reference to its 0-based page index (lazily cached).
+    pub fn page_index_of(&self, id: ObjRef) -> Option<usize> {
+        let map = self.page_index_map.get_or_init(|| {
+            self.flat_pages()
+                .iter()
+                .enumerate()
+                .map(|(idx, (r, _))| (r.num, idx))
+                .collect()
+        });
+        map.get(&id.num).copied()
+    }
 
     /// Página `index` (empezando en 0). Coste ~O(profundidad del árbol) la
     /// primera vez y O(1) después.

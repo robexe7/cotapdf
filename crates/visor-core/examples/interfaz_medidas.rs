@@ -49,6 +49,7 @@ fn main() {
         search_on: false,
         goto: None,
         placing: Some(Tool::Measure),
+        ..Default::default()
     };
     let tb = {
         let mut cv = Canvas { px: &mut fb, w: W as usize, h: H as usize };

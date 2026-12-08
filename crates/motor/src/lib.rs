@@ -23,6 +23,7 @@ pub mod forms;
 pub mod lexer;
 pub mod measure;
 pub mod medidas;
+pub mod nav;
 pub mod object;
 pub mod objstm;
 pub mod pages;

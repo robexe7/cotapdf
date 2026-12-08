@@ -230,32 +230,42 @@ pub fn settings_path() -> Option<PathBuf> {
     None
 }
 
-fn load_saved_lang() -> Option<Lang> {
+/// Reads a single `key=value` entry from the persistent settings file.
+pub fn load_setting(key: &str) -> Option<String> {
     let path = settings_path()?;
     let txt = std::fs::read_to_string(path).ok()?;
+    let prefix = format!("{key}=");
     for line in txt.lines() {
-        if let Some(val) = line.strip_prefix("lang=") {
-            if let Some(l) = Lang::from_code(val) {
-                return Some(l);
-            }
+        if let Some(val) = line.strip_prefix(&prefix) {
+            return Some(val.trim().to_string());
         }
     }
     None
 }
 
-fn save_lang(lang: Lang) {
+/// Writes or updates a single `key=value` entry in the persistent settings file.
+pub fn save_setting(key: &str, value: &str) {
     let Some(path) = settings_path() else { return };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let prefix = format!("{key}=");
     let mut lines: Vec<String> = std::fs::read_to_string(&path)
         .unwrap_or_default()
         .lines()
-        .filter(|l| !l.starts_with("lang="))
+        .filter(|l| !l.starts_with(&prefix))
         .map(String::from)
         .collect();
-    lines.push(format!("lang={}", lang.code()));
+    lines.push(format!("{prefix}{value}"));
     let _ = std::fs::write(path, lines.join("\n") + "\n");
+}
+
+fn load_saved_lang() -> Option<Lang> {
+    load_setting("lang").and_then(|v| Lang::from_code(&v))
+}
+
+fn save_lang(lang: Lang) {
+    save_setting("lang", lang.code());
 }
 
 #[cfg(test)]
