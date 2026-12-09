@@ -17,5 +17,9 @@ rfd = "0.15"
 # Portapapeles para copiar texto (MIT/Apache).
 arboard = "3.4"
 
+# macOS: recibir los PDF que manda el Finder (ya la usan rfd y arboard).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+
 [build-dependencies]
 embed-resource = "3.0.12"

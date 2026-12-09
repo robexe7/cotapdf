@@ -15,11 +15,11 @@ pub struct RecentDoc {
 }
 
 /// Window size and position (physical pixels) to reopen it as it was.
-/// `x`/`y`/`w`/`h` are the normal (not maximized) geometry.
+/// `pos`/`w`/`h` are the normal (not maximized) geometry. `pos` is `None`
+/// where the system does not tell windows where they are (Wayland).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowGeom {
-    pub x: i32,
-    pub y: i32,
+    pub pos: Option<(i32, i32)>,
     pub w: u32,
     pub h: u32,
     pub maximized: bool,
@@ -98,17 +98,17 @@ impl SessionData {
                     }
                 }
                 Some("W") => {
-                    let n: Vec<i64> = line.split('\t').skip(1).filter_map(|v| v.trim().parse().ok()).collect();
-                    if let [x, y, w, h, m] = n[..] {
-                        let sane = (1..=100_000).contains(&w) && (1..=100_000).contains(&h);
-                        if sane && x.abs() <= 100_000 && y.abs() <= 100_000 {
-                            out.window = Some(WindowGeom {
-                                x: x as i32,
-                                y: y as i32,
-                                w: w as u32,
-                                h: h as u32,
-                                maximized: m != 0,
-                            });
+                    // W x y w h maximized ("-" for an unknown x/y).
+                    let f: Vec<&str> = line.split('\t').skip(1).map(str::trim).collect();
+                    if let [x, y, w, h, m] = f[..] {
+                        let num = |s: &str| s.parse::<i64>().ok().filter(|v| v.abs() <= 100_000);
+                        let pos = match (x, y) {
+                            ("-", "-") => Some(None),
+                            _ => num(x).zip(num(y)).map(|(x, y)| Some((x as i32, y as i32))),
+                        };
+                        let size = num(w).zip(num(h)).filter(|&(w, h)| w > 0 && h > 0);
+                        if let (Some(pos), Some((w, h)), Some(m)) = (pos, size, num(m)) {
+                            out.window = Some(WindowGeom { pos, w: w as u32, h: h as u32, maximized: m != 0 });
                         }
                     }
                 }
@@ -137,7 +137,11 @@ impl SessionData {
         }
         out.push_str(&format!("A\t{}\n", self.active_tab));
         if let Some(g) = self.window {
-            out.push_str(&format!("W\t{}\t{}\t{}\t{}\t{}\n", g.x, g.y, g.w, g.h, u8::from(g.maximized)));
+            let (x, y) = match g.pos {
+                Some((x, y)) => (x.to_string(), y.to_string()),
+                None => ("-".into(), "-".into()),
+            };
+            out.push_str(&format!("W\t{x}\t{y}\t{}\t{}\t{}\n", g.w, g.h, u8::from(g.maximized)));
         }
         out
     }
@@ -213,7 +217,11 @@ mod tests {
     #[test]
     fn roundtrips_window_geometry() {
         let mut s = SessionData::default();
-        let g = WindowGeom { x: -1200, y: 40, w: 1600, h: 1000, maximized: true };
+        let g = WindowGeom { pos: Some((-1200, 40)), w: 1600, h: 1000, maximized: true };
+        s.window = Some(g);
+        assert_eq!(SessionData::parse(&s.serialize()).window, Some(g));
+        // Wayland: size without a position.
+        let g = WindowGeom { pos: None, w: 1200, h: 800, maximized: false };
         s.window = Some(g);
         assert_eq!(SessionData::parse(&s.serialize()).window, Some(g));
         // Broken or absurd lines are ignored.

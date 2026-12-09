@@ -1,6 +1,6 @@
 # Comprobación automática: en cada cambio subido a GitHub se compila todo y
-# se pasan los tests en un Windows x64 limpio. El ejecutable resultante queda
-# para descargar 14 días.
+# se pasan los tests en Windows x64, Linux (Ubuntu) y macOS limpios. El
+# ejecutable de Windows queda para descargar 14 días.
 
 name: Comprobar
 
@@ -45,3 +45,52 @@ jobs:
             target/release/visor.exe
             target/release/motor.exe
           retention-days: 14
+
+  linux-x64:
+    name: Linux x64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Librerías del sistema (ventanas X11/Wayland y fuentes)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev fonts-dejavu-core fonts-liberation
+
+      - name: Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: comprobar-linux
+
+      - name: Compilar (todo, también ejemplos y tests)
+        run: cargo build --workspace --all-targets
+
+      - name: Tests
+        run: cargo test --workspace
+
+  macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust estable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de compilación
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: comprobar-macos
+
+      - name: Compilar (todo, también ejemplos y tests)
+        run: cargo build --workspace --all-targets
+
+      - name: Tests
+        run: cargo test --workspace

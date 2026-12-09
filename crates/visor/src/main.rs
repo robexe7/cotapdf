@@ -43,6 +43,8 @@ use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
 
 mod instancia;
+#[cfg(target_os = "macos")]
+mod macos;
 mod print;
 mod registro;
 mod session;
@@ -950,7 +952,7 @@ impl App {
                     t.push_str(&format!(" — {go}: {}", self.goto));
                 }
                 if let Some(s) = self.status.lk().as_ref() {
-                    t.push_str(&format!(" — {s}"));
+                    t.push_str(&format!(" — {}", visor_core::i18n::platform_keys(s)));
                 }
                 t
             }
@@ -1087,7 +1089,7 @@ impl App {
                 // Opened maximized with no saved size yet: a sensible normal size.
                 let s = w.inner_size();
                 let (gw, gh) = ((s.width * 3 / 4).max(800), (s.height * 3 / 4).max(600));
-                self.session.window = Some(session::WindowGeom { x: 80, y: 60, w: gw, h: gh, maximized: true });
+                self.session.window = Some(session::WindowGeom { pos: None, w: gw, h: gh, maximized: true });
             }
             return;
         }
@@ -1105,15 +1107,10 @@ impl App {
                 return;
             }
         }
-        // Wayland does not give the position: keep the old one (or none).
-        let (x, y) = match w.outer_position() {
-            Ok(p) => (p.x, p.y),
-            Err(_) => self.session.window.map(|g| (g.x, g.y)).unwrap_or((i32::MIN, i32::MIN)),
-        };
-        if x == i32::MIN {
-            return;
-        }
-        self.session.window = Some(session::WindowGeom { x, y, w: size.width, h: size.height, maximized: false });
+        // Wayland does not give the position: only the size is kept there
+        // (the compositor decides where windows go).
+        let pos = w.outer_position().ok().map(|p| (p.x, p.y));
+        self.session.window = Some(session::WindowGeom { pos, w: size.width, h: size.height, maximized: false });
     }
 
     fn toggle_outlines(&mut self) {
@@ -3346,13 +3343,15 @@ impl ApplicationHandler<Wake> for App {
         if let Some(g) = self.session.window {
             attrs = attrs.with_inner_size(PhysicalSize::new(g.w, g.h)).with_maximized(g.maximized);
             // Only if that place is still on a screen (a monitor may be gone).
-            let visible = el.available_monitors().any(|m| {
-                let (p, s) = (m.position(), m.size());
-                let (cx, cy) = (g.x + 80, g.y + 20);
-                cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
-            });
-            if visible {
-                attrs = attrs.with_position(PhysicalPosition::new(g.x, g.y));
+            if let Some((x, y)) = g.pos {
+                let visible = el.available_monitors().any(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    let (cx, cy) = (x + 80, y + 20);
+                    cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+                });
+                if visible {
+                    attrs = attrs.with_position(PhysicalPosition::new(x, y));
+                }
             }
         }
         #[cfg(windows)]
@@ -5416,6 +5415,16 @@ fn main() {
         let proxy = app.proxy.clone();
         let queue = app.incoming.clone();
         server.run(move |paths| {
+            queue.lk().extend(paths);
+            let _ = proxy.send_event(Wake);
+        });
+    }
+    // macOS: Finder sends the PDFs to open as a message, not as arguments.
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = app.proxy.clone();
+        let queue = app.incoming.clone();
+        macos::listen_open_documents(move |paths| {
             queue.lk().extend(paths);
             let _ = proxy.send_event(Wake);
         });

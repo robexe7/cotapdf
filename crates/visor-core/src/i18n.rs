@@ -178,6 +178,16 @@ pub fn esc_cancel() -> &'static str {
     pick("Esc cancels", "Esc cancela", "Esc bricht ab", "Échap annule", "Esc cancela", "Esc annulla")
 }
 
+/// Shortcut names as the platform writes them: on macOS the app's shortcuts
+/// use ⌘, so "Ctrl+Z" / "Strg+Z" in a message become "Cmd+Z".
+pub fn platform_keys(s: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") && (s.contains("Ctrl+") || s.contains("Strg+")) {
+        std::borrow::Cow::Owned(s.replace("Ctrl+", "Cmd+").replace("Strg+", "Cmd+"))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
 /// Display name of a measurement unit ("ud" = units/pieces is stored in Spanish).
 pub fn unit(u: &str) -> &str {
     if u == "ud" { pick("pcs", "ud", "Stk", "u", "un", "pz") } else { u }
