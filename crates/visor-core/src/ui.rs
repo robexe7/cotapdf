@@ -2984,17 +2984,21 @@ fn icon(cv: &mut Canvas, tool: Tool, cx: f32, cy: f32, s: f32, c: u32) {
             );
         }
         Tool::Reload => {
-            // Crisp circular refresh arrow (290-degree arc + clean chevron head).
-            let r = s * 0.68;
-            let pts = arc(cx, cy, r, -0.55, 4.55, 26);
+            // Clockwise refresh arrow (like the system one): the arc is open at
+            // the upper right and the chevron on its top end points clockwise.
+            let r = s * 0.66;
+            let (a0, a1) = (-0.35_f32, 4.85_f32);
+            let pts = arc(cx, cy, r, a0, a1, 28);
             draw_stroke(cv, &pts, lw, c);
-            let (ax, ay) = pts[0];
-            draw_stroke(
-                cv,
-                &[(ax - s * 0.46, ay - s * 0.02), (ax + s * 0.04, ay + s * 0.04), (ax + s * 0.06, ay - s * 0.46)],
-                lw,
-                c,
-            );
+            let (px, py) = (cx + r * a1.cos(), cy + r * a1.sin());
+            // Clockwise tangent on screen (y grows downward).
+            let (tx, ty) = (-a1.sin(), a1.cos());
+            let len = s * 0.44;
+            let wing = |k: f32| {
+                let (sn, cs) = k.sin_cos();
+                (px - (tx * cs - ty * sn) * len, py - (tx * sn + ty * cs) * len)
+            };
+            draw_stroke(cv, &[wing(0.8), (px, py), wing(-0.8)], lw, c);
         }
         Tool::PrevPage => {
             // Sleek anti-aliased upward chevron.

@@ -124,6 +124,65 @@ pub fn pick(
     }
 }
 
+/// Like [`pick`], but each argument is a `format!` string (with the same
+/// arguments in all six), so messages with numbers or names get translated.
+///
+/// ```ignore
+/// tr!("{n} pages", "{n} páginas", "{n} Seiten", "{n} pages", "{n} páginas", "{n} pagine")
+/// ```
+#[macro_export]
+macro_rules! tr {
+    ($en:literal, $es:literal, $de:literal, $fr:literal, $pt:literal, $it:literal $(, $arg:expr)* $(,)?) => {
+        match $crate::i18n::current() {
+            $crate::i18n::Lang::En => format!($en $(, $arg)*),
+            $crate::i18n::Lang::Es => format!($es $(, $arg)*),
+            $crate::i18n::Lang::De => format!($de $(, $arg)*),
+            $crate::i18n::Lang::Fr => format!($fr $(, $arg)*),
+            $crate::i18n::Lang::Pt => format!($pt $(, $arg)*),
+            $crate::i18n::Lang::It => format!($it $(, $arg)*),
+        }
+    };
+}
+
+/// "Couldn't <action>: <error>" in the active language. `action` comes from
+/// [`pick`] with a verb (en/es/pt/it) or a noun (de/fr), e.g.
+/// `pick("save", "guardar", "Speichern", "Enregistrement", "salvar", "salvare")`.
+pub fn failed(action: &str, err: impl std::fmt::Display) -> String {
+    match current() {
+        Lang::En => format!("Couldn't {action}: {err}"),
+        Lang::Es => format!("No se pudo {action}: {err}"),
+        Lang::De => format!("{action} fehlgeschlagen: {err}"),
+        Lang::Fr => format!("{action} impossible : {err}"),
+        Lang::Pt => format!("Não foi possível {action}: {err}"),
+        Lang::It => format!("Impossibile {action}: {err}"),
+    }
+}
+
+/// "Ctrl+Z undoes" (Strg+Z in German), for status-bar hints.
+pub fn undo_hint() -> &'static str {
+    pick("Ctrl+Z undoes", "Ctrl+Z deshace", "Strg+Z macht rückgängig", "Ctrl+Z annule", "Ctrl+Z desfaz", "Ctrl+Z annulla")
+}
+
+/// "Ctrl+S saves" (Strg+S in German), for status-bar hints.
+pub fn save_hint() -> &'static str {
+    pick("Ctrl+S saves", "Ctrl+S guarda", "Strg+S speichert", "Ctrl+S enregistre", "Ctrl+S salva", "Ctrl+S salva")
+}
+
+/// "Esc to finish", for status-bar hints.
+pub fn esc_hint() -> &'static str {
+    pick("Esc to finish", "Esc para terminar", "Esc zum Beenden", "Échap pour terminer", "Esc para concluir", "Esc per terminare")
+}
+
+/// "Esc cancels", for status-bar hints.
+pub fn esc_cancel() -> &'static str {
+    pick("Esc cancels", "Esc cancela", "Esc bricht ab", "Échap annule", "Esc cancela", "Esc annulla")
+}
+
+/// Display name of a measurement unit ("ud" = units/pieces is stored in Spanish).
+pub fn unit(u: &str) -> &str {
+    if u == "ud" { pick("pcs", "ud", "Stk", "u", "un", "pz") } else { u }
+}
+
 /// Detects the user's preferred OS language, defaulting to English.
 pub fn detect_system_lang() -> Lang {
     if let Ok(v) = std::env::var("COTAPDF_LANG") {

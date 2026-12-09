@@ -609,36 +609,90 @@ pub fn totals<'a>(ms: impl IntoIterator<Item = &'a Measure>) -> Vec<Total> {
     out
 }
 
-fn csv_field(s: &str) -> String {
-    if s.contains([';', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_string()
-    }
+/// Textos y formato de la exportación CSV (para traducirla desde la interfaz).
+pub struct CsvText {
+    /// Cabecera: hoja, grupo, nombre, tipo, valor, unidad, escala, fiabilidad.
+    pub header: [&'static str; 8],
+    /// Título de la tabla de totales.
+    pub totals: &'static str,
+    /// Cabecera de totales: grupo, cantidad, total, unidad.
+    pub totals_header: [&'static str; 4],
+    /// Separador de columnas (';' donde la coma es decimal).
+    pub sep: char,
+    /// Coma decimal (Excel en español, alemán, francés...) o punto (inglés).
+    pub decimal_comma: bool,
+    pub kind: fn(Kind) -> &'static str,
+    pub trust: fn(Trust) -> &'static str,
+    /// Nombre de la unidad ("ud" se guarda en español).
+    pub unit: fn(&str) -> &str,
+}
+
+impl CsvText {
+    /// En español, como siempre.
+    pub const ES: CsvText = CsvText {
+        header: ["Hoja", "Grupo", "Nombre", "Tipo", "Valor", "Unidad", "Escala", "Fiabilidad"],
+        totals: "Totales",
+        totals_header: ["Grupo", "Cantidad", "Total", "Unidad"],
+        sep: ';',
+        decimal_comma: true,
+        kind: Kind::label,
+        trust: Trust::label,
+        unit: same_unit,
+    };
+}
+
+fn same_unit(u: &str) -> &str {
+    u
 }
 
 /// CSV que abre tal cual el Excel en español: separado por punto y coma,
 /// coma decimal y con BOM UTF-8 (para los acentos). `ms` = (hoja, medida).
 pub fn csv(ms: &[(usize, Measure)]) -> String {
-    let mut s = String::from("\u{FEFF}Hoja;Grupo;Nombre;Tipo;Valor;Unidad;Escala;Fiabilidad\r\n");
+    csv_with(ms, &CsvText::ES)
+}
+
+/// CSV con los textos y el formato de `t` (BOM UTF-8 siempre, por los acentos).
+pub fn csv_with(ms: &[(usize, Measure)], t: &CsvText) -> String {
+    let sep = t.sep.to_string();
+    let num = |v: f64, dec: usize| {
+        let s = fmt_num(v, dec);
+        if t.decimal_comma { s } else { s.replace(',', ".") }
+    };
+    let field = |s: &str| {
+        if s.contains(t.sep) || s.contains(['"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    };
+    let mut s = String::from("\u{FEFF}");
+    s.push_str(&t.header.join(&sep));
+    s.push_str("\r\n");
     for (page, m) in ms {
-        let trust = if m.kind == Kind::Count { "" } else { m.trust.label() };
-        s.push_str(&format!(
-            "{};{};{};{};{};{};{};{}\r\n",
-            page + 1,
-            csv_field(&m.group),
-            csv_field(&m.name),
-            m.kind.label(),
-            fmt_num(m.value, if m.kind == Kind::Count { 0 } else { 3 }),
-            csv_field(&m.unit),
-            csv_field(&m.ratio),
-            trust
-        ));
+        let trust = if m.kind == Kind::Count { "" } else { (t.trust)(m.trust) };
+        let row = [
+            (page + 1).to_string(),
+            field(&m.group),
+            field(&m.name),
+            (t.kind)(m.kind).to_string(),
+            num(m.value, if m.kind == Kind::Count { 0 } else { 3 }),
+            field((t.unit)(&m.unit)),
+            field(&m.ratio),
+            trust.to_string(),
+        ];
+        s.push_str(&row.join(&sep));
+        s.push_str("\r\n");
     }
-    s.push_str("\r\nTotales\r\nGrupo;Cantidad;Total;Unidad\r\n");
-    for t in totals(ms.iter().map(|(_, m)| m)) {
-        let dec = if t.unit == "ud" { 0 } else { 3 };
-        s.push_str(&format!("{};{};{};{}\r\n", csv_field(&t.group), t.count, fmt_num(t.value, dec), csv_field(&t.unit)));
+    s.push_str("\r\n");
+    s.push_str(t.totals);
+    s.push_str("\r\n");
+    s.push_str(&t.totals_header.join(&sep));
+    s.push_str("\r\n");
+    for tot in totals(ms.iter().map(|(_, m)| m)) {
+        let dec = if tot.unit == "ud" { 0 } else { 3 };
+        let row = [field(&tot.group), tot.count.to_string(), num(tot.value, dec), field((t.unit)(&tot.unit))];
+        s.push_str(&row.join(&sep));
+        s.push_str("\r\n");
     }
     s
 }

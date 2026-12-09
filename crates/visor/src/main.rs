@@ -35,17 +35,20 @@ use visor_core::motor::measure::{Scale, ScaleSource, Trust};
 use visor_core::motor::medidas::{Kind as MKind, Measure};
 use visor_core::motor::nav::{LinkInfo, NavTarget};
 use visor_core::motor::ObjRef;
-use visor_core::panel_medidas::{build_rows, describe, MeasureAction, MeasurePanel, Row as MRow, ScaleLine};
+use visor_core::panel_medidas::{build_rows, describe, kind_label, MeasureAction, MeasurePanel, Row as MRow, ScaleLine};
+use visor_core::i18n::{esc_hint, failed, pick, save_hint, undo_hint};
+use visor_core::tr;
 use visor_core::motor::snap::{Snap, SnapKind};
 use visor_core::motor::render::geom::Pt;
 use visor_core::textedit::TextEdit;
 
+mod instancia;
 mod print;
 mod registro;
 mod session;
 use visor_core::{PageLayout, PageTheme, Viewer};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -111,6 +114,8 @@ struct App {
     last_watch_check: std::time::Instant,
     render_wake_due: Option<std::time::Instant>,
     pending_open: Vec<PathBuf>,
+    /// PDFs that other launches (Explorer, «Open with») sent to this window.
+    incoming: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     mouse: PhysicalPosition<f64>,
     dragging: bool,
     mods: ModifiersState,
@@ -263,20 +268,20 @@ fn describe_scale(s: &Scale) -> String {
     match s.source {
         ScaleSource::Pdf if s.ratio.is_empty() => visor_core::i18n::pick("PDF scale", "escala del PDF", "PDF-Maßstab", "échelle PDF", "escala do PDF", "scala PDF").into(),
         ScaleSource::Pdf => match current() {
-            Lang::En => format!("scale {} (from PDF)", s.ratio),
-            Lang::Es => format!("escala {} (del PDF)", s.ratio),
-            Lang::De => format!("Maßstab {} (aus PDF)", s.ratio),
-            Lang::Fr => format!("échelle {} (du PDF)", s.ratio),
-            Lang::Pt => format!("escala {} (do PDF)", s.ratio),
-            Lang::It => format!("scala {} (dal PDF)", s.ratio),
+            Lang::En => format!("scale {} (from PDF)", ratio_text(&s.ratio)),
+            Lang::Es => format!("escala {} (del PDF)", ratio_text(&s.ratio)),
+            Lang::De => format!("Maßstab {} (aus PDF)", ratio_text(&s.ratio)),
+            Lang::Fr => format!("échelle {} (du PDF)", ratio_text(&s.ratio)),
+            Lang::Pt => format!("escala {} (do PDF)", ratio_text(&s.ratio)),
+            Lang::It => format!("scala {} (dal PDF)", ratio_text(&s.ratio)),
         },
         ScaleSource::Calibrated => match current() {
-            Lang::En => format!("scale {} (calibrated)", s.ratio),
-            Lang::Es => format!("escala {} (calibrada)", s.ratio),
-            Lang::De => format!("Maßstab {} (kalibriert)", s.ratio),
-            Lang::Fr => format!("échelle {} (calibrée)", s.ratio),
-            Lang::Pt => format!("escala {} (calibrada)", s.ratio),
-            Lang::It => format!("scala {} (calibrata)", s.ratio),
+            Lang::En => format!("scale {} (calibrated)", ratio_text(&s.ratio)),
+            Lang::Es => format!("escala {} (calibrada)", ratio_text(&s.ratio)),
+            Lang::De => format!("Maßstab {} (kalibriert)", ratio_text(&s.ratio)),
+            Lang::Fr => format!("échelle {} (calibrée)", ratio_text(&s.ratio)),
+            Lang::Pt => format!("escala {} (calibrada)", ratio_text(&s.ratio)),
+            Lang::It => format!("scala {} (calibrata)", ratio_text(&s.ratio)),
         },
         ScaleSource::Bar if s.ratio.is_empty() => match current() {
             Lang::En => format!("graphic scale in {}", s.unit),
@@ -287,20 +292,20 @@ fn describe_scale(s: &Scale) -> String {
             Lang::It => format!("scala grafica in {}", s.unit),
         },
         ScaleSource::Bar => match current() {
-            Lang::En => format!("scale {} (graphic scale bar)", s.ratio),
-            Lang::Es => format!("escala {} (escala gráfica del plano)", s.ratio),
-            Lang::De => format!("Maßstab {} (Maßstabsleiste)", s.ratio),
-            Lang::Fr => format!("échelle {} (échelle graphique)", s.ratio),
-            Lang::Pt => format!("escala {} (escala gráfica)", s.ratio),
-            Lang::It => format!("scala {} (scala grafica)", s.ratio),
+            Lang::En => format!("scale {} (graphic scale bar)", ratio_text(&s.ratio)),
+            Lang::Es => format!("escala {} (escala gráfica del plano)", ratio_text(&s.ratio)),
+            Lang::De => format!("Maßstab {} (Maßstabsleiste)", ratio_text(&s.ratio)),
+            Lang::Fr => format!("échelle {} (échelle graphique)", ratio_text(&s.ratio)),
+            Lang::Pt => format!("escala {} (escala gráfica)", ratio_text(&s.ratio)),
+            Lang::It => format!("scala {} (scala grafica)", ratio_text(&s.ratio)),
         },
         ScaleSource::Text => match current() {
-            Lang::En => format!("scale {} (title block)", s.ratio),
-            Lang::Es => format!("escala {} (rótulo del plano)", s.ratio),
-            Lang::De => format!("Maßstab {} (Plankopf)", s.ratio),
-            Lang::Fr => format!("échelle {} (cartouche)", s.ratio),
-            Lang::Pt => format!("escala {} (legenda)", s.ratio),
-            Lang::It => format!("scala {} (cartiglio)", s.ratio),
+            Lang::En => format!("scale {} (title block)", ratio_text(&s.ratio)),
+            Lang::Es => format!("escala {} (rótulo del plano)", ratio_text(&s.ratio)),
+            Lang::De => format!("Maßstab {} (Plankopf)", ratio_text(&s.ratio)),
+            Lang::Fr => format!("échelle {} (cartouche)", ratio_text(&s.ratio)),
+            Lang::Pt => format!("escala {} (legenda)", ratio_text(&s.ratio)),
+            Lang::It => format!("scala {} (cartiglio)", ratio_text(&s.ratio)),
         },
         ScaleSource::Paper => visor_core::i18n::pick(
             "no scale: paper mm (use Calibrate)",
@@ -479,6 +484,30 @@ struct Zones {
 impl App {
     fn open(&mut self, path: PathBuf) {
         self.open_with(path, "");
+    }
+
+    /// Opens as tabs the PDFs another launch handed over, and brings the
+    /// window to the front.
+    fn open_incoming(&mut self) {
+        if self.window.is_none() {
+            return;
+        }
+        let paths = std::mem::take(&mut *self.incoming.lk());
+        if paths.is_empty() {
+            return;
+        }
+        for p in paths {
+            self.open(p);
+        }
+        if let Some(w) = self.window.as_ref() {
+            // Only if it is minimized: on Windows "restore" would also un-maximize.
+            if w.is_minimized() == Some(true) {
+                w.set_minimized(false);
+            }
+            w.focus_window();
+        }
+        self.update_title();
+        self.redraw();
     }
 
     fn open_files_dialog(&mut self) {
@@ -717,7 +746,7 @@ impl App {
         let res = {
             let Some(v) = self.viewer.as_mut() else { return };
             visor_core::motor::sync::guard(|| v.reload_from_disk(&path, pw.as_bytes()))
-                .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("internal reload error")))
+                .unwrap_or_else(|| Err(visor_core::motor::Error::invalid(pick("internal error", "error interno", "interner Fehler", "erreur interne", "erro interno", "errore interno"))))
         };
         match res {
             Ok(()) => {
@@ -754,7 +783,7 @@ impl App {
             }
             Err(e) => {
                 if !auto {
-                    *self.status.lk() = Some(format!("Reload failed: {e}"));
+                    *self.status.lk() = Some(failed(pick("reload", "recargar", "Neuladen", "Rechargement", "recarregar", "ricaricare"), e));
                     self.update_title();
                     self.redraw();
                 }
@@ -798,7 +827,7 @@ impl App {
             }
         });
         let opened = visor_core::motor::sync::guard(|| Viewer::open_with_password(&path, password.as_bytes(), notify))
-            .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno al abrirlo (anotado en el registro de errores)")));
+            .unwrap_or_else(|| Err(visor_core::motor::Error::invalid(pick("internal error while opening (written to the error log)", "fallo interno al abrirlo (anotado en el registro de errores)", "interner Fehler beim Öffnen (im Fehlerprotokoll vermerkt)", "erreur interne à l'ouverture (notée dans le journal d'erreurs)", "erro interno ao abrir (registrado no log de erros)", "errore interno all'apertura (annotato nel registro errori)"))));
         match opened {
             Ok(mut v) => {
                 self.clear_transient_ui();
@@ -808,16 +837,20 @@ impl App {
                 if v.is_signed() {
                     v.set_edit_confirm(Box::new(|| {
                         rfd::MessageDialog::new()
-                            .set_title("PDF firmado")
-                            .set_description(
-                                "Este PDF está firmado digitalmente. Si lo cambias (anotar, medir, rellenar, \
-                                 organizar páginas...), la firma puede dejar de ser válida.\n\n¿Quieres editarlo igualmente?",
-                            )
+                            .set_title(pick("Signed PDF", "PDF firmado", "Signiertes PDF", "PDF signé", "PDF assinado", "PDF firmato"))
+                            .set_description(pick(
+                                "This PDF is digitally signed. If you change it (annotate, measure, fill in, organize pages...), the signature may no longer be valid.\n\nDo you want to edit it anyway?",
+                                "Este PDF está firmado digitalmente. Si lo cambias (anotar, medir, rellenar, organizar páginas...), la firma puede dejar de ser válida.\n\n¿Quieres editarlo igualmente?",
+                                "Dieses PDF ist digital signiert. Wenn Sie es ändern (kommentieren, messen, ausfüllen, Seiten organisieren...), kann die Signatur ungültig werden.\n\nTrotzdem bearbeiten?",
+                                "Ce PDF est signé numériquement. Si vous le modifiez (annoter, mesurer, remplir, organiser les pages...), la signature peut ne plus être valide.\n\nVoulez-vous le modifier quand même ?",
+                                "Este PDF está assinado digitalmente. Se você alterá-lo (anotar, medir, preencher, organizar páginas...), a assinatura pode deixar de ser válida.\n\nDeseja editá-lo mesmo assim?",
+                                "Questo PDF è firmato digitalmente. Se lo modifichi (annotare, misurare, compilare, organizzare le pagine...), la firma potrebbe non essere più valida.\n\nVuoi modificarlo comunque?",
+                            ))
                             .set_buttons(rfd::MessageButtons::YesNo)
                             .show()
                             == rfd::MessageDialogResult::Yes
                     }));
-                    *self.status.lk() = Some("Ojo: este PDF está firmado digitalmente; editarlo puede invalidar la firma".into());
+                    *self.status.lk() = Some(pick("Note: this PDF is digitally signed; editing it may invalidate the signature", "Ojo: este PDF está firmado digitalmente; editarlo puede invalidar la firma", "Hinweis: Dieses PDF ist digital signiert; Bearbeiten kann die Signatur ungültig machen", "Attention : ce PDF est signé numériquement ; le modifier peut invalider la signature", "Atenção: este PDF está assinado digitalmente; editá-lo pode invalidar a assinatura", "Attenzione: questo PDF è firmato digitalmente; modificarlo può invalidare la firma").into());
                 } else {
                     *self.status.lk() = None;
                 }
@@ -863,13 +896,16 @@ impl App {
             }
             Err(visor_core::motor::Error::Password) => {
                 self.error = Some(if password.is_empty() {
-                    "PDF protegido: escribe la contraseña y pulsa Intro (Esc cancela)".into()
+                    pick("Protected PDF: type the password and press Enter (Esc cancels)", "PDF protegido: escribe la contraseña y pulsa Intro (Esc cancela)", "Geschütztes PDF: Passwort eingeben und Enter drücken (Esc bricht ab)", "PDF protégé : saisissez le mot de passe et appuyez sur Entrée (Échap annule)", "PDF protegido: digite a senha e pressione Enter (Esc cancela)", "PDF protetto: digita la password e premi Invio (Esc annulla)").into()
                 } else {
-                    "Contraseña incorrecta: vuelve a intentarlo (Esc cancela)".into()
+                    pick("Wrong password: try again (Esc cancels)", "Contraseña incorrecta: vuelve a intentarlo (Esc cancela)", "Falsches Passwort: erneut versuchen (Esc bricht ab)", "Mot de passe incorrect : réessayez (Échap annule)", "Senha incorreta: tente novamente (Esc cancela)", "Password errata: riprova (Esc annulla)").into()
                 });
                 self.locked = Some(path);
             }
-            Err(e) => self.error = Some(format!("No se pudo abrir {}: {e}", path.display())),
+            Err(e) => {
+                let what = tr!("open {}", "abrir {}", "Öffnen von {}", "Ouverture de {}", "abrir {}", "aprire {}", path.display());
+                self.error = Some(failed(&what, e));
+            }
         }
         self.update_title();
         self.redraw();
@@ -1034,7 +1070,50 @@ impl App {
         }
         self.session.open_tabs = open_paths;
         self.session.active_tab = self.active_tab;
+        self.track_window_geom();
         self.session.save();
+    }
+
+    /// Notes the window's size and place for the next launch. While it is
+    /// maximized, minimized or full screen only the "maximized" flag changes,
+    /// so the normal size it goes back to is kept.
+    fn track_window_geom(&mut self) {
+        let Some(w) = self.window.as_ref() else { return };
+        let maximized = w.is_maximized();
+        if maximized || w.is_minimized() == Some(true) || w.fullscreen().is_some() {
+            if let Some(g) = self.session.window.as_mut() {
+                g.maximized = maximized;
+            } else if maximized {
+                // Opened maximized with no saved size yet: a sensible normal size.
+                let s = w.inner_size();
+                let (gw, gh) = ((s.width * 3 / 4).max(800), (s.height * 3 / 4).max(600));
+                self.session.window = Some(session::WindowGeom { x: 80, y: 60, w: gw, h: gh, maximized: true });
+            }
+            return;
+        }
+        let size = w.inner_size();
+        if size.width < 200 || size.height < 150 {
+            return;
+        }
+        // While maximizing, the new size arrives a moment before the window
+        // says it is maximized: a window that fills the screen is not kept as
+        // the normal size (the previous one stays).
+        if let Some(m) = w.current_monitor() {
+            let (mw, mh) = (m.size().width as f32, m.size().height as f32);
+            let (fw, fh) = (size.width as f32 / mw.max(1.0), size.height as f32 / mh.max(1.0));
+            if fw >= 0.85 && fh >= 0.85 && (fw >= 0.96 || fh >= 0.96) {
+                return;
+            }
+        }
+        // Wayland does not give the position: keep the old one (or none).
+        let (x, y) = match w.outer_position() {
+            Ok(p) => (p.x, p.y),
+            Err(_) => self.session.window.map(|g| (g.x, g.y)).unwrap_or((i32::MIN, i32::MIN)),
+        };
+        if x == i32::MIN {
+            return;
+        }
+        self.session.window = Some(session::WindowGeom { x, y, w: size.width, h: size.height, maximized: false });
     }
 
     fn toggle_outlines(&mut self) {
@@ -1116,7 +1195,7 @@ impl App {
                 visor_core::i18n::Lang::It => format!("{count} pagina/e inviata/e alla stampante"),
             },
             Ok(None) => return,
-            Err(e) => format!("Print error: {e}"),
+            Err(e) => failed(pick("print", "imprimir", "Drucken", "Impression", "imprimir", "stampare"), e),
         };
         *self.status.lk() = Some(msg);
         self.update_title();
@@ -1225,12 +1304,12 @@ impl App {
             let s = v.measure_scale(page, at);
             if page < v.page_count() && s.trust() == Trust::Detected {
                 let confirm = match current() {
-                    Lang::En => format!("Scale {} is correct (confirm)", s.ratio),
-                    Lang::Es => format!("La escala {} es correcta (confirmarla)", s.ratio),
-                    Lang::De => format!("Maßstab {} ist korrekt (bestätigen)", s.ratio),
-                    Lang::Fr => format!("L'échelle {} est correcte (confirmer)", s.ratio),
-                    Lang::Pt => format!("A escala {} está correta (confirmar)", s.ratio),
-                    Lang::It => format!("La scala {} è corretta (conferma)", s.ratio),
+                    Lang::En => format!("Scale {} is correct (confirm)", ratio_text(&s.ratio)),
+                    Lang::Es => format!("La escala {} es correcta (confirmarla)", ratio_text(&s.ratio)),
+                    Lang::De => format!("Maßstab {} ist korrekt (bestätigen)", ratio_text(&s.ratio)),
+                    Lang::Fr => format!("L'échelle {} est correcte (confirmer)", ratio_text(&s.ratio)),
+                    Lang::Pt => format!("A escala {} está correta (confirmar)", ratio_text(&s.ratio)),
+                    Lang::It => format!("La scala {} è corretta (conferma)", ratio_text(&s.ratio)),
                 };
                 items.push(confirm);
             }
@@ -1299,31 +1378,31 @@ impl App {
     fn measure_menu_pick(&mut self, i: usize) {
         let hint = self.scale_hint();
         match i {
-            0 => self.toggle_place(Place::Measure, &format!("Arrastra entre dos puntos para medir · {hint} · Esc para terminar")),
+            0 => self.toggle_place(Place::Measure, &tr!("Drag between two points to measure · {hint} · Esc to finish", "Arrastra entre dos puntos para medir · {hint} · Esc para terminar", "Zwischen zwei Punkten ziehen zum Messen · {hint} · Esc zum Beenden", "Glissez entre deux points pour mesurer · {hint} · Échap pour terminer", "Arraste entre dois pontos para medir · {hint} · Esc para concluir", "Trascina tra due punti per misurare · {hint} · Esc per terminare")),
             1 => self.toggle_place(
                 Place::Path(MKind::Polyline),
-                &format!("Clic en cada punto; Intro o clic otra vez en el último para terminar · {hint}"),
+                &tr!("Click each point; Enter or click the last one again to finish · {hint}", "Clic en cada punto; Intro o clic otra vez en el último para terminar · {hint}", "Jeden Punkt anklicken; Enter oder letzten Punkt erneut klicken zum Beenden · {hint}", "Cliquez sur chaque point ; Entrée ou recliquez sur le dernier pour terminer · {hint}", "Clique em cada ponto; Enter ou clique de novo no último para concluir · {hint}", "Clic su ogni punto; Invio o clic di nuovo sull'ultimo per terminare · {hint}"),
             ),
             2 => self.toggle_place(
                 Place::Path(MKind::Area),
-                &format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}"),
+                &tr!("Click each corner; Enter or click the first one to close · {hint}", "Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}", "Jede Ecke anklicken; Enter oder erste Ecke klicken zum Schließen · {hint}", "Cliquez sur chaque coin ; Entrée ou cliquez sur le premier pour fermer · {hint}", "Clique em cada canto; Enter ou clique no primeiro para fechar · {hint}", "Clic su ogni angolo; Invio o clic sul primo per chiudere · {hint}"),
             ),
             3 => self.toggle_place(
                 Place::Path(MKind::Perimeter),
-                &format!("Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}"),
+                &tr!("Click each corner; Enter or click the first one to close · {hint}", "Clic en cada esquina; Intro o clic en la primera para cerrar · {hint}", "Jede Ecke anklicken; Enter oder erste Ecke klicken zum Schließen · {hint}", "Cliquez sur chaque coin ; Entrée ou cliquez sur le premier pour fermer · {hint}", "Clique em cada canto; Enter ou clique no primeiro para fechar · {hint}", "Clic su ogni angolo; Invio o clic sul primo per chiudere · {hint}"),
             ),
             4 => {
                 let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
                 let msg = if group.is_empty() {
-                    "Clic en cada elemento para contarlo · Consejo: pon un grupo («Puertas», «Enchufes»...) para contar cada cosa aparte".to_string()
+                    pick("Click each item to count it · Tip: set a group (“Doors”, “Outlets”...) to count each thing separately", "Clic en cada elemento para contarlo · Consejo: pon un grupo («Puertas», «Enchufes»...) para contar cada cosa aparte", "Jedes Element anklicken zum Zählen · Tipp: eine Gruppe („Türen“, „Steckdosen“...) setzen, um jedes getrennt zu zählen", "Cliquez sur chaque élément pour le compter · Astuce : définissez un groupe (« Portes », « Prises »...) pour compter chaque chose à part", "Clique em cada item para contá-lo · Dica: defina um grupo («Portas», «Tomadas»...) para contar cada coisa separadamente", "Clic su ogni elemento per contarlo · Suggerimento: imposta un gruppo («Porte», «Prese»...) per contare ogni cosa a parte").to_string()
                 } else {
-                    format!("Contando «{group}»: clic en cada uno · Ctrl+Z deshace · Esc para terminar")
+                    tr!("Counting “{group}”: click each one · {} · {}", "Contando «{group}»: clic en cada uno · {} · {}", "Zähle „{group}“: jedes anklicken · {} · {}", "Comptage « {group} » : cliquez sur chacun · {} · {}", "Contando «{group}»: clique em cada um · {} · {}", "Conteggio «{group}»: clic su ognuno · {} · {}", undo_hint(), esc_hint())
                 };
                 self.toggle_place(Place::Count, &msg)
             }
             5 => self.toggle_place(
                 Place::Calibrate,
-                "Traza una línea sobre una medida conocida (una cota, una puerta...) y escribe cuánto mide",
+                pick("Draw a line over a known length (a dimension, a door...) and type how long it is", "Traza una línea sobre una medida conocida (una cota, una puerta...) y escribe cuánto mide", "Linie über eine bekannte Länge ziehen (Bemaßung, Tür...) und ihre Länge eingeben", "Tracez une ligne sur une longueur connue (une cote, une porte...) et saisissez sa mesure", "Trace uma linha sobre uma medida conhecida (uma cota, uma porta...) e digite quanto mede", "Traccia una linea su una misura nota (una quota, una porta...) e scrivi quanto misura"),
             ),
             6 => {
                 let group = self.viewer.as_ref().map(|v| v.measure_group().to_string()).unwrap_or_default();
@@ -1347,12 +1426,16 @@ impl App {
         let Some(v) = self.viewer.as_mut() else { return };
         let zones = v.has_zones(page);
         let msg = match v.confirm_scale(page, at) {
-            Ok(s) => format!(
-                "Escala {} confirmada {}. Se guarda en el PDF · Ctrl+Z deshace",
-                s.ratio,
-                if zones { "para este dibujo de la hoja" } else { "para toda la hoja" }
-            ),
-            Err(e) => format!("No se pudo confirmar: {e}"),
+            Ok(s) => {
+                let r = ratio_text(&s.ratio);
+                let u = undo_hint();
+                if zones {
+                    tr!("Scale {r} confirmed for this drawing on the sheet. Saved in the PDF · {u}", "Escala {r} confirmada para este dibujo de la hoja. Se guarda en el PDF · {u}", "Maßstab {r} für diese Zeichnung des Blatts bestätigt. Wird im PDF gespeichert · {u}", "Échelle {r} confirmée pour ce dessin de la feuille. Enregistrée dans le PDF · {u}", "Escala {r} confirmada para este desenho da folha. Salva no PDF · {u}", "Scala {r} confermata per questo disegno del foglio. Salvata nel PDF · {u}")
+                } else {
+                    tr!("Scale {r} confirmed for the whole sheet. Saved in the PDF · {u}", "Escala {r} confirmada para toda la hoja. Se guarda en el PDF · {u}", "Maßstab {r} für das ganze Blatt bestätigt. Wird im PDF gespeichert · {u}", "Échelle {r} confirmée pour toute la feuille. Enregistrée dans le PDF · {u}", "Escala {r} confirmada para toda a folha. Salva no PDF · {u}", "Scala {r} confermata per tutto il foglio. Salvata nel PDF · {u}")
+                }
+            }
+            Err(e) => failed(pick("confirm", "confirmar", "Bestätigen", "Confirmation", "confirmar", "confermare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1360,11 +1443,11 @@ impl App {
     /// Nombre del modo de medir activo (para la etiqueta de arriba).
     fn measure_mode(&self) -> &'static str {
         match self.place {
-            Some(Place::Measure) => "Distancia",
-            Some(Place::Path(k)) => k.label(),
-            Some(Place::Count) => "Contar",
-            Some(Place::Calibrate) => "Calibrar",
-            _ => "Medir",
+            Some(Place::Measure) => kind_label(MKind::Distance),
+            Some(Place::Path(k)) => kind_label(k),
+            Some(Place::Count) => pick("Count", "Contar", "Zählen", "Compter", "Contar", "Contare"),
+            Some(Place::Calibrate) => pick("Calibrate", "Calibrar", "Kalibrieren", "Calibrer", "Calibrar", "Calibrare"),
+            _ => pick("Measure", "Medir", "Messen", "Mesurer", "Medir", "Misurare"),
         }
     }
 
@@ -1374,8 +1457,8 @@ impl App {
         let Some(v) = self.viewer.as_mut() else { return };
         let Some((page, p)) = v.page_point(lx, ly) else { return };
         let msg = match v.add_measure(page, MKind::Count, &[p], px / v.zoom()) {
-            Ok(l) => format!("{l} · Ctrl+Z deshace · Esc para terminar"),
-            Err(e) => format!("No se pudo contar: {e}"),
+            Ok(l) => format!("{l} · {} · {}", undo_hint(), esc_hint()),
+            Err(e) => failed(pick("count", "contar", "Zählen", "Comptage", "contar", "contare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1440,7 +1523,11 @@ impl App {
         };
         let Some((page, pts)) = self.area_pts.take() else { return };
         if pts.len() < kind.min_points() {
-            let m = if kind == MKind::Polyline { "Hacen falta al menos dos puntos" } else { "Hacen falta al menos tres esquinas" };
+            let m = if kind == MKind::Polyline {
+                pick("At least two points are needed", "Hacen falta al menos dos puntos", "Mindestens zwei Punkte nötig", "Il faut au moins deux points", "São necessários pelo menos dois pontos", "Servono almeno due punti")
+            } else {
+                pick("At least three corners are needed", "Hacen falta al menos tres esquinas", "Mindestens drei Ecken nötig", "Il faut au moins trois coins", "São necessários pelo menos três cantos", "Servono almeno tre angoli")
+            };
             *self.status.lk() = Some(m.into());
             self.area_pts = Some((page, pts));
             return;
@@ -1451,14 +1538,14 @@ impl App {
             v.want_measure(page);
             self.area_pts = Some((page, pts));
             *self.status.lk() =
-                Some("Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo".into());
+                Some(pick("One moment: still reading this sheet's scale. Press Enter in a second", "Un momento: aún estoy leyendo la escala de esta hoja. Pulsa Intro en un segundo", "Einen Moment: Der Maßstab dieses Blatts wird noch gelesen. In einer Sekunde Enter drücken", "Un instant : lecture de l'échelle de cette feuille en cours. Appuyez sur Entrée dans une seconde", "Um momento: ainda lendo a escala desta folha. Pressione Enter em um segundo", "Un attimo: sto ancora leggendo la scala di questo foglio. Premi Invio tra un secondo").into());
             return;
         }
         let paper = v.measure_scale(page, pts[0]).trust() == Trust::None;
         let msg = match v.add_measure(page, kind, &pts, px / v.zoom()) {
-            Ok(l) if paper => format!("{}: {l} de papel. Esta hoja no tiene escala: Medir → Calibrar para medir en metros", kind.label()),
-            Ok(l) => format!("{}: {l} · Ctrl+Z deshace · Esc para terminar", kind.label()),
-            Err(e) => format!("No se pudo medir: {e}"),
+            Ok(l) if paper => paper_msg(kind_label(kind), &l),
+            Ok(l) => format!("{}: {l} · {} · {}", kind_label(kind), undo_hint(), esc_hint()),
+            Err(e) => failed(pick("measure", "medir", "Messen", "Mesure", "medir", "misurare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1477,21 +1564,26 @@ impl App {
                     Some(c) => match v.calibrate(page, at, len, c) {
                         Ok(s) => {
                             self.place = Some(Place::Measure);
-                            format!(
+                            tr!(
+                                "Sheet scale calibrated: {}. Saved in the PDF · You can measure now (drag)",
                                 "Escala de esta hoja calibrada: {}. Se guarda en el PDF · Ya puedes medir (arrastra)",
-                                s.ratio
+                                "Maßstab des Blatts kalibriert: {}. Wird im PDF gespeichert · Jetzt messen (ziehen)",
+                                "Échelle de la feuille calibrée : {}. Enregistrée dans le PDF · Vous pouvez mesurer (glisser)",
+                                "Escala da folha calibrada: {}. Salva no PDF · Já pode medir (arraste)",
+                                "Scala del foglio calibrata: {}. Salvata nel PDF · Ora puoi misurare (trascina)",
+                                ratio_text(&s.ratio)
                             )
                         }
-                        Err(e) => format!("No se pudo calibrar: {e}"),
+                        Err(e) => failed(pick("calibrate", "calibrar", "Kalibrieren", "Calibrage", "calibrar", "calibrare"), e),
                     },
-                    None => format!("No entiendo «{}»: escribe por ejemplo 3,5 m, 350 cm o 1:50", text.trim()),
+                    None => tr!("Can't read “{}”: type e.g. 3.5 m, 350 cm or 1:50", "No entiendo «{}»: escribe por ejemplo 3,5 m, 350 cm o 1:50", "„{}“ nicht verstanden: z. B. 3,5 m, 350 cm oder 1:50 eingeben", "« {} » non compris : saisissez par ex. 3,5 m, 350 cm ou 1:50", "Não entendi «{}»: digite por exemplo 3,5 m, 350 cm ou 1:50", "Non capisco «{}»: scrivi ad esempio 3,5 m, 350 cm o 1:50", text.trim()),
                 };
                 *self.status.lk() = Some(msg);
                 return;
             }
             let r = match target {
-                TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| "Texto añadido"),
-                TextTarget::Note => v.add_note(page, at, &text).map(|_| "Nota añadida"),
+                TextTarget::Free => v.add_text(page, at, &text, 12.0).map(|_| pick("Text added", "Texto añadido", "Text hinzugefügt", "Texte ajouté", "Texto adicionado", "Testo aggiunto")),
+                TextTarget::Note => v.add_note(page, at, &text).map(|_| pick("Note added", "Nota añadida", "Notiz hinzugefügt", "Note ajoutée", "Nota adicionada", "Nota aggiunta")),
                 TextTarget::Comment(id) => {
                     let is_free = self.annot_sel.as_ref().is_some_and(|(_, a)| a.id == id && a.subtype == "FreeText");
                     if is_free && text.trim().is_empty() {
@@ -1515,8 +1607,8 @@ impl App {
                 TextTarget::Calibrate(_) => return,
             };
             let msg = match r {
-                Ok(m) => format!("{m}. Ctrl+Z deshace, Ctrl+S guarda"),
-                Err(e) => format!("No se pudo guardar: {e}"),
+                Ok(m) => format!("{m}. {}, {}", undo_hint(), save_hint()),
+                Err(e) => failed(pick("save", "guardar", "Speichern", "Enregistrement", "salvar", "salvare"), e),
             };
             *self.status.lk() = Some(msg);
         }
@@ -1530,7 +1622,7 @@ impl App {
         if matches!(place, Place::Measure | Place::Calibrate) {
             let (Some(&a), Some(&b)) = (pts.first(), pts.last()) else { return };
             if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
-                *self.status.lk() = Some("Arrastra entre los dos puntos (Esc para terminar)".into());
+                *self.status.lk() = Some(pick("Drag between the two points (Esc to finish)", "Arrastra entre los dos puntos (Esc para terminar)", "Zwischen den zwei Punkten ziehen (Esc zum Beenden)", "Glissez entre les deux points (Échap pour terminer)", "Arraste entre os dois pontos (Esc para concluir)", "Trascina tra i due punti (Esc per terminare)").into());
                 return;
             }
             let (Some(pa), Some(pb)) = (v.page_point_on(page, a.0, a.1), v.page_point_on(page, b.0, b.1)) else {
@@ -1545,14 +1637,14 @@ impl App {
             if v.page_measure(page).is_none() {
                 v.want_measure(page);
                 *self.status.lk() =
-                    Some("Un momento: aún estoy leyendo la escala de esta hoja. Vuelve a medir en un segundo".into());
+                    Some(pick("One moment: still reading this sheet's scale. Measure again in a second", "Un momento: aún estoy leyendo la escala de esta hoja. Vuelve a medir en un segundo", "Einen Moment: Der Maßstab dieses Blatts wird noch gelesen. In einer Sekunde erneut messen", "Un instant : lecture de l'échelle de cette feuille en cours. Mesurez à nouveau dans une seconde", "Um momento: ainda lendo a escala desta folha. Meça de novo em um segundo", "Un attimo: sto ancora leggendo la scala di questo foglio. Misura di nuovo tra un secondo").into());
                 return;
             }
             let paper = v.measure_scale(page, pa).trust() == Trust::None;
             let msg = match v.add_distance(page, pa, pb, px / v.zoom()) {
-                Ok(l) if paper => format!("Medida: {l} de papel. Esta hoja no tiene escala: Medir → Calibrar para medir en metros"),
-                Ok(l) => format!("Medida: {l} · Ctrl+Z deshace · Esc para terminar"),
-                Err(e) => format!("No se pudo medir: {e}"),
+                Ok(l) if paper => paper_msg(pick("Measurement", "Medida", "Messung", "Mesure", "Medida", "Misura"), &l),
+                Ok(l) => format!("{}: {l} · {} · {}", pick("Measurement", "Medida", "Messung", "Mesure", "Medida", "Misura"), undo_hint(), esc_hint()),
+                Err(e) => failed(pick("measure", "medir", "Messen", "Mesure", "medir", "misurare"), e),
             };
             *self.status.lk() = Some(msg);
             return;
@@ -1565,7 +1657,7 @@ impl App {
             Place::Cover if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
                 if (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0 {
-                    *self.status.lk() = Some("Arrastra para dibujar el rectángulo (Esc para terminar)".into());
+                    *self.status.lk() = Some(pick("Drag to draw the rectangle (Esc to finish)", "Arrastra para dibujar el rectángulo (Esc para terminar)", "Ziehen, um das Rechteck zu zeichnen (Esc zum Beenden)", "Glissez pour dessiner le rectangle (Échap pour terminer)", "Arraste para desenhar o retângulo (Esc para concluir)", "Trascina per disegnare il rettangolo (Esc per terminare)").into());
                     return;
                 }
                 v.add_cover_color(page, pp[0], pp[pp.len() - 1], cover_rgb)
@@ -1574,7 +1666,7 @@ impl App {
             Place::Shape(kind) if pts.len() >= 2 => {
                 let (a, b) = (pts[0], pts[pts.len() - 1]);
                 if (a.0 - b.0).hypot(a.1 - b.1) < 4.0 {
-                    *self.status.lk() = Some("Arrastra para dibujar la forma (Esc para terminar)".into());
+                    *self.status.lk() = Some(pick("Drag to draw the shape (Esc to finish)", "Arrastra para dibujar la forma (Esc para terminar)", "Ziehen, um die Form zu zeichnen (Esc zum Beenden)", "Glissez pour dessiner la forme (Échap pour terminer)", "Arraste para desenhar a forma (Esc para concluir)", "Trascina per disegnare la forma (Esc per terminare)").into());
                     return;
                 }
                 v.add_shape_styled(page, kind, pp[0], pp[pp.len() - 1], draw_rgb, draw_w)
@@ -1582,8 +1674,8 @@ impl App {
             _ => return,
         };
         let msg = match r {
-            Ok(()) => "Ctrl+Z deshace · Esc para terminar de dibujar".to_string(),
-            Err(e) => format!("No se pudo dibujar: {e}"),
+            Ok(()) => format!("{} · {}", undo_hint(), esc_hint()),
+            Err(e) => failed(pick("draw", "dibujar", "Zeichnen", "Dessin", "desenhar", "disegnare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1598,7 +1690,7 @@ impl App {
             return;
         };
         if let Err(e) = v.move_annot(page, a.id, (p1.x - p0.x) as f64, (p1.y - p0.y) as f64) {
-            *self.status.lk() = Some(format!("No se pudo mover: {e}"));
+            *self.status.lk() = Some(failed(pick("move", "mover", "Verschieben", "Déplacement", "mover", "spostare"), e));
         }
     }
 
@@ -1625,7 +1717,7 @@ impl App {
         };
         let rect = [p0.x.min(p1.x) as f64, p0.y.min(p1.y) as f64, p0.x.max(p1.x) as f64, p0.y.max(p1.y) as f64];
         if let Err(e) = v.resize_annot(page, a.id, rect) {
-            *self.status.lk() = Some(format!("No se pudo cambiar el tamaño: {e}"));
+            *self.status.lk() = Some(failed(pick("resize", "cambiar el tamaño", "Größenänderung", "Redimensionnement", "redimensionar", "ridimensionare"), e));
         }
     }
 
@@ -1633,8 +1725,8 @@ impl App {
     fn delete_selected_annot(&mut self) {
         let (Some((page, a)), Some(v)) = (self.annot_sel.take(), self.viewer.as_mut()) else { return };
         let msg = match v.delete_annot(page, a.id) {
-            Ok(()) => "Anotación borrada. Ctrl+Z deshace".to_string(),
-            Err(e) => format!("No se pudo borrar: {e}"),
+            Ok(()) => format!("{}. {}", pick("Annotation deleted", "Anotación borrada", "Anmerkung gelöscht", "Annotation supprimée", "Anotação excluída", "Annotazione eliminata"), undo_hint()),
+            Err(e) => failed(pick("delete", "borrar", "Löschen", "Suppression", "excluir", "eliminare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1706,7 +1798,7 @@ impl App {
                 "Firma inserita (clic per spostare o ridimensionare) · Ctrl+Z annulla",
             )
             .to_string(),
-            Err(e) => format!("Could not place signature: {e}"),
+            Err(e) => failed(pick("place the signature", "colocar la firma", "Platzieren der Unterschrift", "Placement de la signature", "colocar a assinatura", "inserire la firma"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1729,7 +1821,7 @@ impl App {
                 *self.status.lk() = Some(sign_place_hint().into());
             }
             Err(e) => {
-                *self.status.lk() = Some(format!("Could not load image: {e}"));
+                *self.status.lk() = Some(failed(pick("load the image", "cargar la imagen", "Laden des Bildes", "Chargement de l'image", "carregar a imagem", "caricare l'immagine"), e));
             }
         }
     }
@@ -1762,7 +1854,7 @@ impl App {
                 );
             }
             Err(e) => {
-                *self.status.lk() = Some(format!("Could not load image: {e}"));
+                *self.status.lk() = Some(failed(pick("load the image", "cargar la imagen", "Laden des Bildes", "Chargement de l'image", "carregar a imagem", "caricare l'immagine"), e));
             }
         }
     }
@@ -1788,7 +1880,7 @@ impl App {
                 "Immagine inserita (clic per spostare o ridimensionare) · Ctrl+Z annulla",
             )
             .to_string(),
-            Err(e) => format!("Could not insert image: {e}"),
+            Err(e) => failed(pick("insert the image", "insertar la imagen", "Einfügen des Bildes", "Insertion de l'image", "inserir a imagem", "inserire l'immagine"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -1814,7 +1906,7 @@ impl App {
                     "Testo modificato con font sostitutivo · Ctrl+Z annulla",
                 )
                 .to_string(),
-                Some(Err(e)) => format!("Could not edit text: {e}"),
+                Some(Err(e)) => failed(pick("edit the text", "editar el texto", "Bearbeiten des Textes", "Modification du texte", "editar o texto", "modificare il testo"), e),
                 None => String::new(),
             };
             *self.status.lk() = Some(msg);
@@ -1831,7 +1923,7 @@ impl App {
             return;
         }
         if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Text(text))]) {
-            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
+            *self.status.lk() = Some(failed(pick("fill in the field", "rellenar el campo", "Ausfüllen", "Remplissage", "preencher o campo", "compilare il campo"), e));
         }
     }
 
@@ -1890,7 +1982,7 @@ impl App {
             _ => Ok(()),
         };
         if let Err(e) = res {
-            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
+            *self.status.lk() = Some(failed(pick("fill in the field", "rellenar el campo", "Ausfüllen", "Remplissage", "preencher o campo", "compilare il campo"), e));
         }
         self.redraw();
     }
@@ -1909,21 +2001,39 @@ impl App {
         let pages = self.target_pages();
         let Some(v) = self.viewer.as_mut() else { return };
         let n = pages.len();
-        let plural = |n: usize| if n == 1 { "página" } else { "páginas" };
+        let plural = |n: usize| {
+            if n == 1 {
+                pick("page", "página", "Seite", "page", "página", "pagina")
+            } else {
+                pick("pages", "páginas", "Seiten", "pages", "páginas", "pagine")
+            }
+        };
         let msg = match a {
             ThumbAction::RotateLeft | ThumbAction::RotateRight => {
                 let deg = if a == ThumbAction::RotateRight { 90 } else { -90 };
                 match v.rotate_pages(&pages, deg) {
-                    Ok(()) => format!("{n} {} girada{}. Ctrl+Z deshace", plural(n), if n == 1 { "" } else { "s" }),
-                    Err(e) => format!("No se pudo girar: {e}"),
+                    Ok(()) => {
+                        let done = if n == 1 {
+                            pick("rotated", "girada", "gedreht", "pivotée", "girada", "ruotata")
+                        } else {
+                            pick("rotated", "giradas", "gedreht", "pivotées", "giradas", "ruotate")
+                        };
+                        format!("{n} {} {done}. {}", plural(n), undo_hint())
+                    }
+                    Err(e) => failed(pick("rotate", "girar", "Drehen", "Rotation", "girar", "ruotare"), e),
                 }
             }
             ThumbAction::Delete => match v.delete_pages(&pages) {
                 Ok(()) => {
                     self.thumbs.selected.clear();
-                    format!("{n} {} borrada{}. Ctrl+Z deshace", plural(n), if n == 1 { "" } else { "s" })
+                    let done = if n == 1 {
+                        pick("deleted", "borrada", "gelöscht", "supprimée", "excluída", "eliminata")
+                    } else {
+                        pick("deleted", "borradas", "gelöscht", "supprimées", "excluídas", "eliminate")
+                    };
+                    format!("{n} {} {done}. {}", plural(n), undo_hint())
                 }
-                Err(e) => format!("No se pudo borrar: {e}"),
+                Err(e) => failed(pick("delete", "borrar", "Löschen", "Suppression", "excluir", "eliminare"), e),
             },
             ThumbAction::Insert => {
                 let at = pages.iter().max().map(|p| p + 1).unwrap_or(0);
@@ -1932,9 +2042,15 @@ impl App {
                     Some(path) => match v.insert_pdf(&path, at) {
                         Ok(k) => {
                             self.thumbs.selected = (at..at + k).collect();
-                            format!("Insertadas {k} {} de {}. Ctrl+Z deshace", plural(k), path.display())
+                            format!(
+                                "{} {k} {} · {} · {}",
+                                pick("Inserted", "Insertadas", "Eingefügt:", "Insérées :", "Inseridas", "Inserite"),
+                                plural(k),
+                                path.display(),
+                                undo_hint()
+                            )
                         }
-                        Err(e) => format!("No se pudo insertar: {e}"),
+                        Err(e) => failed(pick("insert", "insertar", "Einfügen", "Insertion", "inserir", "inserire"), e),
                     },
                 }
             }
@@ -1944,11 +2060,11 @@ impl App {
                     .as_ref()
                     .and_then(|p| p.file_stem())
                     .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "documento".into());
+                    .unwrap_or_else(|| pick("document", "documento", "Dokument", "document", "documento", "documento").into());
                 let name = if n == 1 {
-                    format!("{base} (página {}).pdf", pages[0] + 1)
+                    format!("{base} ({} {}).pdf", plural(1), pages[0] + 1)
                 } else {
-                    format!("{base} ({n} páginas).pdf")
+                    format!("{base} ({n} {}).pdf", plural(n))
                 };
                 let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_file_name(&name);
                 if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
@@ -1957,8 +2073,13 @@ impl App {
                 match dlg.save_file() {
                     None => return,
                     Some(out) => match v.extract_pages(&pages).and_then(|b| std::fs::write(&out, b).map_err(Into::into)) {
-                        Ok(()) => format!("Extraídas {n} {} a {}", plural(n), out.display()),
-                        Err(e) => format!("No se pudo extraer: {e}"),
+                        Ok(()) => format!(
+                            "{} {n} {} → {}",
+                            pick("Extracted", "Extraídas", "Extrahiert:", "Extraites :", "Extraídas", "Estratte"),
+                            plural(n),
+                            out.display()
+                        ),
+                        Err(e) => failed(pick("extract", "extraer", "Extrahieren", "Extraction", "extrair", "estrarre"), e),
                     },
                 }
             }
@@ -1986,8 +2107,8 @@ impl App {
             Tool::Undo => {
                 if let Some(v) = &mut self.viewer {
                     let msg = match v.undo() {
-                        Ok(()) => "Deshecho".to_string(),
-                        Err(e) => format!("No se pudo deshacer: {e}"),
+                        Ok(()) => pick("Undone", "Deshecho", "Rückgängig gemacht", "Annulé", "Desfeito", "Annullato").to_string(),
+                        Err(e) => failed(pick("undo", "deshacer", "Rückgängigmachen", "Annulation", "desfazer", "annullare"), e),
                     };
                     *self.status.lk() = Some(msg);
                 }
@@ -2064,11 +2185,11 @@ impl App {
                     self.pick_image_to_place();
                 }
             }
-            Tool::Note => self.toggle_place(Place::Note, "Haz clic donde quieras dejar la nota (Esc cancela)"),
-            Tool::Pen => self.toggle_place(Place::Pen, "Dibuja arrastrando sobre la página · Esc para terminar"),
-            Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), "Arrastra para dibujar un rectángulo · Esc para terminar"),
-            Tool::Ellipse => self.toggle_place(Place::Shape(Shape::Ellipse), "Arrastra para dibujar una elipse · Esc para terminar"),
-            Tool::Arrow => self.toggle_place(Place::Shape(Shape::Arrow), "Arrastra desde el origen hasta la punta · Esc para terminar"),
+            Tool::Note => self.toggle_place(Place::Note, pick("Click where you want to leave the note (Esc cancels)", "Haz clic donde quieras dejar la nota (Esc cancela)", "Klicken Sie, wo die Notiz hin soll (Esc bricht ab)", "Cliquez où vous voulez placer la note (Échap annule)", "Clique onde quer deixar a nota (Esc cancela)", "Fai clic dove vuoi lasciare la nota (Esc annulla)")),
+            Tool::Pen => self.toggle_place(Place::Pen, pick("Draw by dragging over the page · Esc to finish", "Dibuja arrastrando sobre la página · Esc para terminar", "Zum Zeichnen über die Seite ziehen · Esc zum Beenden", "Dessinez en glissant sur la page · Échap pour terminer", "Desenhe arrastando sobre a página · Esc para concluir", "Disegna trascinando sulla pagina · Esc per terminare")),
+            Tool::Rect => self.toggle_place(Place::Shape(Shape::Rect), pick("Drag to draw a rectangle · Esc to finish", "Arrastra para dibujar un rectángulo · Esc para terminar", "Ziehen, um ein Rechteck zu zeichnen · Esc zum Beenden", "Glissez pour dessiner un rectangle · Échap pour terminer", "Arraste para desenhar um retângulo · Esc para concluir", "Trascina per disegnare un rettangolo · Esc per terminare")),
+            Tool::Ellipse => self.toggle_place(Place::Shape(Shape::Ellipse), pick("Drag to draw an ellipse · Esc to finish", "Arrastra para dibujar una elipse · Esc para terminar", "Ziehen, um eine Ellipse zu zeichnen · Esc zum Beenden", "Glissez pour dessiner une ellipse · Échap pour terminer", "Arraste para desenhar uma elipse · Esc para concluir", "Trascina per disegnare un'ellisse · Esc per terminare")),
+            Tool::Arrow => self.toggle_place(Place::Shape(Shape::Arrow), pick("Drag from the start to the tip · Esc to finish", "Arrastra desde el origen hasta la punta · Esc para terminar", "Vom Anfang bis zur Spitze ziehen · Esc zum Beenden", "Glissez de l'origine jusqu'à la pointe · Échap pour terminer", "Arraste da origem até a ponta · Esc para concluir", "Trascina dall'origine alla punta · Esc per terminare")),
             Tool::Cover => self.toggle_place(
                 Place::Cover,
                 "Tapar: arrastra un rectángulo blanco (luego puedes moverlo y cambiar su tamaño). \
@@ -2220,19 +2341,19 @@ impl App {
                                     v.set_measure_group(t);
                                     let g = v.measure_group().to_string();
                                     if g.is_empty() {
-                                        "Las medidas nuevas van sin grupo".into()
+                                        pick("New measurements have no group", "Las medidas nuevas van sin grupo", "Neue Messungen ohne Gruppe", "Les nouvelles mesures sont sans groupe", "As novas medidas ficam sem grupo", "Le nuove misure sono senza gruppo").into()
                                     } else {
-                                        format!("Las medidas nuevas van al grupo «{g}» (con su propio color)")
+                                        tr!("New measurements go to the group “{g}” (with its own color)", "Las medidas nuevas van al grupo «{g}» (con su propio color)", "Neue Messungen kommen in die Gruppe „{g}“ (mit eigener Farbe)", "Les nouvelles mesures vont dans le groupe « {g} » (avec sa propre couleur)", "As novas medidas vão para o grupo «{g}» (com cor própria)", "Le nuove misure vanno nel gruppo «{g}» (con il proprio colore)")
                                     }
                                 }
                                 MInput::Name(page, id) => match v.set_measure_meta(page, id, None, Some(t)) {
-                                    Ok(()) => "Nombre cambiado. Ctrl+Z deshace".into(),
-                                    Err(e) => format!("No se pudo cambiar: {e}"),
+                                    Ok(()) => format!("{}. {}", pick("Name changed", "Nombre cambiado", "Name geändert", "Nom modifié", "Nome alterado", "Nome modificato"), undo_hint()),
+                                    Err(e) => failed(pick("change it", "cambiar", "Ändern", "Modification", "alterar", "modificare"), e),
                                 },
                                 MInput::Regroup(page, id) => match v.set_measure_meta(page, id, Some(t), None) {
-                                    Ok(()) if t.is_empty() => "La medida queda sin grupo. Ctrl+Z deshace".into(),
-                                    Ok(()) => format!("Medida movida al grupo «{t}». Ctrl+Z deshace"),
-                                    Err(e) => format!("No se pudo cambiar: {e}"),
+                                    Ok(()) if t.is_empty() => format!("{}. {}", pick("The measurement has no group now", "La medida queda sin grupo", "Messung jetzt ohne Gruppe", "La mesure n'a plus de groupe", "A medida ficou sem grupo", "La misura ora è senza gruppo"), undo_hint()),
+                                    Ok(()) => tr!("Measurement moved to group “{t}”. {}", "Medida movida al grupo «{t}». {}", "Messung in Gruppe „{t}“ verschoben. {}", "Mesure déplacée dans le groupe « {t} ». {}", "Medida movida para o grupo «{t}». {}", "Misura spostata nel gruppo «{t}». {}", undo_hint()),
+                                    Err(e) => failed(pick("change it", "cambiar", "Ändern", "Modification", "alterar", "modificare"), e),
                                 },
                             };
                             *self.status.lk() = Some(msg);
@@ -2523,13 +2644,13 @@ impl App {
                     if let Some(v) = &mut self.viewer {
                         let msg = if self.mods.shift_key() {
                             match v.redo() {
-                                Ok(()) => "Rehecho".to_string(),
-                                Err(e) => format!("No se pudo rehacer: {e}"),
+                                Ok(()) => pick("Redone", "Rehecho", "Wiederhergestellt", "Rétabli", "Refeito", "Ripristinato").to_string(),
+                                Err(e) => failed(pick("redo", "rehacer", "Wiederherstellen", "Rétablissement", "refazer", "ripristinare"), e),
                             }
                         } else {
                             match v.undo() {
-                                Ok(()) => "Deshecho".to_string(),
-                                Err(e) => format!("No se pudo deshacer: {e}"),
+                                Ok(()) => pick("Undone", "Deshecho", "Rückgängig gemacht", "Annulé", "Desfeito", "Annullato").to_string(),
+                                Err(e) => failed(pick("undo", "deshacer", "Rückgängigmachen", "Annulation", "desfazer", "annullare"), e),
                             }
                         };
                         *self.status.lk() = Some(msg);
@@ -2538,8 +2659,8 @@ impl App {
                 "y" | "Y" => {
                     if let Some(v) = &mut self.viewer {
                         let msg = match v.redo() {
-                            Ok(()) => "Rehecho".to_string(),
-                            Err(e) => format!("No se pudo rehacer: {e}"),
+                            Ok(()) => pick("Redone", "Rehecho", "Wiederhergestellt", "Rétabli", "Refeito", "Ripristinato").to_string(),
+                            Err(e) => failed(pick("redo", "rehacer", "Wiederherstellen", "Rétablissement", "refazer", "ripristinare"), e),
                         };
                         *self.status.lk() = Some(msg);
                     }
@@ -2549,7 +2670,7 @@ impl App {
                         v.select_all();
                     }
                     *self.status.lk() =
-                        Some("Todo seleccionado: Ctrl+C para copiar".into());
+                        Some(pick("All selected: Ctrl+C to copy", "Todo seleccionado: Ctrl+C para copiar", "Alles ausgewählt: Strg+C zum Kopieren", "Tout sélectionné : Ctrl+C pour copier", "Tudo selecionado: Ctrl+C para copiar", "Tutto selezionato: Ctrl+C per copiare").into());
                 }
                 "w" | "W" => {
                     if !self.tabs.is_empty() {
@@ -2593,7 +2714,7 @@ impl App {
                     Some((_, Some(t))) => self.editing = Some(TextEdit::new(t)),
                     Some((true, None)) => {
                         *self.status.lk() =
-                            Some("Para editar, selecciona texto de una sola página".into())
+                            Some(pick("To edit, select text from a single page", "Para editar, selecciona texto de una sola página", "Zum Bearbeiten Text auf nur einer Seite auswählen", "Pour modifier, sélectionnez du texte sur une seule page", "Para editar, selecione texto de uma única página", "Per modificare, seleziona testo di una sola pagina").into())
                     }
                     _ => {}
                 }
@@ -2761,15 +2882,15 @@ impl App {
             | SelAction::SetWidth(_) => {}
             SelAction::Underline | SelAction::StrikeOut => {
                 let (kind, done) = if a == SelAction::Underline {
-                    (Markup::Underline, "Subrayado")
+                    (Markup::Underline, pick("Underlined", "Subrayado", "Unterstrichen", "Souligné", "Sublinhado", "Sottolineato"))
                 } else {
-                    (Markup::StrikeOut, "Tachado")
+                    (Markup::StrikeOut, pick("Struck out", "Tachado", "Durchgestrichen", "Barré", "Riscado", "Barrato"))
                 };
                 let rgb = style.markup_stroke_rgb();
                 let wscale = style.markup_width_scale;
                 let msg = match v.markup_selection_styled(kind, rgb, wscale) {
-                    Ok(()) => format!("{done}. Ctrl+Z deshace, Ctrl+S guarda"),
-                    Err(e) => format!("No se pudo marcar: {e}"),
+                    Ok(()) => format!("{done}. {}, {}", undo_hint(), save_hint()),
+                    Err(e) => failed(pick("mark it", "marcar", "Markieren", "Marquage", "marcar", "marcare"), e),
                 };
                 *self.status.lk() = Some(msg);
             }
@@ -2778,7 +2899,7 @@ impl App {
                 Some(t) => self.editing = Some(TextEdit::new(t)),
                 None => {
                     *self.status.lk() =
-                        Some("Para editar, selecciona texto de una sola página".into())
+                        Some(pick("To edit, select text from a single page", "Para editar, selecciona texto de una sola página", "Zum Bearbeiten Text auf nur einer Seite auswählen", "Pour modifier, sélectionnez du texte sur une seule page", "Para editar, selecione texto de uma única página", "Per modificare, seleziona testo di una sola pagina").into())
                 }
             },
             SelAction::Search => {
@@ -2793,8 +2914,8 @@ impl App {
             SelAction::Highlight => {
                 let rgb = style.markup_highlight_rgb();
                 let msg = match v.markup_selection_styled(Markup::Highlight, rgb, 1.0) {
-                    Ok(()) => "Resaltado. Ctrl+Z deshace, Ctrl+S guarda".to_string(),
-                    Err(e) => format!("No se pudo resaltar: {e}"),
+                    Ok(()) => format!("{}. {}, {}", pick("Highlighted", "Resaltado", "Hervorgehoben", "Surligné", "Destacado", "Evidenziato"), undo_hint(), save_hint()),
+                    Err(e) => failed(pick("highlight", "resaltar", "Hervorheben", "Surlignage", "destacar", "evidenziare"), e),
                 };
                 *self.status.lk() = Some(msg);
             }
@@ -2808,7 +2929,7 @@ impl App {
             return;
         };
         if !v.is_dirty() {
-            *self.status.lk() = Some("No hay cambios que guardar".into());
+            *self.status.lk() = Some(pick("No changes to save", "No hay cambios que guardar", "Keine Änderungen zu speichern", "Aucune modification à enregistrer", "Não há alterações para salvar", "Nessuna modifica da salvare").into());
             return;
         }
         let saved = v.save_to(&path);
@@ -2821,12 +2942,20 @@ impl App {
                 self.disk_stamp = file_stamp(&path);
                 self.watch_dirty_notified = false;
                 if backup {
-                    format!("Guardado en {} (copia de seguridad del anterior en la carpeta de copias)", path.display())
+                    tr!(
+                        "Saved to {} (backup of the previous version in the backups folder)",
+                        "Guardado en {} (copia de seguridad del anterior en la carpeta de copias)",
+                        "Gespeichert in {} (Sicherung der vorherigen Version im Sicherungsordner)",
+                        "Enregistré dans {} (sauvegarde de la version précédente dans le dossier des copies)",
+                        "Salvo em {} (cópia de segurança da versão anterior na pasta de cópias)",
+                        "Salvato in {} (backup della versione precedente nella cartella dei backup)",
+                        path.display()
+                    )
                 } else {
-                    format!("Guardado en {}", path.display())
+                    tr!("Saved to {}", "Guardado en {}", "Gespeichert in {}", "Enregistré dans {}", "Salvo em {}", "Salvato in {}", path.display())
                 }
             }
-            Err(e) => format!("No se pudo guardar: {e}"),
+            Err(e) => failed(pick("save", "guardar", "Speichern", "Enregistrement", "salvar", "salvare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -2857,17 +2986,21 @@ impl App {
         let Some((rec, cuando)) = visor_core::guardar::recuperacion_pendiente(&dir, path) else { return };
         let hace = cuando.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
         let cuando = match hace {
-            0 => "hace un momento".to_string(),
-            1 => "hace 1 minuto".to_string(),
-            m if m < 120 => format!("hace {m} minutos"),
-            m if m < 48 * 60 => format!("hace {} horas", m / 60),
-            m => format!("hace {} días", m / (24 * 60)),
+            0 => pick("a moment ago", "hace un momento", "vor einem Moment", "il y a un instant", "há um momento", "un momento fa").to_string(),
+            1 => pick("1 minute ago", "hace 1 minuto", "vor 1 Minute", "il y a 1 minute", "há 1 minuto", "1 minuto fa").to_string(),
+            m if m < 120 => tr!("{m} minutes ago", "hace {m} minutos", "vor {m} Minuten", "il y a {m} minutes", "há {m} minutos", "{m} minuti fa"),
+            m if m < 48 * 60 => tr!("{} hours ago", "hace {} horas", "vor {} Stunden", "il y a {} heures", "há {} horas", "{} ore fa", m / 60),
+            m => tr!("{} days ago", "hace {} días", "vor {} Tagen", "il y a {} jours", "há {} dias", "{} giorni fa", m / (24 * 60)),
         };
         let r = rfd::MessageDialog::new()
-            .set_title("Recuperar cambios")
-            .set_description(format!(
-                "Este documento tiene cambios sin guardar de una sesión que se cerró de forma inesperada \
-                 (copia de {cuando}).\n\n¿Quieres recuperarlos?"
+            .set_title(pick("Recover changes", "Recuperar cambios", "Änderungen wiederherstellen", "Récupérer les modifications", "Recuperar alterações", "Recupera modifiche"))
+            .set_description(tr!(
+                "This document has unsaved changes from a session that closed unexpectedly (copy from {cuando}).\n\nDo you want to recover them?",
+                "Este documento tiene cambios sin guardar de una sesión que se cerró de forma inesperada (copia de {cuando}).\n\n¿Quieres recuperarlos?",
+                "Dieses Dokument hat ungespeicherte Änderungen aus einer unerwartet beendeten Sitzung (Kopie: {cuando}).\n\nMöchten Sie sie wiederherstellen?",
+                "Ce document contient des modifications non enregistrées d'une session fermée de façon inattendue (copie : {cuando}).\n\nVoulez-vous les récupérer ?",
+                "Este documento tem alterações não salvas de uma sessão que foi fechada inesperadamente (cópia: {cuando}).\n\nDeseja recuperá-las?",
+                "Questo documento ha modifiche non salvate da una sessione chiusa in modo imprevisto (copia di {cuando}).\n\nVuoi recuperarle?"
             ))
             .set_buttons(rfd::MessageButtons::YesNo)
             .show();
@@ -2877,10 +3010,18 @@ impl App {
         }
         let msg = match (std::fs::read(&rec), self.viewer.as_mut()) {
             (Ok(bytes), Some(v)) => match v.load_recovered(bytes) {
-                Ok(()) => "Cambios recuperados: revísalos y guarda (Ctrl+S). Ctrl+Z vuelve al fichero tal como estaba".to_string(),
-                Err(e) => format!("No se pudieron recuperar los cambios: {e}"),
+                Ok(()) => pick(
+                    "Changes recovered: review them and save (Ctrl+S). Ctrl+Z goes back to the file as it was",
+                    "Cambios recuperados: revísalos y guarda (Ctrl+S). Ctrl+Z vuelve al fichero tal como estaba",
+                    "Änderungen wiederhergestellt: prüfen und speichern (Strg+S). Strg+Z kehrt zur ursprünglichen Datei zurück",
+                    "Modifications récupérées : vérifiez-les et enregistrez (Ctrl+S). Ctrl+Z revient au fichier d'origine",
+                    "Alterações recuperadas: revise-as e salve (Ctrl+S). Ctrl+Z volta ao arquivo como estava",
+                    "Modifiche recuperate: controllale e salva (Ctrl+S). Ctrl+Z torna al file com'era",
+                )
+                .to_string(),
+                Err(e) => failed(pick("recover the changes", "recuperar los cambios", "Wiederherstellen", "Récupération", "recuperar as alterações", "recuperare le modifiche"), e),
             },
-            (Err(e), _) => format!("No se pudo leer la copia de recuperación: {e}"),
+            (Err(e), _) => failed(pick("read the recovery copy", "leer la copia de recuperación", "Lesen der Wiederherstellungskopie", "Lecture de la copie de récupération", "ler a cópia de recuperação", "leggere la copia di recupero"), e),
             _ => return,
         };
         *self.status.lk() = Some(msg);
@@ -2890,7 +3031,7 @@ impl App {
     fn save_as(&mut self) {
         let Some(v) = self.viewer.as_mut() else { return };
         let current = self.path.clone();
-        let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_title("Guardar como");
+        let mut dlg = rfd::FileDialog::new().add_filter("PDF", &["pdf"]).set_title(pick("Save as", "Guardar como", "Speichern unter", "Enregistrer sous", "Salvar como", "Salva con nome"));
         if let Some(p) = &current {
             if let Some(dir) = p.parent() {
                 dlg = dlg.set_directory(dir);
@@ -2912,9 +3053,9 @@ impl App {
                 self.path = Some(out.clone());
                 self.disk_stamp = file_stamp(&out);
                 self.watch_dirty_notified = false;
-                format!("Guardado como {}", out.display())
+                tr!("Saved as {}", "Guardado como {}", "Gespeichert als {}", "Enregistré sous {}", "Salvo como {}", "Salvato come {}", out.display())
             }
-            Err(e) => format!("No se pudo guardar: {e}"),
+            Err(e) => failed(pick("save", "guardar", "Speichern", "Enregistrement", "salvar", "salvare"), e),
         };
         *self.status.lk() = Some(msg);
         self.update_title();
@@ -2959,19 +3100,20 @@ impl App {
         let Some(v) = self.viewer.as_ref().filter(|v| v.has_selection()) else {
             return;
         };
-        *self.status.lk() = Some("Copiando…".into());
+        *self.status.lk() = Some(pick("Copying…", "Copiando…", "Kopiere…", "Copie…", "Copiando…", "Copia in corso…").into());
         let status = self.status.clone();
         let proxy = self.proxy.clone();
         v.copy_selection(Box::new(move |text, pages| {
             let chars = text.chars().count();
             let ok = set_clipboard_text(text);
             *status.lk() = Some(if ok {
-                format!(
-                    "Copiado: {chars} caracteres de {pages} página{}",
-                    if pages == 1 { "" } else { "s" }
-                )
+                if pages == 1 {
+                    tr!("Copied: {chars} characters from 1 page", "Copiado: {chars} caracteres de 1 página", "Kopiert: {chars} Zeichen von 1 Seite", "Copié : {chars} caractères (1 page)", "Copiado: {chars} caracteres de 1 página", "Copiato: {chars} caratteri da 1 pagina")
+                } else {
+                    tr!("Copied: {chars} characters from {pages} pages", "Copiado: {chars} caracteres de {pages} páginas", "Kopiert: {chars} Zeichen von {pages} Seiten", "Copié : {chars} caractères ({pages} pages)", "Copiado: {chars} caracteres de {pages} páginas", "Copiato: {chars} caratteri da {pages} pagine")
+                }
             } else {
-                "No se pudo copiar al portapapeles".into()
+                pick("Couldn't copy to the clipboard", "No se pudo copiar al portapapeles", "Kopieren in die Zwischenablage fehlgeschlagen", "Impossible de copier dans le presse-papiers", "Não foi possível copiar para a área de transferência", "Impossibile copiare negli appunti").into()
             });
             let _ = proxy.send_event(Wake);
         }));
@@ -3056,7 +3198,7 @@ impl App {
         let list = v.scale_summary().to_check();
         let cur = v.current_page();
         let Some(&page) = list.iter().find(|&&p| p > cur).or(list.first()) else {
-            *self.status.lk() = Some("Todas las hojas analizadas tienen la escala verificada o del PDF".into());
+            *self.status.lk() = Some(pick("All scanned sheets have a verified or PDF scale", "Todas las hojas analizadas tienen la escala verificada o del PDF", "Alle geprüften Blätter haben einen bestätigten oder PDF-Maßstab", "Toutes les feuilles analysées ont une échelle vérifiée ou du PDF", "Todas as folhas analisadas têm escala verificada ou do PDF", "Tutti i fogli analizzati hanno una scala verificata o del PDF").into());
             return;
         };
         v.goto_page(page);
@@ -3065,10 +3207,23 @@ impl App {
         self.scale_at = Some((page, at));
         let left = list.len();
         let msg = if s.trust() == Trust::None {
-            format!("Hoja {}: sin escala. Si tiene un plano, Medir → Calibrar · quedan {left} por revisar", page + 1)
+            tr!(
+                "Sheet {}: no scale. If it has a drawing, Measure → Calibrate · {left} left to review",
+                "Hoja {}: sin escala. Si tiene un plano, Medir → Calibrar · quedan {left} por revisar",
+                "Blatt {}: kein Maßstab. Bei einer Zeichnung: Messen → Kalibrieren · noch {left} zu prüfen",
+                "Feuille {} : sans échelle. S'il y a un plan, Mesurer → Calibrer · encore {left} à vérifier",
+                "Folha {}: sem escala. Se tiver um desenho, Medir → Calibrar · faltam {left} para revisar",
+                "Foglio {}: senza scala. Se c'è un disegno, Misurare → Calibrare · ne restano {left} da controllare",
+                page + 1
+            )
         } else {
-            format!(
+            tr!(
+                "Sheet {}: {} unconfirmed. If it's right, press “Confirm” while measuring (or in Measure) · {left} left to review",
                 "Hoja {}: {} sin confirmar. Si es correcta, pulsa «Es correcta» al medir (o en Medir) · quedan {left} por revisar",
+                "Blatt {}: {} unbestätigt. Wenn korrekt, beim Messen „Bestätigen“ drücken (oder unter Messen) · noch {left} zu prüfen",
+                "Feuille {} : {} non confirmée. Si elle est correcte, appuyez sur « Confirmer » en mesurant (ou dans Mesurer) · encore {left} à vérifier",
+                "Folha {}: {} não confirmada. Se estiver correta, toque em «Confirmar» ao medir (ou em Medir) · faltam {left} para revisar",
+                "Foglio {}: {} non confermata. Se è corretta, premi «Conferma» durante la misura (o in Misura) · ne restano {left} da controllare",
                 page + 1,
                 describe_scale(&s)
             )
@@ -3105,7 +3260,7 @@ impl App {
                 self.annot_sel = v.annotations(page).iter().find(|a| a.id == m.id).cloned().map(|a| (page, a));
                 let what = describe(&m);
                 let value = if m.kind == MKind::Count { String::new() } else { format!(": {}", m.label) };
-                *self.status.lk() = Some(format!("Hoja {} · {what}{value} · Supr la borra", page + 1));
+                *self.status.lk() = Some(tr!("Sheet {} · {what}{value} · Del deletes it", "Hoja {} · {what}{value} · Supr la borra", "Blatt {} · {what}{value} · Entf löscht sie", "Feuille {} · {what}{value} · Suppr la supprime", "Folha {} · {what}{value} · Del a exclui", "Foglio {} · {what}{value} · Canc la elimina", page + 1));
             }
             MeasureAction::Edit(i, ry) => {
                 let Some((page, m)) = ms.get(i).cloned() else { return };
@@ -3141,7 +3296,7 @@ impl App {
         let page = self.mpanel.only_page.then(|| v.current_page());
         let ms: Vec<(usize, Measure)> = v.all_measures().iter().filter(|(p, _)| page.is_none_or(|c| *p == c)).cloned().collect();
         if ms.is_empty() {
-            *self.status.lk() = Some("No hay medidas que exportar".into());
+            *self.status.lk() = Some(pick("No measurements to export", "No hay medidas que exportar", "Keine Messungen zum Exportieren", "Aucune mesure à exporter", "Não há medidas para exportar", "Nessuna misura da esportare").into());
             return;
         }
         let stem = self
@@ -3149,19 +3304,28 @@ impl App {
             .as_ref()
             .and_then(|p| p.file_stem())
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "documento".into());
+            .unwrap_or_else(|| pick("document", "documento", "Dokument", "document", "documento", "documento").into());
         let name = match page {
-            Some(p) => format!("{stem} - medidas hoja {}.csv", p + 1),
-            None => format!("{stem} - medidas.csv"),
+            Some(p) => tr!("{stem} - measurements sheet {}.csv", "{stem} - medidas hoja {}.csv", "{stem} - Messungen Blatt {}.csv", "{stem} - mesures feuille {}.csv", "{stem} - medidas folha {}.csv", "{stem} - misure foglio {}.csv", p + 1),
+            None => tr!("{stem} - measurements.csv", "{stem} - medidas.csv", "{stem} - Messungen.csv", "{stem} - mesures.csv", "{stem} - medidas.csv", "{stem} - misure.csv"),
         };
         let mut dlg = rfd::FileDialog::new().add_filter("Excel (CSV)", &["csv"]).set_file_name(&name);
         if let Some(dir) = self.path.as_ref().and_then(|p| p.parent()) {
             dlg = dlg.set_directory(dir);
         }
         let Some(out) = dlg.save_file() else { return };
-        let msg = match std::fs::write(&out, visor_core::motor::medidas::csv(&ms)) {
-            Ok(()) => format!("Exportadas {} medidas a {} (se abre con Excel)", ms.len(), out.display()),
-            Err(e) => format!("No se pudo exportar: {e}"),
+        let msg = match std::fs::write(&out, visor_core::panel_medidas::csv(&ms)) {
+            Ok(()) => tr!(
+                "Exported {} measurements to {} (opens in Excel)",
+                "Exportadas {} medidas a {} (se abre con Excel)",
+                "{} Messungen exportiert nach {} (öffnet in Excel)",
+                "{} mesures exportées vers {} (s'ouvre avec Excel)",
+                "Exportadas {} medidas para {} (abre no Excel)",
+                "Esportate {} misure in {} (si apre con Excel)",
+                ms.len(),
+                out.display()
+            ),
+            Err(e) => failed(pick("export", "exportar", "Exportieren", "Exportation", "exportar", "esportare"), e),
         };
         *self.status.lk() = Some(msg);
     }
@@ -3174,10 +3338,23 @@ impl ApplicationHandler<Wake> for App {
         }
         // Icono de la ventana y de la barra de tareas (el del .exe va en build.rs).
         let icon = winit::window::Icon::from_rgba(include_bytes!("../icono_64.rgba").to_vec(), 64, 64).ok();
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title("Cota PDF")
             .with_window_icon(icon.clone())
             .with_inner_size(LogicalSize::new(1400.0, 900.0));
+        // Same size, place and maximized state as the last time it was closed.
+        if let Some(g) = self.session.window {
+            attrs = attrs.with_inner_size(PhysicalSize::new(g.w, g.h)).with_maximized(g.maximized);
+            // Only if that place is still on a screen (a monitor may be gone).
+            let visible = el.available_monitors().any(|m| {
+                let (p, s) = (m.position(), m.size());
+                let (cx, cy) = (g.x + 80, g.y + 20);
+                cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+            });
+            if visible {
+                attrs = attrs.with_position(PhysicalPosition::new(g.x, g.y));
+            }
+        }
         #[cfg(windows)]
         let attrs = {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -3215,10 +3392,12 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         self.update_title();
+        self.open_incoming();
     }
 
     fn user_event(&mut self, _el: &ActiveEventLoop, _e: Wake) {
         self.wake_pending.store(false, Ordering::Release);
+        self.open_incoming();
         self.autosave_tick();
         let _ = self.check_file_watch();
         self.redraw();
@@ -3252,9 +3431,14 @@ impl ApplicationHandler<Wake> for App {
             self.annot_drag = None;
             self.annot_resize = None;
             self.editor_drag = false;
-            let msg = registro::ultimo().unwrap_or_else(|| "fallo interno".into());
-            *self.status.lk() = Some(format!(
-                "Error interno ({msg}). Se ha anotado en el registro de errores; puedes seguir trabajando y guardar"
+            let msg = registro::ultimo().unwrap_or_else(|| pick("internal error", "fallo interno", "interner Fehler", "erreur interne", "erro interno", "errore interno").into());
+            *self.status.lk() = Some(tr!(
+                "Internal error ({msg}). It was written to the error log; you can keep working and save",
+                "Error interno ({msg}). Se ha anotado en el registro de errores; puedes seguir trabajando y guardar",
+                "Interner Fehler ({msg}). Im Fehlerprotokoll vermerkt; Sie können weiterarbeiten und speichern",
+                "Erreur interne ({msg}). Notée dans le journal d'erreurs ; vous pouvez continuer et enregistrer",
+                "Erro interno ({msg}). Foi registrado no log de erros; você pode continuar trabalhando e salvar",
+                "Errore interno ({msg}). Annotato nel registro errori; puoi continuare a lavorare e salvare"
             ));
             self.update_title();
             self.redraw();
@@ -3271,7 +3455,11 @@ impl App {
                     el.exit();
                 }
             }
-            WindowEvent::Resized(_) => self.redraw(),
+            WindowEvent::Resized(_) => {
+                self.track_window_geom();
+                self.redraw();
+            }
+            WindowEvent::Moved(_) => self.track_window_geom(),
             WindowEvent::RedrawRequested => {
                 let z = self.zones();
                 let local = Some(self.local());
@@ -3317,7 +3505,10 @@ impl App {
                 let wake = match &mut self.viewer {
                     Some(v) => {
                         self.panel.note = (!v.current_page_uses_layers())
-                            .then(|| "Esta hoja no usa capas".to_string());
+                            .then(|| {
+                                pick("This sheet doesn't use layers", "Esta hoja no usa capas", "Dieses Blatt verwendet keine Ebenen", "Cette feuille n'utilise pas de calques", "Esta folha não usa camadas", "Questo foglio non usa livelli")
+                                    .to_string()
+                            });
                         v.render(view_px, vw as u32, vh as u32)
                     }
                     None => {
@@ -3422,8 +3613,8 @@ impl App {
                             edit.text(),
                             edit.cursor(),
                             edit.selection(),
-                            "Texto nuevo",
-                            "Intro aplica · Esc cancela",
+                            pick("New text", "Texto nuevo", "Neuer Text", "Nouveau texte", "Novo texto", "Nuovo testo"),
+                            pick("Enter applies · Esc cancels", "Intro aplica · Esc cancela", "Enter übernimmt · Esc bricht ab", "Entrée applique · Échap annule", "Enter aplica · Esc cancela", "Invio applica · Esc annulla"),
                             false,
                             local,
                             scale,
@@ -3531,9 +3722,9 @@ impl App {
                                 if let (Some(pa), Some(pb)) = (pa, pb) {
                                     let len = ((pb.x - pa.x) as f64).hypot((pb.y - pa.y) as f64);
                                     let label = if place == Place::Calibrate {
-                                        "Suelta y escribe la medida real".to_string()
+                                        pick("Release and type the real length", "Suelta y escribe la medida real", "Loslassen und die echte Länge eingeben", "Relâchez et saisissez la mesure réelle", "Solte e digite a medida real", "Rilascia e scrivi la misura reale").to_string()
                                     } else if v.page_measure(*page).is_none() {
-                                        "Analizando la hoja…".to_string()
+                                        pick("Analyzing the sheet…", "Analizando la hoja…", "Blatt wird analysiert…", "Analyse de la feuille…", "Analisando a folha…", "Analisi del foglio…").to_string()
                                     } else {
                                         v.measure_scale(*page, pa).fmt_distance(len)
                                     };
@@ -3621,15 +3812,15 @@ impl App {
                                 .unwrap_or((v.current_page(), Pt::new(0.0, 0.0)));
                             let (label, trust) = if v.page_measure(at.0).is_none() {
                                 v.want_measure(at.0);
-                                ("Analizando la hoja…".to_string(), None)
+                                (pick("Analyzing the sheet…", "Analizando la hoja…", "Blatt wird analysiert…", "Analyse de la feuille…", "Analisando a folha…", "Analisi del foglio…").to_string(), None)
                             } else {
                                 let s = v.measure_scale(at.0, at.1);
                                 let mut l = describe_scale(&s);
-                                if let Some(w) = s.warning() {
-                                    l.push_str(&format!(" · ojo: {w}"));
+                                if let Some(w) = scale_warning(&s) {
+                                    l.push_str(&format!(" · {}: {w}", pick("note", "ojo", "Achtung", "attention", "atenção", "attenzione")));
                                 }
                                 if v.has_zones(at.0) && s.trust() != Trust::None {
-                                    l.push_str(" · hoja con dibujos a distinta escala");
+                                    l.push_str(pick(" · sheet with drawings at different scales", " · hoja con dibujos a distinta escala", " · Blatt mit Zeichnungen in verschiedenen Maßstäben", " · feuille avec des dessins à différentes échelles", " · folha com desenhos em escalas diferentes", " · foglio con disegni a scale diverse"));
                                 }
                                 (l, Some(s.trust()))
                             };
@@ -3638,7 +3829,7 @@ impl App {
                             let badge = if group.is_empty() {
                                 format!("{mode} · {label}")
                             } else {
-                                format!("{mode} · Grupo «{group}» · {label}")
+                                tr!("{mode} · Group “{group}” · {label}", "{mode} · Grupo «{group}» · {label}", "{mode} · Gruppe „{group}“ · {label}", "{mode} · Groupe « {group} » · {label}", "{mode} · Grupo «{group}» · {label}", "{mode} · Gruppo «{group}» · {label}")
                             };
                             let (tt, color) = match trust {
                                 Some(tr) => (trust_text(tr), trust_color(tr)),
@@ -3804,9 +3995,9 @@ impl App {
                             // En campos altos (varias líneas), letra de tamaño normal.
                             let b = (b.0, b.1, b.2, b.3.min(b.1 + 26.0 * scale as f64));
                             let hint = if v.form_fields().get(*fi).is_some_and(field_is_multiline) {
-                                "Mayús+Intro: nueva línea · Intro: aplicar · Tab: siguiente"
+                                pick("Shift+Enter: new line · Enter: apply · Tab: next", "Mayús+Intro: nueva línea · Intro: aplicar · Tab: siguiente", "Umschalt+Enter: neue Zeile · Enter: übernehmen · Tab: weiter", "Maj+Entrée : nouvelle ligne · Entrée : appliquer · Tab : suivant", "Shift+Enter: nova linha · Enter: aplicar · Tab: próximo", "Maiusc+Invio: nuova riga · Invio: applica · Tab: successivo")
                             } else {
-                                "Intro: aplicar · Tab o Mayús+Intro: siguiente · Esc: cancelar"
+                                pick("Enter: apply · Tab or Shift+Enter: next · Esc: cancel", "Intro: aplicar · Tab o Mayús+Intro: siguiente · Esc: cancelar", "Enter: übernehmen · Tab oder Umschalt+Enter: weiter · Esc: abbrechen", "Entrée : appliquer · Tab ou Maj+Entrée : suivant · Échap : annuler", "Enter: aplicar · Tab ou Shift+Enter: próximo · Esc: cancelar", "Invio: applica · Tab o Maiusc+Invio: successivo · Esc: annulla")
                             };
                             self.editor_box =
                                 Some(draw_inline_editor_at(&mut cv, t, b, text.text(), text.cursor(), text.selection(), hint, scale));
@@ -3927,7 +4118,7 @@ impl App {
                     if let (Some(link), Some(t)) = (&self.hover_link, self.ui_text.as_mut()) {
                         let lbl = match &link.target {
                             NavTarget::Uri(u) => u.clone(),
-                            NavTarget::Page { page, .. } => format!("Page {}", page + 1),
+                            NavTarget::Page { page, .. } => tr!("Page {}", "Página {}", "Seite {}", "Page {}", "Página {}", "Pagina {}", page + 1),
                         };
                         draw_link_pill(&mut cv, t, &lbl, scale);
                     }
@@ -4836,9 +5027,9 @@ impl App {
                         let msg = match v.move_pages(&pages, k) {
                             Ok(new) => {
                                 self.thumbs.selected = new.into_iter().collect();
-                                "Páginas movidas. Ctrl+Z deshace".to_string()
+                                format!("{}. {}", pick("Pages moved", "Páginas movidas", "Seiten verschoben", "Pages déplacées", "Páginas movidas", "Pagine spostate"), undo_hint())
                             }
-                            Err(e) => format!("No se pudo mover: {e}"),
+                            Err(e) => failed(pick("move", "mover", "Verschieben", "Déplacement", "mover", "spostare"), e),
                         };
                         *self.status.lk() = Some(msg);
                     }
@@ -4996,7 +5187,7 @@ impl App {
                                     if let visor_core::motor::forms::FieldKind::Choice { options, .. } = &f.kind {
                                         let val = options[i].0.clone();
                                         if let Err(e) = v.fill_fields(&[(f.id, visor_core::motor::forms::Value::Choice(val))]) {
-                                            *self.status.lk() = Some(format!("No se pudo rellenar: {e}"));
+                                            *self.status.lk() = Some(failed(pick("fill in the field", "rellenar el campo", "Ausfüllen", "Remplissage", "preencher o campo", "compilare il campo"), e));
                                         }
                                     }
                                 }
@@ -5113,6 +5304,12 @@ impl App {
 
 fn main() {
     registro::instalar();
+    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    // If Cota PDF is already open, the PDFs go there as tabs.
+    let server = match instancia::start(&args) {
+        instancia::Start::Forwarded => return,
+        instancia::Start::Primary(s) => s,
+    };
     let event_loop = EventLoop::<Wake>::with_user_event()
         .build()
         .expect("no se pudo iniciar el bucle de eventos");
@@ -5136,7 +5333,8 @@ fn main() {
         watch_dirty_notified: false,
         last_watch_check: std::time::Instant::now(),
         render_wake_due: None,
-        pending_open: std::env::args_os().skip(1).map(PathBuf::from).collect(),
+        pending_open: args,
+        incoming: Arc::new(std::sync::Mutex::new(Vec::new())),
         mouse: PhysicalPosition::new(0.0, 0.0),
         dragging: false,
         mods: ModifiersState::empty(),
@@ -5214,6 +5412,14 @@ fn main() {
         annot_resize: None,
         cursor_handle: None,
     };
+    if let Some(server) = server {
+        let proxy = app.proxy.clone();
+        let queue = app.incoming.clone();
+        server.run(move |paths| {
+            queue.lk().extend(paths);
+            let _ = proxy.send_event(Wake);
+        });
+    }
     {
         let proxy = app.proxy.clone();
         std::thread::spawn(move || loop {
@@ -5319,4 +5525,71 @@ fn ctrl_edit_key(key: &Key<&str>) -> bool {
 /// Carpeta de las copias de recuperación (trabajo sin guardar).
 fn recovery_dir() -> Option<PathBuf> {
     registro::carpeta().map(|c| c.join("recuperacion"))
+}
+
+/// La escala tal como la escribe el motor ("1:50 (el rótulo dice 1:100)"),
+/// en el idioma de la interfaz.
+fn ratio_text(r: &str) -> String {
+    r.replace(
+        "(el rótulo dice ",
+        pick("(title block says ", "(el rótulo dice ", "(Plankopf: ", "(le cartouche indique ", "(a legenda diz ", "(il cartiglio dice "),
+    )
+    .replace(
+        "(impreso a otro tamaño)",
+        pick(
+            "(printed at another size)",
+            "(impreso a otro tamaño)",
+            "(in anderer Größe gedruckt)",
+            "(imprimé à une autre taille)",
+            "(impresso em outro tamanho)",
+            "(stampato in altra dimensione)",
+        ),
+    )
+}
+
+/// Aviso de la escala (barra y rótulo que no coinciden, unidad supuesta) en
+/// el idioma de la interfaz. El motor decide cuándo hay aviso.
+fn scale_warning(s: &Scale) -> Option<String> {
+    s.warning()?;
+    let w = if s.ratio.contains("(el rótulo dice") {
+        pick(
+            "the scale bar and the title block don't match",
+            "la barra y el rótulo no coinciden",
+            "Maßstabsleiste und Plankopf stimmen nicht überein",
+            "la barre d'échelle et le cartouche ne concordent pas",
+            "a barra e a legenda não coincidem",
+            "la barra e il cartiglio non coincidono",
+        )
+    } else if s.unit == "ud" {
+        pick(
+            "the PDF doesn't state the unit: calibrate to measure in meters",
+            "el PDF no dice la unidad: calibra para medir en metros",
+            "das PDF nennt keine Einheit: kalibrieren, um in Metern zu messen",
+            "le PDF n'indique pas l'unité : calibrez pour mesurer en mètres",
+            "o PDF não informa a unidade: calibre para medir em metros",
+            "il PDF non indica l'unità: calibra per misurare in metri",
+        )
+    } else {
+        pick(
+            "the PDF doesn't state the unit: millimeters assumed",
+            "el PDF no dice la unidad: se suponen milímetros",
+            "das PDF nennt keine Einheit: Millimeter angenommen",
+            "le PDF n'indique pas l'unité : millimètres supposés",
+            "o PDF não informa a unidade: milímetros assumidos",
+            "il PDF non indica l'unità: si assumono millimetri",
+        )
+    };
+    Some(w.to_string())
+}
+
+/// Medida hecha en una hoja sin escala (sale en mm de papel).
+fn paper_msg(what: &str, l: &str) -> String {
+    tr!(
+        "{what}: {l} on paper. This sheet has no scale: Measure → Calibrate to measure in meters",
+        "{what}: {l} de papel. Esta hoja no tiene escala: Medir → Calibrar para medir en metros",
+        "{what}: {l} auf dem Papier. Dieses Blatt hat keinen Maßstab: Messen → Kalibrieren, um in Metern zu messen",
+        "{what} : {l} sur le papier. Cette feuille n'a pas d'échelle : Mesurer → Calibrer pour mesurer en mètres",
+        "{what}: {l} no papel. Esta folha não tem escala: Medir → Calibrar para medir em metros",
+        "{what}: {l} su carta. Questo foglio non ha scala: Misurare → Calibrare per misurare in metri"
+    )
 }

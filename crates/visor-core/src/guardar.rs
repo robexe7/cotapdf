@@ -79,7 +79,7 @@ pub fn guardar_con(
     fallo(Paso::Comprobar).map_err(limpiar)?;
     if !coincide_con_disco(&tmp, data).map_err(limpiar)? {
         return Err(limpiar(std::io::Error::other(
-            "lo escrito en el disco no coincide con el documento (¿disco lleno o dañado?)",
+            crate::i18n::pick("what was written to disk doesn't match the document (disk full or damaged?)", "lo escrito en el disco no coincide con el documento (¿disco lleno o dañado?)", "die geschriebenen Daten stimmen nicht mit dem Dokument überein (Datenträger voll oder beschädigt?)", "les données écrites ne correspondent pas au document (disque plein ou endommagé ?)", "o que foi gravado no disco não coincide com o documento (disco cheio ou danificado?)", "i dati scritti non corrispondono al documento (disco pieno o danneggiato?)"),
         )));
     }
     // 3. Copia de seguridad del original (si falla, se sigue: el original
@@ -110,8 +110,13 @@ pub fn guardar_con(
     let e = last.unwrap();
     Err(std::io::Error::new(
         e.kind(),
-        format!(
+        crate::tr!(
+            "couldn't replace {} ({e}); is it open in another program? Your work is safe in {}",
             "no se pudo sustituir {} ({e}); ¿está abierto en otro programa? Tu trabajo está a salvo en {}",
+            "{} konnte nicht ersetzt werden ({e}); ist die Datei in einem anderen Programm geöffnet? Ihre Arbeit ist sicher in {}",
+            "impossible de remplacer {} ({e}) ; est-il ouvert dans un autre programme ? Votre travail est en sécurité dans {}",
+            "não foi possível substituir {} ({e}); está aberto em outro programa? Seu trabalho está seguro em {}",
+            "impossibile sostituire {} ({e}); è aperto in un altro programma? Il tuo lavoro è al sicuro in {}",
             path.display(),
             tmp.display()
         ),
@@ -296,7 +301,7 @@ mod tests {
                 // a salvo en el temporal (y el mensaje dice dónde).
                 Paso::Sustituir => {
                     let e = r.unwrap_err().to_string();
-                    assert!(e.contains("a salvo"), "{e}");
+                    assert!(e.contains(&temporal(&f).display().to_string()), "{e}");
                     assert_eq!(std::fs::read(&f).unwrap(), b"ORIGINAL");
                     assert_eq!(std::fs::read(temporal(&f)).unwrap(), b"TRABAJO NUEVO");
                 }

@@ -74,7 +74,7 @@ fn totals_text<'a>(ms: impl IntoIterator<Item = &'a Measure>) -> String {
     by_unit.sort_by_key(|(u, _)| if u.ends_with('²') { 0 } else if u == "ud" { 2 } else { 1 });
     by_unit
         .iter()
-        .map(|(u, v)| format!("{} {u}", fmt_num(*v, if u == "ud" { 0 } else { 2 })))
+        .map(|(u, v)| format!("{} {}", fmt_num(*v, if u == "ud" { 0 } else { 2 }), crate::i18n::unit(u)))
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -89,6 +89,51 @@ pub fn kind_label(kind: Kind) -> &'static str {
         Kind::Perimeter => pick("Perimeter", "Perímetro", "Umfang", "Périmètre", "Perímetro", "Perimetro"),
         Kind::Count => pick("Count", "Conteo", "Anzahl", "Comptage", "Contagem", "Conteggio"),
     }
+}
+
+/// Localized reliability of a measurement's scale (for the CSV export).
+pub fn trust_label(t: Trust) -> &'static str {
+    use crate::i18n::pick;
+    match t {
+        Trust::Verified => pick("Verified", "Verificada", "Bestätigt", "Vérifiée", "Verificada", "Verificata"),
+        Trust::Pdf => pick("From PDF", "Del PDF", "Aus PDF", "Du PDF", "Do PDF", "Dal PDF"),
+        Trust::Detected => pick("Unconfirmed", "Sin confirmar", "Unbestätigt", "Non confirmée", "Não confirmada", "Non confermata"),
+        Trust::None => pick("No scale", "Sin escala", "Kein Maßstab", "Sans échelle", "Sem escala", "Senza scala"),
+    }
+}
+
+/// CSV of the measurements `ms` (page, measure) in the UI language. English
+/// uses commas and decimal points; the rest, semicolons and decimal commas
+/// (what Excel expects in those locales).
+pub fn csv(ms: &[(usize, Measure)]) -> String {
+    use crate::i18n::{current, pick, Lang};
+    use motor::medidas::{csv_with, CsvText};
+    let en = current() == Lang::En;
+    let t = CsvText {
+        header: match current() {
+            Lang::En => ["Sheet", "Group", "Name", "Type", "Value", "Unit", "Scale", "Reliability"],
+            Lang::Es => ["Hoja", "Grupo", "Nombre", "Tipo", "Valor", "Unidad", "Escala", "Fiabilidad"],
+            Lang::De => ["Blatt", "Gruppe", "Name", "Typ", "Wert", "Einheit", "Maßstab", "Zuverlässigkeit"],
+            Lang::Fr => ["Feuille", "Groupe", "Nom", "Type", "Valeur", "Unité", "Échelle", "Fiabilité"],
+            Lang::Pt => ["Folha", "Grupo", "Nome", "Tipo", "Valor", "Unidade", "Escala", "Confiabilidade"],
+            Lang::It => ["Foglio", "Gruppo", "Nome", "Tipo", "Valore", "Unità", "Scala", "Affidabilità"],
+        },
+        totals: pick("Totals", "Totales", "Summen", "Totaux", "Totais", "Totali"),
+        totals_header: match current() {
+            Lang::En => ["Group", "Count", "Total", "Unit"],
+            Lang::Es => ["Grupo", "Cantidad", "Total", "Unidad"],
+            Lang::De => ["Gruppe", "Anzahl", "Summe", "Einheit"],
+            Lang::Fr => ["Groupe", "Quantité", "Total", "Unité"],
+            Lang::Pt => ["Grupo", "Quantidade", "Total", "Unidade"],
+            Lang::It => ["Gruppo", "Quantità", "Totale", "Unità"],
+        },
+        sep: if en { ',' } else { ';' },
+        decimal_comma: !en,
+        kind: kind_label,
+        trust: trust_label,
+        unit: crate::i18n::unit,
+    };
+    csv_with(ms, &t)
 }
 
 /// Returns a display title for a measurement item (custom name, count number, or kind).

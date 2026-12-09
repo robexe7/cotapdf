@@ -14,12 +14,24 @@ pub struct RecentDoc {
     pub zoom: f64,
 }
 
-/// Persisted session: recent file history + tabs open on exit.
+/// Window size and position (physical pixels) to reopen it as it was.
+/// `x`/`y`/`w`/`h` are the normal (not maximized) geometry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowGeom {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub maximized: bool,
+}
+
+/// Persisted session: recent file history + tabs open on exit + window.
 #[derive(Clone, Debug, Default)]
 pub struct SessionData {
     pub recent: Vec<RecentDoc>,
     pub open_tabs: Vec<PathBuf>,
     pub active_tab: usize,
+    pub window: Option<WindowGeom>,
 }
 
 impl SessionData {
@@ -85,6 +97,21 @@ impl SessionData {
                         out.active_tab = v.trim().parse::<usize>().unwrap_or(0);
                     }
                 }
+                Some("W") => {
+                    let n: Vec<i64> = line.split('\t').skip(1).filter_map(|v| v.trim().parse().ok()).collect();
+                    if let [x, y, w, h, m] = n[..] {
+                        let sane = (1..=100_000).contains(&w) && (1..=100_000).contains(&h);
+                        if sane && x.abs() <= 100_000 && y.abs() <= 100_000 {
+                            out.window = Some(WindowGeom {
+                                x: x as i32,
+                                y: y as i32,
+                                w: w as u32,
+                                h: h as u32,
+                                maximized: m != 0,
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -109,6 +136,9 @@ impl SessionData {
             out.push_str(&format!("T\t{}\n", p));
         }
         out.push_str(&format!("A\t{}\n", self.active_tab));
+        if let Some(g) = self.window {
+            out.push_str(&format!("W\t{}\t{}\t{}\t{}\t{}\n", g.x, g.y, g.w, g.h, u8::from(g.maximized)));
+        }
         out
     }
 
@@ -177,5 +207,17 @@ mod tests {
         assert!((parsed.recent[1].zoom - 1.35).abs() < 1e-4);
         assert_eq!(parsed.open_tabs.len(), 2);
         assert_eq!(parsed.active_tab, 1);
+        assert_eq!(parsed.window, None);
+    }
+
+    #[test]
+    fn roundtrips_window_geometry() {
+        let mut s = SessionData::default();
+        let g = WindowGeom { x: -1200, y: 40, w: 1600, h: 1000, maximized: true };
+        s.window = Some(g);
+        assert_eq!(SessionData::parse(&s.serialize()).window, Some(g));
+        // Broken or absurd lines are ignored.
+        assert_eq!(SessionData::parse("W\t1\t2\t0\t500\t0\n").window, None);
+        assert_eq!(SessionData::parse("W\tx\t2\t800\t500\t0\n").window, None);
     }
 }

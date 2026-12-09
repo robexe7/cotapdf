@@ -151,7 +151,8 @@ fn pdf_bloqueado_por_otro_programa_no_pierde_el_trabajo() {
     // ni escribir en él (FILE_SHARE_READ).
     let bloqueo = std::fs::OpenOptions::new().read(true).share_mode(1).open(&f).unwrap();
     let e = v.save_to(&f).unwrap_err().to_string();
-    assert!(e.contains("a salvo"), "{e}");
+    let a_salvo = visor_core::guardar::temporal(&f).display().to_string();
+    assert!(e.contains(&a_salvo), "el mensaje dice dónde está el trabajo: {e}");
     assert!(v.is_dirty(), "sigue marcado como sin guardar");
     drop(bloqueo);
     assert_eq!(std::fs::read(&f).unwrap(), original, "el original, intacto");
