@@ -2,7 +2,7 @@
 # macOS Universal (Apple Silicon + Intel), Linux AppImage (x86_64), and Android APK (arm64).
 #
 # Triggered manually via Actions ("Run workflow") or by pushing a version tag
-# (`git tag v0.1.5 && git push origin v0.1.5`), which creates a draft GitHub Release.
+# (`git tag v0.1.6 && git push origin v0.1.6`), which creates a draft GitHub Release.
 
 name: Releases
 

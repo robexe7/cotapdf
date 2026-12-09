@@ -133,7 +133,7 @@ target/release/motor editar document.pdf 1 "old text" "new text" out.pdf
 
 ### Releases & Packaging
 
-Tagging a version (`git tag v0.1.5 && git push origin v0.1.5`) triggers GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) to build in parallel and draft a GitHub Release containing:
+Tagging a version (`git tag v0.1.6 && git push origin v0.1.6`) triggers GitHub Actions ([instalador.yml](.github/workflows/instalador.yml)) to build in parallel and draft a GitHub Release containing:
 - **Windows installer** (`x64` + `ARM64` via Inno Setup)
 - **Windows portable executables** (`CotaPDF-*-portable-x64.exe` and `CotaPDF-*-portable-arm64.exe`)
 - **macOS Universal `.dmg`** (`Apple Silicon` + `Intel` via `lipo` + `hdiutil`)
