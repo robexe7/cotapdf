@@ -1,0 +1,7 @@
+[cotapdf]
+name=Cota PDF
+baseurl=https://robexe7.github.io/cotapdf/rpm
+enabled=1
+gpgcheck=1
+repo_gpgcheck=1
+gpgkey=https://robexe7.github.io/cotapdf/gpg.key

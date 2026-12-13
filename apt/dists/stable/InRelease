@@ -1,0 +1,43 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: amd64
+Codename: stable
+Components: main
+Date: Sun, 13 Dec 2026 18:00:57 +0000
+Description: Official Cota PDF APT repository
+Label: Cota PDF
+Origin: Cota PDF
+Suite: stable
+MD5Sum:
+ 6382c27bc48a73f79f04a7e2285761d1              186 Release
+ d8cff71cb041067a2cfbac96ba6dece5              829 main/binary-amd64/Packages
+ 0e343b92f6ab2ce6763602c88ff15e12              570 main/binary-amd64/Packages.gz
+SHA1:
+ 22f8dfcebe66fe6e35a414ee2f3d7d95f4ba2b0c              186 Release
+ 170256f24c11a16d91d6681394d2109beb3be773              829 main/binary-amd64/Packages
+ 1ac3ef2743364c59ecaa0ff6201d18710b678302              570 main/binary-amd64/Packages.gz
+SHA256:
+ b8dec1a6761a230ef0d9b150dc4b5669049d51f3c3dd45d0ef863f470015b7c9              186 Release
+ 2d7b1d6ed9e1587ae625815da79ad99cb2d002851dde8aabd0a83ddfe87e5c69              829 main/binary-amd64/Packages
+ e6e3ab84f11437b04fa5d08a3e90c21c3611706d9166e26361d61b91e3ac4e0c              570 main/binary-amd64/Packages.gz
+SHA512:
+ dc25050c3ba6124c006f7c923ff1b52674cea550ce6f88af36db583dfd4f5c5d4c620bdaf750b2cb29bb8af7271589d9331d8877b68c0dacdf6599984e0bc952              186 Release
+ 4d70942aa04470b6cb4298ca56a35a510095ebe48669f4a5fa66204397cf0957f88dbcf480b96bb21c0eef14140fccdb0d36e993c5939c8ba9fce8eb023b18c7              829 main/binary-amd64/Packages
+ b0291b7dc79f7f07b51216dfcf15ef328cc5097cf4266caa55f978e9f538aba645b6bae1be2f257f0bf3bea9c1bbe49d1aa54efc2b3b23817189b60ec95771f8              570 main/binary-amd64/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEE3m3rtlKLT3ZWiKlZ0cDrgRhEdo4FAmse3VkACgkQ0cDrgRhE
+do43cw/9FX3n7b0Fq8OcMz0qOtQIoZ4mivCpP5kR/0wMBL4Tc8BzRW2m8MaXA1fc
+lmr1F602hDOnyTLA0QYz02JaFGNH0QYaE3ebQnzMzgNfJRi9U3EeNy/l8t4SLFtl
+vRvJpAbvu9e5aiEudmIXL3Mb3qfwCm1eYQE1dW0EjFonpSTFz7OisyNat7yr/ghF
+kiz5kxAlV7ip4VMtJ4kzDynlNfG8UWnJ6ifQ/hduFRp2TOopGFw2q5yRoUPadDC9
+mA0e4YpZhctnpudbf1ZWEzaPyrjE/5ydXrl7hs9bKZBxr1S6L4ymua0uhXj+dcSV
+vQd4x8bx6+JbpTfZA7a1uCeScVtPQIbskMwhyEq/XxbyMFiv4RWPlUIUj/ESMNtp
+F81zCeHDLXjiPDjXCj3oRuUjNADUFcuuY+Ith246xZJRzV7cwrXszHSA68GgdPsB
+qnzS4zJTinFpefbQzLz2zPysK1m72nGOGn/41RKRCUOHDdoT2SpXwxNhp/IuPNKY
+vAHgSDd8WpyWly9qbUj0AtimFsIqguzIXaJosrlftzOPCumZ4Q8ugkzYxfeXvTVr
+vaRYoRRCVr583d67AzIhg7XVihD+sHJFjkWdzKiecJabFFq/yRah6QillnB5HiTM
+5OhmbaS/yO0GbGbb6k24TTGVg2T/mAncArGLv8nz1sEHZBq9tgY=
+=htjp
+-----END PGP SIGNATURE-----
