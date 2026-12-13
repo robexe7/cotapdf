@@ -1,24 +1,24 @@
 Architectures: amd64
 Codename: stable
 Components: main
-Date: Sun, 13 Dec 2026 18:00:57 +0000
+Date: Sun, 13 Dec 2026 18:40:43 +0000
 Description: Official Cota PDF APT repository
 Label: Cota PDF
 Origin: Cota PDF
 Suite: stable
 MD5Sum:
- 6382c27bc48a73f79f04a7e2285761d1              186 Release
- d8cff71cb041067a2cfbac96ba6dece5              829 main/binary-amd64/Packages
- 0e343b92f6ab2ce6763602c88ff15e12              570 main/binary-amd64/Packages.gz
+ c9f71b13e2b1194fef68b70e93fbc840              186 Release
+ 9d6f00011a4e4a872c8d6c6956cddb72             1658 main/binary-amd64/Packages
+ 85f2053c3528226c12d9b9110a6d66ce              696 main/binary-amd64/Packages.gz
 SHA1:
- 22f8dfcebe66fe6e35a414ee2f3d7d95f4ba2b0c              186 Release
- 170256f24c11a16d91d6681394d2109beb3be773              829 main/binary-amd64/Packages
- 1ac3ef2743364c59ecaa0ff6201d18710b678302              570 main/binary-amd64/Packages.gz
+ 86525c60e74d9b2eea2874b989a16170488d7452              186 Release
+ af6542472b27beb20bac5f2d2990deb290015d22             1658 main/binary-amd64/Packages
+ 4bbe859b60f740a8655c56682b307c9b1fe4e0b7              696 main/binary-amd64/Packages.gz
 SHA256:
- b8dec1a6761a230ef0d9b150dc4b5669049d51f3c3dd45d0ef863f470015b7c9              186 Release
- 2d7b1d6ed9e1587ae625815da79ad99cb2d002851dde8aabd0a83ddfe87e5c69              829 main/binary-amd64/Packages
- e6e3ab84f11437b04fa5d08a3e90c21c3611706d9166e26361d61b91e3ac4e0c              570 main/binary-amd64/Packages.gz
+ 77948d52761abe7a6f26727636eba2a5695b779e96ce16fad83013a9e7ebf1bf              186 Release
+ 1a3eeeac079162128a22e77968401926d60a515e0c35330d4d6734f393d744bc             1658 main/binary-amd64/Packages
+ d09faf84b19bdbdd8dd48e7d0b0bd8e4c3ebbec3d4ef41c0eb4fcc4a01c846b6              696 main/binary-amd64/Packages.gz
 SHA512:
- dc25050c3ba6124c006f7c923ff1b52674cea550ce6f88af36db583dfd4f5c5d4c620bdaf750b2cb29bb8af7271589d9331d8877b68c0dacdf6599984e0bc952              186 Release
- 4d70942aa04470b6cb4298ca56a35a510095ebe48669f4a5fa66204397cf0957f88dbcf480b96bb21c0eef14140fccdb0d36e993c5939c8ba9fce8eb023b18c7              829 main/binary-amd64/Packages
- b0291b7dc79f7f07b51216dfcf15ef328cc5097cf4266caa55f978e9f538aba645b6bae1be2f257f0bf3bea9c1bbe49d1aa54efc2b3b23817189b60ec95771f8              570 main/binary-amd64/Packages.gz
+ 0bb01946658f263bcf2f8b6dc6854456f62816fdee0b48f9a58cdbe4859a93ae9d101fe8365b3a032de03616674de92c4d5ba7b9bc6602713bdd77d85ecd4a59              186 Release
+ cecde4861d6af43e33e221ddfd96570c32be125c50787ca9d130ded68dd75e3cac3c7f4583fe43496e11261d43754a5a6b2d4959e6818bcf2ed59cd2159c9a9b             1658 main/binary-amd64/Packages
+ 3d825965cf892c3eea3d0831918145f49ae108e76104ef050c7f4abc761da2e8a5d7f56257e4aa54bc083bc8e2a9d43a516899077ca063160e71709822be14fc              696 main/binary-amd64/Packages.gz
