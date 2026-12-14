@@ -740,7 +740,11 @@ fn usage() -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let json_mode = args.len() > 1 && args.iter().skip(1).any(|x| x == "--json");
+    if json_mode {
+        args.retain(|x| x != "--json");
+    }
     let a = |i: usize| args.get(i).map(String::as_str);
     if a(1) == Some("render") {
         return match render_cmd(&args[2..]) {
@@ -763,7 +767,7 @@ fn main() -> ExitCode {
         (Some("extraer"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
         (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
         (Some("campos"), Some(f), _, _) => return run(fields_cmd(f)),
-        (Some("anotaciones"), Some(f), _, _) => return run(annots_cmd(f)),
+        (Some("anotaciones"), Some(f), _, _) => return run(if json_mode { annots_json_cmd(f) } else { annots_cmd(f) }),
         (Some("escala"), Some(f), _, _) => return run(scale_cmd(f)),
         (Some("rellenar"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
         _ => {}
@@ -795,13 +799,13 @@ fn main() -> ExitCode {
         };
     }
     let r = match (a(1), a(2), a(3)) {
-        (Some("info"), Some(f), _) => info(f),
+        (Some("info"), Some(f), _) => if json_mode { info_json(f) } else { info(f) },
         (Some("page"), Some(f), Some(n)) => page(f, n),
         (Some("obj"), Some(f), Some(n)) => obj(f, n),
         (Some("bench"), Some(f), _) => bench(f),
-        (Some("capas"), Some(f), _) => layers(f),
-        (Some("texto"), Some(f), Some(n)) => text_cmd(f, n),
-        (Some("buscar"), Some(f), Some(q)) => search_cmd(f, q),
+        (Some("capas"), Some(f), _) => if json_mode { layers_json(f) } else { layers(f) },
+        (Some("texto"), Some(f), Some(n)) => if json_mode { text_json(f, n) } else { text_cmd(f, n) },
+        (Some("buscar"), Some(f), Some(q)) => if json_mode { search_json_cmd(f, q) } else { search_cmd(f, q) },
         (Some("reescribir"), Some(f), Some(o)) => rewrite_cmd(f, o),
         _ => return usage(),
     };
@@ -812,4 +816,199 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn emit<T: serde::Serialize>(data: &T) -> Result<(), String> {
+    println!("{}", serde_json::to_string_pretty(data).map_err(|e| e.to_string())?);
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct InfoOut {
+    file: String,
+    size_bytes: u64,
+    pdf_version: String,
+    pages: usize,
+    objects: usize,
+    encrypted: bool,
+    repaired: bool,
+}
+
+fn info_json(path: &str) -> Result<(), String> {
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let (doc, _) = open(path)?;
+    emit(&InfoOut {
+        file: path.to_string(),
+        size_bytes: size,
+        pdf_version: doc.version().to_string(),
+        pages: doc.page_count(),
+        objects: doc.object_count(),
+        encrypted: doc.is_encrypted(),
+        repaired: doc.was_repaired(),
+    })
+}
+
+#[derive(serde::Serialize)]
+struct TextOut {
+    file: String,
+    page: usize,
+    chars: usize,
+    text: String,
+}
+
+fn text_json(path: &str, n: &str) -> Result<(), String> {
+    let n: usize = n.parse().map_err(|_| "número de página inválido".to_string())?;
+    if n == 0 {
+        return Err("las páginas empiezan en 1".into());
+    }
+    let (doc, _) = open(path)?;
+    let page = doc.page(n - 1).map_err(|e| e.to_string())?;
+    let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+    emit(&TextOut {
+        file: path.to_string(),
+        page: n,
+        chars: text.chars.len(),
+        text: text.text().to_string(),
+    })
+}
+
+#[derive(serde::Serialize)]
+struct LayersOut {
+    file: String,
+    layers: Vec<LayerOut>,
+    pages_using_layers: Vec<usize>,
+}
+
+#[derive(serde::Serialize)]
+struct LayerOut {
+    name: String,
+    visible: bool,
+}
+
+fn layers_json(path: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let ls = doc.layers();
+    emit(&LayersOut {
+        file: path.to_string(),
+        layers: ls
+            .iter()
+            .map(|l| LayerOut {
+                name: format!("{}", l.name),
+                visible: l.default_visible,
+            })
+            .collect(),
+        pages_using_layers: (0..doc.page_count())
+            .filter(|&i| doc.page_uses_layers(i))
+            .map(|i| i + 1)
+            .collect(),
+    })
+}
+
+#[derive(serde::Serialize)]
+struct AnnotsOut {
+    file: String,
+    total: usize,
+    annotations: Vec<AnnotOut>,
+}
+
+#[derive(serde::Serialize)]
+struct AnnotOut {
+    page: usize,
+    subtype: String,
+    id: u32,
+    rect: [f64; 4],
+    contents: String,
+    author: String,
+    hidden: bool,
+}
+
+fn annots_json_cmd(path: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let mut annotations = Vec::new();
+    for p in 0..doc.page_count() {
+        for a in motor::annot::list(&doc, p).map_err(|e| e.to_string())? {
+            annotations.push(AnnotOut {
+                page: p + 1,
+                subtype: a.subtype,
+                id: a.id.num,
+                rect: a.rect,
+                contents: a.contents,
+                author: a.author,
+                hidden: a.hidden,
+            });
+        }
+    }
+    let total = annotations.len();
+    emit(&AnnotsOut {
+        file: path.to_string(),
+        total,
+        annotations,
+    })
+}
+
+#[derive(serde::Serialize)]
+struct SearchOut {
+    file: String,
+    query: String,
+    total: usize,
+    pages: Vec<SearchPageOut>,
+}
+
+#[derive(serde::Serialize)]
+struct SearchPageOut {
+    page: usize,
+    count: usize,
+    contexts: Vec<String>,
+}
+
+/// Igual que `search_cmd`, pero emite JSON (mismo reparto de páginas entre hilos).
+fn search_json_cmd(path: &str, query: &str) -> Result<(), String> {
+    let (doc, _) = open(path)?;
+    let n = doc.page_count();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let found = std::sync::Mutex::new(Vec::new());
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let Ok(page) = doc.page(i) else { continue };
+                let Ok(text) = render::extract_text(&doc, &page) else {
+                    continue;
+                };
+                let m = text.search(query);
+                if !m.is_empty() {
+                    let ctx: Vec<String> = m
+                        .iter()
+                        .take(3)
+                        .map(|m| {
+                            let a = m.start.saturating_sub(30);
+                            text.range_text(a, (m.end + 30).min(text.chars.len()))
+                                .replace('\n', " ")
+                        })
+                        .collect();
+                    found.lock().unwrap().push((i, m.len(), ctx));
+                }
+            });
+        }
+    });
+    let mut found = found.into_inner().unwrap();
+    found.sort();
+    let total: usize = found.iter().map(|f| f.1).sum();
+    emit(&SearchOut {
+        file: path.to_string(),
+        query: query.to_string(),
+        total,
+        pages: found
+            .iter()
+            .map(|(i, k, ctx)| SearchPageOut {
+                page: i + 1,
+                count: *k,
+                contexts: ctx.clone(),
+            })
+            .collect(),
+    })
 }

@@ -13,3 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 motor = { path = "../motor" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
