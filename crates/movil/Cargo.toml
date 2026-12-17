@@ -17,6 +17,9 @@ visor-core = { path = "../visor-core" }
 winit = { version = "0.30", features = ["android-native-activity"] }
 softbuffer = "0.4"
 log = "0.4"
+sha2 = "0.10"
+# Lectura mínima de EPUB (es un .zip): solo "deflate" vía flate2, sin C.
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
