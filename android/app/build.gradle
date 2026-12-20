@@ -9,7 +9,8 @@ android {
     compileSdk 35
 
     def vCode = (System.getenv('ANDROID_VERSION_CODE') ?: '2').toInteger()
-    def vName = System.getenv('ANDROID_VERSION_NAME')
+    def vNameEnv = System.getenv('ANDROID_VERSION_NAME')
+    def vName = (vNameEnv != null && !vNameEnv.trim().isEmpty()) ? vNameEnv.trim() : "0.1.${vCode}"
     def ksPath = System.getenv('ANDROID_KEYSTORE_PATH')
     def hasReleaseKeystore = ksPath != null && !ksPath.trim().isEmpty() && file(ksPath).exists()
 
@@ -19,7 +20,7 @@ android {
         // 34: con 35, Android 15 obliga a pintar debajo de la barra de estado.
         targetSdk 34
         versionCode vCode
-        versionName (vName != null && !vName.trim().isEmpty()) ? vName.trim() : "0.1.${vCode}"
+        versionName vName
         ndk {
             abiFilters 'arm64-v8a'
         }
