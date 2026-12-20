@@ -305,12 +305,44 @@ fn cap(
     }
 }
 
+/// Computes the average visible coverage (duty cycle in `0..=1`) of a dash pattern
+/// whose cycle length is smaller than a pixel, accounting for PDF odd-length doubling
+/// (ISO 32000 §8.4.3.6) and line caps extending into gaps.
+pub fn dash_duty(pattern: &[f32], cap: Cap, half_width: f32) -> Option<f32> {
+    if pattern.is_empty() || pattern.iter().any(|&v| !v.is_finite() || v < 0.0) {
+        return None;
+    }
+    let total: f32 = pattern.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let ext = match cap {
+        Cap::Butt => 0.0,
+        Cap::Square => 2.0 * half_width,
+        Cap::Round => std::f32::consts::FRAC_PI_2 * half_width,
+    };
+    let (on, period) = if pattern.len() % 2 == 1 {
+        let mut gap_ext = 0.0f32;
+        for &v in pattern {
+            gap_ext += v.min(ext);
+        }
+        (total + gap_ext, total * 2.0)
+    } else {
+        let mut on = 0.0f32;
+        for pair in pattern.chunks_exact(2) {
+            on += pair[0] + pair[1].min(ext);
+        }
+        (on, total)
+    };
+    Some((on / period).clamp(0.0, 1.0))
+}
+
 /// Aplica un patrón de discontinuas (longitudes en píxeles). Escribe en `out`.
-/// Devuelve false si el patrón no es usable (entonces se dibuja sin discontinuas).
+/// Devuelve false si el patrón no es usable o es sub-píxel (el llamador puede usar [`dash_duty`]).
 pub fn dash(lines: &Polylines, pattern: &[f32], phase: f32, out: &mut Polylines) -> bool {
     out.clear();
     let total: f32 = pattern.iter().sum();
-    if pattern.is_empty() || total <= 1e-3 || pattern.iter().any(|v| *v < 0.0) {
+    if pattern.is_empty() || total < 0.5 || pattern.iter().any(|v| !v.is_finite() || *v < 0.0) {
         return false;
     }
     let mut work = 0usize;

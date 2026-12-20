@@ -259,6 +259,8 @@ struct App {
     settings_menu: Option<Menu>,
     /// Open responsive toolbar overflow (`»`) menu: `(tools, menu)`.
     overflow_menu: Option<(Vec<Tool>, Menu)>,
+    /// Open right-click context menu on a tab in the tab bar: `(tab_idx, actions, menu)`.
+    tab_menu: Option<(usize, Vec<TabMenuAction>, Menu)>,
     /// Whether to automatically open the Layers sidebar when opening a PDF with OCG layers.
     auto_layers: bool,
     /// Etiqueta de la escala al medir y su botón «Es correcta» (en la vista).
@@ -326,11 +328,21 @@ struct App {
     close_prompt_layout: Option<ConfirmDialogLayout>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabMenuAction {
+    Close,
+    CloseOthers,
+    CloseRight,
+    CloseAll,
+}
+
 #[derive(Clone, Debug)]
 enum ClosePromptKind {
     CloseTab { return_to: Option<usize> },
+    CloseTabBatch { keep_tab: Option<usize>, min_idx: usize },
     QuitApp { idx: usize },
     Reload,
+    Recover { path: PathBuf, rec: PathBuf, cuando: String },
 }
 
 #[derive(Clone, Debug)]
@@ -655,6 +667,7 @@ impl App {
         self.measure_edit = None;
         self.settings_menu = None;
         self.overflow_menu = None;
+        self.tab_menu = None;
         self.color_picker = None;
         self.color_picker_layout = None;
         self.group_input = None;
@@ -804,6 +817,98 @@ impl App {
         true
     }
 
+    fn tab_is_dirty(&self, i: usize) -> bool {
+        if i == self.active_tab {
+            self.viewer.as_ref().is_some_and(|v| v.is_dirty())
+        } else {
+            self.tabs.get(i).and_then(|s| s.as_ref()).is_some_and(|t| t.is_dirty())
+        }
+    }
+
+    /// Removes a clean inactive tab at `idx` without disturbing the active tab.
+    fn remove_clean_inactive_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active_tab {
+            return;
+        }
+        match self.tabs.remove(idx) {
+            Some(TabSlot::Loaded(tab)) => {
+                self.session.record(
+                    &tab.path,
+                    tab.viewer.current_page(),
+                    tab.viewer.scroll_v().0,
+                    tab.viewer.zoom(),
+                );
+                self.closed_tabs.push(tab.path);
+            }
+            Some(TabSlot::Pending { path, .. }) => {
+                self.closed_tabs.push(path);
+            }
+            None => {}
+        }
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
+    }
+
+    /// Closes all tabs at indices `>= min_idx` except `keep_tab`.
+    /// Clean tabs close immediately; any dirty tabs prompt safely one by one.
+    fn close_tab_batch(&mut self, mut keep_tab: Option<usize>, min_idx: usize) {
+        self.commit_pending_edits();
+        // 1. Immediately close all clean inactive tabs in the batch (highest index first).
+        for i in (min_idx..self.tabs.len()).rev() {
+            if Some(i) == keep_tab || i == self.active_tab {
+                continue;
+            }
+            if !self.tab_is_dirty(i) {
+                self.remove_clean_inactive_tab(i);
+                if let Some(k) = keep_tab.as_mut() {
+                    if i < *k {
+                        *k -= 1;
+                    }
+                }
+            }
+        }
+        // 2. If the active tab itself is in the batch and clean, close it now.
+        if self.active_tab < self.tabs.len()
+            && self.active_tab >= min_idx
+            && Some(self.active_tab) != keep_tab
+            && !self.tab_is_dirty(self.active_tab)
+        {
+            let closed = self.active_tab;
+            if let Some(k) = keep_tab.as_mut() {
+                if closed < *k {
+                    *k -= 1;
+                }
+            }
+            self.finish_close_active_tab(keep_tab);
+        }
+        // 3. Prompt for any remaining dirty tabs in the batch, or finalize.
+        self.continue_close_tab_batch(keep_tab, min_idx);
+    }
+
+    fn continue_close_tab_batch(&mut self, keep_tab: Option<usize>, min_idx: usize) {
+        let next_dirty = (min_idx..self.tabs.len()).find(|&i| Some(i) != keep_tab && self.tab_is_dirty(i));
+        if let Some(dirty_idx) = next_dirty {
+            if dirty_idx != self.active_tab {
+                self.activate_tab(dirty_idx);
+            }
+            self.close_prompt = Some(ClosePrompt {
+                kind: ClosePromptKind::CloseTabBatch { keep_tab, min_idx },
+                save_error: None,
+            });
+            self.redraw();
+            return;
+        }
+        if let Some(k) = keep_tab {
+            if k < self.tabs.len() && k != self.active_tab {
+                self.activate_tab(k);
+            }
+        }
+        self.save_session_state();
+        self.update_title();
+        self.redraw();
+    }
+
     fn finish_close_active_tab(&mut self, return_to: Option<usize>) {
         let idx = self.active_tab;
         if idx >= self.tabs.len() {
@@ -912,6 +1017,40 @@ impl App {
     fn handle_close_prompt(&mut self, action: ConfirmAction, el: &ActiveEventLoop) {
         let Some(prompt) = self.close_prompt.take() else { return };
         self.close_prompt_layout = None;
+        if let ClosePromptKind::Recover { path, rec, .. } = prompt.kind {
+            match action {
+                ConfirmAction::Primary => {
+                    let msg = match (std::fs::read(&rec), self.viewer.as_mut()) {
+                        (Ok(bytes), Some(v)) => match v.load_recovered(bytes) {
+                            Ok(()) => pick(
+                                "Changes recovered: review them and save (Ctrl+S). Ctrl+Z goes back to the file as it was",
+                                "Cambios recuperados: revísalos y guarda (Ctrl+S). Ctrl+Z vuelve al fichero tal como estaba",
+                                "Änderungen wiederhergestellt: prüfen und speichern (Strg+S). Strg+Z kehrt zur ursprünglichen Datei zurück",
+                                "Modifications récupérées : vérifiez-les et enregistrez (Ctrl+S). Ctrl+Z revient au fichier d'origine",
+                                "Alterações recuperadas: revise-as e salve (Ctrl+S). Ctrl+Z volta ao arquivo como estava",
+                                "Modifiche recuperate: controllale e salva (Ctrl+S). Ctrl+Z torna al file com'era",
+                            )
+                            .to_string(),
+                            Err(e) => failed(pick("recover the changes", "recuperar los cambios", "Wiederherstellen", "Récupération", "recuperar as alterações", "recuperare le modifiche"), e),
+                        },
+                        (Err(e), _) => failed(pick("read the recovery copy", "leer la copia de recuperación", "Lesen der Wiederherstellungskopie", "Lecture de la copie de récupération", "ler a cópia de recuperação", "leggere la copia di recupero"), e),
+                        _ => String::new(),
+                    };
+                    if !msg.is_empty() {
+                        *self.status.lk() = Some(msg);
+                    }
+                }
+                ConfirmAction::Secondary => {
+                    if let Some(dir) = recovery_dir() {
+                        visor_core::guardar::borrar_recuperacion(&dir, &path);
+                    }
+                }
+                ConfirmAction::Cancel => {}
+            }
+            self.update_title();
+            self.redraw();
+            return;
+        }
         match action {
             ConfirmAction::Cancel => {
                 self.redraw();
@@ -939,9 +1078,20 @@ impl App {
             ClosePromptKind::CloseTab { return_to } => {
                 self.finish_close_active_tab(return_to);
             }
+            ClosePromptKind::CloseTabBatch { mut keep_tab, min_idx } => {
+                let closed = self.active_tab;
+                if let Some(k) = keep_tab.as_mut() {
+                    if closed < *k {
+                        *k -= 1;
+                    }
+                }
+                self.finish_close_active_tab(keep_tab);
+                self.continue_close_tab_batch(keep_tab, min_idx);
+            }
             ClosePromptKind::Reload => {
                 self.perform_reload_current(false);
             }
+            ClosePromptKind::Recover { .. } => {}
             ClosePromptKind::QuitApp { idx } => {
                 if let Some(next) = self.next_dirty_tab(idx + 1) {
                     if next != self.active_tab {
@@ -1152,12 +1302,12 @@ impl App {
                 self.panel.open = self.auto_layers && !self.layers.is_empty();
                 self.measure_edit = None;
                 v.set_page_theme(self.page_theme);
+                let z_cur = self.zones();
+                v.set_viewport(z_cur.vw, z_cur.vh);
                 if self.page_layout != PageLayout::Single {
                     v.set_page_layout(self.page_layout);
                 }
                 let saved_view = self.session.view_for(&path);
-                let z_cur = self.zones();
-                v.set_viewport(z_cur.vw, z_cur.vh);
                 if let Some((pg, sy, zm)) = saved_view {
                     if zm > 0.0 {
                         v.restore_view(pg, sy, zm);
@@ -1779,6 +1929,7 @@ impl App {
         }
         self.measure_menu = None;
         self.overflow_menu = None;
+        self.tab_menu = None;
         let Some(w) = &self.window else { return };
         let sz = w.inner_size();
         let scale = self.scale();
@@ -1811,8 +1962,113 @@ impl App {
         };
         items.push(auto_layers_lbl.to_string());
         let sel = visor_core::i18n::Lang::ALL.iter().position(|&l| l == cur);
+        let ver_footer = concat!("Cota PDF v", env!("CARGO_PKG_VERSION")).to_string();
         if let Some(text) = self.ui_text.as_ref() {
-            self.settings_menu = Some(Menu::layout(text, items, anchor, (sz.width as i32, sz.height as i32), sel, scale));
+            self.settings_menu = Some(Menu::layout_with_footer(
+                text,
+                items,
+                Some(ver_footer),
+                anchor,
+                (sz.width as i32, sz.height as i32),
+                sel,
+                scale,
+            ));
+        }
+    }
+
+    /// Opens the right-click context menu for tab `idx` in the tab bar.
+    fn open_tab_menu(&mut self, idx: usize, x: f64, y: f64) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        self.settings_menu = None;
+        self.overflow_menu = None;
+        self.measure_menu = None;
+        let Some(w) = &self.window else { return };
+        let sz = w.inner_size();
+        let scale = self.scale();
+        let tab_h = self.tab_bar_height() as f64;
+        let anchor = (x, y.min(tab_h), x, tab_h);
+        let mut actions = Vec::new();
+        let mut labels = Vec::new();
+        actions.push(TabMenuAction::Close);
+        labels.push(
+            pick(
+                "Close tab",
+                "Cerrar pestaña",
+                "Tab schließen",
+                "Fermer l'onglet",
+                "Fechar aba",
+                "Chiudi scheda",
+            )
+            .to_string(),
+        );
+        if self.tabs.len() > 1 {
+            actions.push(TabMenuAction::CloseOthers);
+            labels.push(
+                pick(
+                    "Close other tabs",
+                    "Cerrar otras pestañas",
+                    "Andere Tabs schließen",
+                    "Fermer les autres onglets",
+                    "Fechar outras abas",
+                    "Chiudi le altre schede",
+                )
+                .to_string(),
+            );
+        }
+        if idx + 1 < self.tabs.len() {
+            actions.push(TabMenuAction::CloseRight);
+            labels.push(
+                pick(
+                    "Close tabs to the right",
+                    "Cerrar pestañas a la derecha",
+                    "Tabs rechts schließen",
+                    "Fermer les onglets à droite",
+                    "Fechar abas à direita",
+                    "Chiudi schede a destra",
+                )
+                .to_string(),
+            );
+        }
+        if self.tabs.len() > 1 {
+            actions.push(TabMenuAction::CloseAll);
+            labels.push(
+                pick(
+                    "Close all tabs",
+                    "Cerrar todas las pestañas",
+                    "Alle Tabs schließen",
+                    "Fermer tous les onglets",
+                    "Fechar todas as abas",
+                    "Chiudi tutte le schede",
+                )
+                .to_string(),
+            );
+        }
+        if let Some(text) = self.ui_text.as_ref() {
+            let menu = Menu::layout(text, labels, anchor, (sz.width as i32, sz.height as i32), None, scale);
+            self.tab_menu = Some((idx, actions, menu));
+        }
+    }
+
+    fn tab_menu_pick(&mut self, tab_idx: usize, action: TabMenuAction) {
+        match action {
+            TabMenuAction::Close => {
+                self.close_tab(tab_idx);
+            }
+            TabMenuAction::CloseOthers => {
+                if tab_idx < self.tabs.len() {
+                    self.close_tab_batch(Some(tab_idx), 0);
+                }
+            }
+            TabMenuAction::CloseRight => {
+                if tab_idx + 1 < self.tabs.len() {
+                    self.close_tab_batch(None, tab_idx + 1);
+                }
+            }
+            TabMenuAction::CloseAll => {
+                self.close_tab_batch(None, 0);
+            }
         }
     }
 
@@ -1838,6 +2094,7 @@ impl App {
         }
         self.settings_menu = None;
         self.measure_menu = None;
+        self.tab_menu = None;
         let Some(w) = &self.window else { return };
         let sz = w.inner_size();
         let scale = self.scale();
@@ -2202,8 +2459,24 @@ impl App {
             }
             Place::Highlight if pp.len() >= 2 => {
                 let hl_rgb = self.annot_style.highlight_rgb();
-                let hl_w = self.annot_style.highlight_width_pt;
-                v.add_pen_stroke(page, &pp, hl_w, hl_rgb, true)
+                if self.annot_style.highlight_area {
+                    let (a, b) = (pts[0], pts[pts.len() - 1]);
+                    if (a.0 - b.0).abs() < 3.0 || (a.1 - b.1).abs() < 3.0 {
+                        *self.status.lk() = Some(pick(
+                            "Area highlight: drag a rectangle over the page (Esc to finish)",
+                            "Resaltar área: arrastra un rectángulo sobre la página (Esc para terminar)",
+                            "Bereich hervorheben: Rechteck über die Seite ziehen (Esc zum Beenden)",
+                            "Surligner une zone : glissez un rectangle sur la page (Échap pour terminer)",
+                            "Destacar área: arraste um retângulo sobre a página (Esc para concluir)",
+                            "Evidenzia area: trascina un rettangolo sulla pagina (Esc per terminare)",
+                        ).into());
+                        return;
+                    }
+                    v.add_area_highlight(page, pp[0], pp[pp.len() - 1], hl_rgb)
+                } else {
+                    let hl_w = self.annot_style.highlight_width_pt;
+                    v.add_pen_stroke(page, &pp, hl_w, hl_rgb, true)
+                }
             }
             Place::Pen if pp.len() >= 2 => v.add_drawing_styled(page, &pp, draw_rgb, draw_w),
             Place::Shape(kind) if pts.len() >= 2 => {
@@ -2702,9 +2975,11 @@ impl App {
             }
             Tool::PrevPage | Tool::NextPage => {
                 if let Some(v) = &mut self.viewer {
-                    let p = v.current_page();
-                    let to = if t == Tool::NextPage { p + 1 } else { p.saturating_sub(1) };
-                    v.goto_page(to);
+                    if t == Tool::NextPage {
+                        v.next_page();
+                    } else {
+                        v.prev_page();
+                    }
                 }
             }
             Tool::PageField => {
@@ -3456,6 +3731,13 @@ impl App {
                 self.thumb_action(ThumbAction::Delete);
             }
             Key::Named(NamedKey::Escape) => {
+                if self.tab_menu.take().is_some()
+                    || self.settings_menu.take().is_some()
+                    || self.overflow_menu.take().is_some()
+                {
+                    self.redraw();
+                    return;
+                }
                 if self.fullscreen && self.goto.is_empty() && !self.viewer.as_ref().is_some_and(|v| v.has_selection()) {
                     self.toggle_fullscreen();
                     return;
@@ -3473,16 +3755,48 @@ impl App {
             Key::Named(k) => {
                 let Some(v) = &mut self.viewer else { return };
                 match k {
-                    NamedKey::PageDown => v.scroll_by(0.0, height * 0.9),
-                    NamedKey::Space => {
-                        let dir = if self.mods.shift_key() { -1.0 } else { 1.0 };
-                        v.scroll_by(0.0, height * 0.9 * dir);
+                    NamedKey::PageDown => {
+                        if v.page_fits_height() {
+                            v.next_page();
+                        } else {
+                            v.scroll_by(0.0, height * 0.9);
+                        }
                     }
-                    NamedKey::PageUp => v.scroll_by(0.0, -height * 0.9),
+                    NamedKey::Space => {
+                        if v.page_fits_height() {
+                            if self.mods.shift_key() {
+                                v.prev_page();
+                            } else {
+                                v.next_page();
+                            }
+                        } else {
+                            let dir = if self.mods.shift_key() { -1.0 } else { 1.0 };
+                            v.scroll_by(0.0, height * 0.9 * dir);
+                        }
+                    }
+                    NamedKey::PageUp => {
+                        if v.page_fits_height() {
+                            v.prev_page();
+                        } else {
+                            v.scroll_by(0.0, -height * 0.9);
+                        }
+                    }
                     NamedKey::ArrowDown => v.scroll_by(0.0, 80.0),
                     NamedKey::ArrowUp => v.scroll_by(0.0, -80.0),
-                    NamedKey::ArrowRight => v.scroll_by(80.0, 0.0),
-                    NamedKey::ArrowLeft => v.scroll_by(-80.0, 0.0),
+                    NamedKey::ArrowRight => {
+                        if !v.can_scroll_x() {
+                            v.next_page();
+                        } else {
+                            v.scroll_by(80.0, 0.0);
+                        }
+                    }
+                    NamedKey::ArrowLeft => {
+                        if !v.can_scroll_x() {
+                            v.prev_page();
+                        } else {
+                            v.scroll_by(-80.0, 0.0);
+                        }
+                    }
                     NamedKey::Home => v.goto_page(0),
                     NamedKey::End => v.goto_page(usize::MAX),
                     _ => return,
@@ -3701,7 +4015,7 @@ impl App {
     }
 
     /// Al abrir: si quedó trabajo sin guardar de una sesión que se cerró de
-    /// golpe, se ofrece recuperarlo.
+    /// golpe, se ofrece recuperarlo con el modal no bloqueante dentro de la ventana.
     fn offer_recovery(&mut self, path: &std::path::Path) {
         let Some(dir) = recovery_dir() else { return };
         let Some((rec, cuando)) = visor_core::guardar::recuperacion_pendiente(&dir, path) else { return };
@@ -3713,39 +4027,14 @@ impl App {
             m if m < 48 * 60 => tr!("{} hours ago", "hace {} horas", "vor {} Stunden", "il y a {} heures", "há {} horas", "{} ore fa", m / 60),
             m => tr!("{} days ago", "hace {} días", "vor {} Tagen", "il y a {} jours", "há {} dias", "{} giorni fa", m / (24 * 60)),
         };
-        let r = rfd::MessageDialog::new()
-            .set_title(pick("Recover changes", "Recuperar cambios", "Änderungen wiederherstellen", "Récupérer les modifications", "Recuperar alterações", "Recupera modifiche"))
-            .set_description(tr!(
-                "This document has unsaved changes from a session that closed unexpectedly (copy from {cuando}).\n\nDo you want to recover them?",
-                "Este documento tiene cambios sin guardar de una sesión que se cerró de forma inesperada (copia de {cuando}).\n\n¿Quieres recuperarlos?",
-                "Dieses Dokument hat ungespeicherte Änderungen aus einer unerwartet beendeten Sitzung (Kopie: {cuando}).\n\nMöchten Sie sie wiederherstellen?",
-                "Ce document contient des modifications non enregistrées d'une session fermée de façon inattendue (copie : {cuando}).\n\nVoulez-vous les récupérer ?",
-                "Este documento tem alterações não salvas de uma sessão que foi fechada inesperadamente (cópia: {cuando}).\n\nDeseja recuperá-las?",
-                "Questo documento ha modifiche non salvate da una sessione chiusa in modo imprevisto (copia di {cuando}).\n\nVuoi recuperarle?"
-            ))
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show();
-        if r != rfd::MessageDialogResult::Yes {
-            visor_core::guardar::borrar_recuperacion(&dir, path);
-            return;
-        }
-        let msg = match (std::fs::read(&rec), self.viewer.as_mut()) {
-            (Ok(bytes), Some(v)) => match v.load_recovered(bytes) {
-                Ok(()) => pick(
-                    "Changes recovered: review them and save (Ctrl+S). Ctrl+Z goes back to the file as it was",
-                    "Cambios recuperados: revísalos y guarda (Ctrl+S). Ctrl+Z vuelve al fichero tal como estaba",
-                    "Änderungen wiederhergestellt: prüfen und speichern (Strg+S). Strg+Z kehrt zur ursprünglichen Datei zurück",
-                    "Modifications récupérées : vérifiez-les et enregistrez (Ctrl+S). Ctrl+Z revient au fichier d'origine",
-                    "Alterações recuperadas: revise-as e salve (Ctrl+S). Ctrl+Z volta ao arquivo como estava",
-                    "Modifiche recuperate: controllale e salva (Ctrl+S). Ctrl+Z torna al file com'era",
-                )
-                .to_string(),
-                Err(e) => failed(pick("recover the changes", "recuperar los cambios", "Wiederherstellen", "Récupération", "recuperar as alterações", "recuperare le modifiche"), e),
+        self.close_prompt = Some(ClosePrompt {
+            kind: ClosePromptKind::Recover {
+                path: path.to_path_buf(),
+                rec,
+                cuando,
             },
-            (Err(e), _) => failed(pick("read the recovery copy", "leer la copia de recuperación", "Lesen der Wiederherstellungskopie", "Lecture de la copie de récupération", "ler a cópia de recuperação", "leggere la copia di recupero"), e),
-            _ => return,
-        };
-        *self.status.lk() = Some(msg);
+            save_error: None,
+        });
     }
 
     /// Guarda en otro fichero (elegido por el usuario) y sigue trabajando en él.
@@ -4657,8 +4946,21 @@ impl App {
                                 draw_annot_frame(&mut cv, (x0 as f64, y0 as f64, x1 as f64, y1 as f64), false, scale);
                             }
                             Place::Highlight => {
-                                let hw = (self.annot_style.highlight_width_pt * v.zoom()) as f32;
-                                draw_stroke(&mut cv, &f, hw, self.annot_style.highlight_color);
+                                if self.annot_style.highlight_area && f.len() >= 2 {
+                                    let (a, b) = (f[0], f[f.len() - 1]);
+                                    let (x0, y0, x1, y1) = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+                                    let hl_col = self.annot_style.highlight_color;
+                                    cv.multiply_rect(x0 as i32, y0 as i32, x1 as i32, y1 as i32, hl_col);
+                                    draw_stroke(
+                                        &mut cv,
+                                        &[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)],
+                                        (1.2 * scale).max(1.0),
+                                        hl_col,
+                                    );
+                                } else {
+                                    let hw = (self.annot_style.highlight_width_pt * v.zoom()) as f32;
+                                    draw_stroke(&mut cv, &f, hw, self.annot_style.highlight_color);
+                                }
                             }
                             Place::Pen => draw_stroke(&mut cv, &f, w, draw_col),
                             Place::Shape(kind) if f.len() >= 2 => {
@@ -5216,6 +5518,9 @@ impl App {
                     if let Some((_, om)) = &self.overflow_menu {
                         om.draw(&mut cv, t, m, scale);
                     }
+                    if let Some((_, _, tm)) = &self.tab_menu {
+                        tm.draw(&mut cv, t, m, scale);
+                    }
                 }
                 } else {
                     self.tab_bar = None;
@@ -5244,7 +5549,29 @@ impl App {
                             .and_then(|p| p.file_name())
                             .map(|s| s.to_string_lossy().into_owned())
                             .unwrap_or_else(|| "PDF".into());
-                        let (title, msg, primary, secondary, danger) = if let Some(why) = &prompt.save_error {
+                        let (title, msg, primary, secondary, danger) = if let ClosePromptKind::Recover { cuando, .. } = &prompt.kind {
+                            (
+                                pick(
+                                    "Recover changes",
+                                    "Recuperar cambios",
+                                    "Änderungen wiederherstellen",
+                                    "Récupérer les modifications",
+                                    "Recuperar alterações",
+                                    "Recupera modifiche",
+                                ),
+                                tr!(
+                                    "This document has unsaved changes from a session that closed unexpectedly (copy from {cuando}).\n\nDo you want to recover them?",
+                                    "Este documento tiene cambios sin guardar de una sesión que se cerró de forma inesperada (copia de {cuando}).\n\n¿Quieres recuperarlos?",
+                                    "Dieses Dokument hat ungespeicherte Änderungen aus einer unerwartet beendeten Sitzung (Kopie: {cuando}).\n\nMöchten Sie sie wiederherstellen?",
+                                    "Ce document contient des modifications non enregistrées d'une session fermée de façon inattendue (copie : {cuando}).\n\nVoulez-vous les récupérer ?",
+                                    "Este documento tem alterações não salvas de uma sessão que foi fechada inesperadamente (cópia: {cuando}).\n\nDeseja recuperá-las?",
+                                    "Questo documento ha modifiche non salvate da una sessione chiusa in modo imprevisto (copia di {cuando}).\n\nVuoi recuperarle?"
+                                ),
+                                Some(pick("Recover", "Recuperar", "Wiederherstellen", "Récupérer", "Recuperar", "Recupera")),
+                                pick("Discard", "Descartar", "Verwerfen", "Ignorer", "Descartar", "Scarta"),
+                                false,
+                            )
+                        } else if let Some(why) = &prompt.save_error {
                             (
                                 pick(
                                     "Could not save changes",
@@ -5460,8 +5787,11 @@ impl App {
                 self.mouse = position;
                 self.update_snap();
                 let mut p = if self.measuring() { self.measure_point(self.local().0, self.local().1) } else { self.local() };
-                let freehand = matches!(self.place, Some(Place::Pen | Place::Highlight));
-                let straight = self.place == Some(Place::Highlight) && self.mods.shift_key();
+                let freehand = self.place == Some(Place::Pen)
+                    || (self.place == Some(Place::Highlight) && !self.annot_style.highlight_area);
+                let straight = self.place == Some(Place::Highlight)
+                    && !self.annot_style.highlight_area
+                    && self.mods.shift_key();
                 if let Some((_, pts)) = self.drawing.as_mut() {
                     if straight && !pts.is_empty() {
                         let a = pts[0];
@@ -5590,6 +5920,9 @@ impl App {
                     || self.text_style_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.editor_box.as_ref().is_some_and(|b| b.bar_contains(new.0, new.1) || b.bar_contains(old.0, old.1))
                     || self.size_menu.is_some()
+                    || self.settings_menu.is_some()
+                    || self.overflow_menu.is_some()
+                    || self.tab_menu.is_some()
                     || self.sign_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.color_picker_layout.is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
                     || self.top_bar.as_ref().is_some_and(|b| b.contains(new.0, new.1) || b.contains(old.0, old.1))
@@ -5748,6 +6081,15 @@ impl App {
                         if let Some(i) = om.hit(self.mouse.x, self.mouse.y) {
                             if let Some(&chosen) = tools.get(i) {
                                 self.tool(chosen);
+                            }
+                        }
+                        self.redraw();
+                        return;
+                    }
+                    if let Some((tab_idx, actions, tm)) = self.tab_menu.take() {
+                        if let Some(i) = tm.hit(self.mouse.x, self.mouse.y) {
+                            if let Some(&act) = actions.get(i) {
+                                self.tab_menu_pick(tab_idx, act);
                             }
                         }
                         self.redraw();
@@ -5932,12 +6274,19 @@ impl App {
                         }
                     }
                 }
-                // Multi-PDF tab bar clicks (left click: select/close/new; middle click: close tab).
+                // Multi-PDF tab bar clicks (left click: select/close/new; middle click: close; right click: context menu).
                 let tab_h = self.tab_bar_height() as f64;
                 if pressed && tab_h > 0.0 && self.mouse.y < tab_h {
                     if button == MouseButton::Middle {
                         if let Some(i) = self.tab_bar.as_ref().and_then(|tb| tb.tab_at(self.mouse.x, self.mouse.y)) {
                             self.close_tab(i);
+                        }
+                        return;
+                    }
+                    if button == MouseButton::Right {
+                        if let Some(i) = self.tab_bar.as_ref().and_then(|tb| tb.tab_at(self.mouse.x, self.mouse.y)) {
+                            self.open_tab_menu(i, self.mouse.x, self.mouse.y);
+                            self.redraw();
                         }
                         return;
                     }
@@ -6042,6 +6391,28 @@ impl App {
                                 StyleHit::WidthSlider(t) => {
                                     self.annot_style.set_width_t_for(target, t);
                                     self.style_bar_drag = true;
+                                }
+                                StyleHit::HighlightArea(is_area) => {
+                                    self.annot_style.highlight_area = is_area;
+                                    *self.status.lk() = Some(if is_area {
+                                        pick(
+                                            "Area highlight: drag a rectangle anywhere on the page (ideal for scanned PDFs · Esc to finish)",
+                                            "Resaltar área: arrastra un rectángulo en cualquier zona de la página (ideal para PDFs escaneados · Esc para terminar)",
+                                            "Bereich hervorheben: Rechteck an beliebiger Stelle ziehen (ideal für Scans · Esc zum Beenden)",
+                                            "Surligner une zone : glissez un rectangle sur la page (idéal pour les scans · Échap pour terminer)",
+                                            "Destacar área: arraste um retângulo em qualquer parte da página (ideal para PDFs digitalizados · Esc para concluir)",
+                                            "Evidenzia area: trascina un rettangolo sulla pagina (ideale per PDF scansionati · Esc per terminare)",
+                                        )
+                                    } else {
+                                        pick(
+                                            "Highlight: drag over text, or draw freehand on scanned PDFs (Shift: straight · Esc to finish)",
+                                            "Resaltar: arrastra sobre texto o a mano alzada en PDFs escaneados (Mayús: recto · Esc para terminar)",
+                                            "Hervorheben: über Text ziehen oder frei auf Scans zeichnen (Umschalt: gerade · Esc zum Beenden)",
+                                            "Surligner : glisser sur le texte ou à main levée sur les scans (Maj : droit · Échap pour terminer)",
+                                            "Destacar: arraste sobre texto ou à mão livre em PDFs digitalizados (Shift: reto · Esc para concluir)",
+                                            "Evidenzia: trascina sul testo o a mano libera su PDF scansionati (Maiusc: dritto · Esc per terminare)",
+                                        )
+                                    }.into());
                                 }
                             }
                             self.redraw();
@@ -6163,9 +6534,16 @@ impl App {
                             if self.text_input.is_some() {
                                 self.commit_text_input();
                             }
-                            // Smart hybrid highlight: snap to PDF text when started over text;
-                            // otherwise draw a freehand translucent highlighter stroke (for scanned/image PDFs).
-                            if self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly)) {
+                            if self.annot_style.highlight_area {
+                                // Rectangular Area Highlight mode (works cleanly on scanned and vector PDFs alike).
+                                if let Some((page, _)) = self.viewer.as_ref().and_then(|v| v.page_point(lx, ly)) {
+                                    self.drawing = Some((page, vec![(lx, ly)]));
+                                    self.dragging = true;
+                                    self.drag_view = false;
+                                }
+                            } else if self.viewer.as_mut().is_some_and(|v| v.select_start(lx, ly)) {
+                                // Smart hybrid highlight: snap to PDF text when started over text;
+                                // otherwise draw a freehand translucent highlighter stroke (for scanned/image PDFs).
                                 self.drag_select = true;
                                 self.dragging = true;
                                 self.drag_view = false;
@@ -6675,6 +7053,7 @@ fn main() {
         measure_menu: None,
         settings_menu: None,
         overflow_menu: None,
+        tab_menu: None,
         auto_layers: visor_core::i18n::load_setting("auto_layers").as_deref() == Some("true"),
         badge_rect: None,
         badge_btn: None,

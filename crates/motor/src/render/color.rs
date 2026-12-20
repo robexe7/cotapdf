@@ -582,7 +582,8 @@ pub enum Function {
     PostScript {
         domain: Vec<(f32, f32)>,
         range: Vec<(f32, f32)>,
-        prog: Vec<PsOp>,
+        prog: Vec<super::ps4::PsOp>,
+        compiled: Option<Arc<super::ps4::CompiledPs4>>,
     },
 }
 
@@ -681,10 +682,15 @@ impl Function {
             4 => {
                 let s = r.as_stream()?;
                 let code = doc.decode_stream(s).ok()?;
+                let domain = pairs(get(b"Domain").as_ref())?;
+                let range = pairs(get(b"Range").as_ref())?;
+                let prog = super::ps4::parse(&code)?;
+                let compiled = super::ps4::compile(&prog, &domain, &range);
                 Some(Function::PostScript {
-                    domain: pairs(get(b"Domain").as_ref())?,
-                    range: pairs(get(b"Range").as_ref())?,
-                    prog: ps_parse(&code)?,
+                    domain,
+                    range,
+                    prog,
+                    compiled,
                 })
             }
             _ => None,
@@ -793,7 +799,11 @@ impl Function {
                 domain,
                 range,
                 prog,
+                compiled,
             } => {
+                if let Some(c) = compiled {
+                    return c.eval_scalar(input);
+                }
                 let mut st: Vec<Val> = domain
                     .iter()
                     .enumerate()
@@ -820,6 +830,52 @@ impl Function {
             }
         }
     }
+
+    pub fn out_count(&self) -> usize {
+        match self {
+            Function::Exponential { c0, .. } => c0.len(),
+            Function::Stitching { funcs, .. } => funcs.first().map_or(1, Function::out_count),
+            Function::Sampled { decode, .. } => decode.len(),
+            Function::PostScript { range, .. } => range.len(),
+        }
+    }
+
+    /// Evaluates up to `ps4::LANES` (64) inputs in parallel, writing outputs for lanes
+    /// whose bit is set in `active`.
+    pub fn eval_batch64(
+        &self,
+        inputs: &[[f64; super::ps4::LANES]],
+        outputs: &mut [[f32; super::ps4::LANES]],
+        active: u64,
+        scratch: &mut super::ps4::VmScratch,
+    ) {
+        if active == 0 {
+            return;
+        }
+        if let Function::PostScript {
+            compiled: Some(c), ..
+        } = self
+        {
+            c.eval_batch(inputs, outputs, active, scratch);
+            return;
+        }
+        let mut in_buf = [0.0f32; 8];
+        let nin = inputs.len().min(in_buf.len());
+        let mut m = active;
+        while m != 0 {
+            let k = m.trailing_zeros() as usize;
+            m &= m - 1;
+            for j in 0..nin {
+                in_buf[j] = inputs[j][k] as f32;
+            }
+            let r = self.eval(&in_buf[..nin]);
+            for (o, &v) in r.iter().enumerate() {
+                if o < outputs.len() {
+                    outputs[o][k] = v;
+                }
+            }
+        }
+    }
 }
 
 fn read_bits(data: &[u8], bit: u64, n: u32) -> u32 {
@@ -836,17 +892,10 @@ fn read_bits(data: &[u8], bit: u64, n: u32) -> u32 {
 }
 
 // ----------------------------------------------------------------------
-// Calculadora PostScript (funciones de tipo 4)
+// Calculadora PostScript (respaldo escalar para programas no compilables)
 // ----------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub enum PsOp {
-    Num(f64),
-    Bool(bool),
-    Op(&'static str),
-    If(Vec<PsOp>),
-    IfElse(Vec<PsOp>, Vec<PsOp>),
-}
+use super::ps4::{OpCode, PsOp};
 
 #[derive(Debug, Clone, Copy)]
 enum Val {
@@ -861,78 +910,6 @@ impl Val {
             Val::B(b) => b as i32 as f64,
         }
     }
-}
-
-const PS_OPS: [&str; 38] = [
-    "abs", "add", "atan", "ceiling", "cos", "cvi", "cvr", "div", "exp", "floor", "idiv", "ln",
-    "log", "mod", "mul", "neg", "round", "sin", "sqrt", "sub", "truncate", "and", "bitshift",
-    "eq", "ge", "gt", "le", "lt", "ne", "not", "or", "xor", "copy", "dup", "exch", "index", "pop",
-    "roll",
-];
-
-fn ps_parse(code: &[u8]) -> Option<Vec<PsOp>> {
-    let text = String::from_utf8_lossy(code);
-    let mut toks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        if ch == '{' || ch == '}' {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            toks.push(ch.to_string());
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-        } else {
-            cur.push(ch);
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    if toks.first().map(String::as_str) != Some("{") {
-        return None;
-    }
-    let mut pos = 1;
-    ps_block(&toks, &mut pos, 0)
-}
-
-fn ps_block(toks: &[String], pos: &mut usize, depth: u32) -> Option<Vec<PsOp>> {
-    if depth > 32 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut pending: Vec<Vec<PsOp>> = Vec::new();
-    while *pos < toks.len() {
-        let t = &toks[*pos];
-        *pos += 1;
-        match t.as_str() {
-            "}" => return Some(out),
-            "{" => pending.push(ps_block(toks, pos, depth + 1)?),
-            "if" => {
-                let b = pending.pop()?;
-                out.push(PsOp::If(b));
-            }
-            "ifelse" => {
-                let e = pending.pop()?;
-                let b = pending.pop()?;
-                out.push(PsOp::IfElse(b, e));
-            }
-            "true" => out.push(PsOp::Bool(true)),
-            "false" => out.push(PsOp::Bool(false)),
-            s => {
-                if let Ok(v) = s.parse::<f64>() {
-                    out.push(PsOp::Num(v));
-                } else if let Some(op) = PS_OPS.iter().find(|o| **o == s) {
-                    out.push(PsOp::Op(op));
-                } else {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(out)
 }
 
 fn ps_run(prog: &[PsOp], st: &mut Vec<Val>, depth: u32) {
@@ -955,7 +932,7 @@ fn ps_run(prog: &[PsOp], st: &mut Vec<Val>, depth: u32) {
                 Some(Val::B(true)) => ps_run(b, st, depth + 1),
                 _ => ps_run(e, st, depth + 1),
             },
-            PsOp::Op(name) => ps_op(name, st),
+            PsOp::Op(code) => ps_op(*code, st),
         }
     }
 }
@@ -968,22 +945,22 @@ fn popn(st: &mut Vec<Val>) -> f64 {
     pop(st).num()
 }
 
-fn ps_op(name: &str, st: &mut Vec<Val>) {
-    match name {
-        "dup" => {
+fn ps_op(code: OpCode, st: &mut Vec<Val>) {
+    match code {
+        OpCode::Dup => {
             let v = *st.last().unwrap_or(&Val::N(0.0));
             st.push(v);
         }
-        "pop" => {
+        OpCode::Pop => {
             st.pop();
         }
-        "exch" => {
+        OpCode::Exch => {
             let b = pop(st);
             let a = pop(st);
             st.push(b);
             st.push(a);
         }
-        "copy" => {
+        OpCode::Copy => {
             let n = popn(st).max(0.0) as usize;
             let l = st.len();
             if n <= l {
@@ -992,7 +969,7 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
                 }
             }
         }
-        "index" => {
+        OpCode::Index => {
             let n = popn(st).max(0.0) as usize;
             let v = st
                 .len()
@@ -1001,7 +978,7 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
                 .unwrap_or(Val::N(0.0));
             st.push(v);
         }
-        "roll" => {
+        OpCode::Roll => {
             let j = popn(st) as i64;
             let n = popn(st).max(0.0) as usize;
             let l = st.len();
@@ -1010,59 +987,70 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
                 st[l - n..].rotate_right(k);
             }
         }
-        "not" => {
+        OpCode::Not => {
             let v = pop(st);
             st.push(match v {
                 Val::B(b) => Val::B(!b),
                 Val::N(n) => Val::N(!(n as i64) as f64),
             });
         }
-        "and" | "or" | "xor" => {
+        OpCode::And | OpCode::Or | OpCode::Xor => {
             let b = pop(st);
             let a = pop(st);
             st.push(match (a, b) {
-                (Val::B(x), Val::B(y)) => Val::B(match name {
-                    "and" => x && y,
-                    "or" => x || y,
+                (Val::B(x), Val::B(y)) => Val::B(match code {
+                    OpCode::And => x && y,
+                    OpCode::Or => x || y,
                     _ => x ^ y,
                 }),
                 (x, y) => {
                     let (x, y) = (x.num() as i64, y.num() as i64);
-                    Val::N(match name {
-                        "and" => x & y,
-                        "or" => x | y,
+                    Val::N(match code {
+                        OpCode::And => x & y,
+                        OpCode::Or => x | y,
                         _ => x ^ y,
                     } as f64)
                 }
             });
         }
-        "eq" | "ne" | "gt" | "ge" | "lt" | "le" => {
+        OpCode::Eq | OpCode::Ne | OpCode::Gt | OpCode::Ge | OpCode::Lt | OpCode::Le => {
             let b = popn(st);
             let a = popn(st);
-            st.push(Val::B(match name {
-                "eq" => a == b,
-                "ne" => a != b,
-                "gt" => a > b,
-                "ge" => a >= b,
-                "lt" => a < b,
+            st.push(Val::B(match code {
+                OpCode::Eq => a == b,
+                OpCode::Ne => a != b,
+                OpCode::Gt => a > b,
+                OpCode::Ge => a >= b,
+                OpCode::Lt => a < b,
                 _ => a <= b,
             }));
         }
-        "abs" | "neg" | "ceiling" | "floor" | "round" | "truncate" | "cvi" | "cvr" | "sqrt"
-        | "sin" | "cos" | "ln" | "log" => {
+        OpCode::Abs
+        | OpCode::Neg
+        | OpCode::Ceiling
+        | OpCode::Floor
+        | OpCode::Round
+        | OpCode::Truncate
+        | OpCode::Cvi
+        | OpCode::Cvr
+        | OpCode::Sqrt
+        | OpCode::Sin
+        | OpCode::Cos
+        | OpCode::Ln
+        | OpCode::Log => {
             let a = popn(st);
-            let r = match name {
-                "abs" => a.abs(),
-                "neg" => -a,
-                "ceiling" => a.ceil(),
-                "floor" => a.floor(),
-                "round" => (a + 0.5).floor(),
-                "truncate" | "cvi" => a.trunc(),
-                "sqrt" => a.max(0.0).sqrt(),
-                "sin" => a.to_radians().sin(),
-                "cos" => a.to_radians().cos(),
-                "ln" => a.ln(),
-                "log" => a.log10(),
+            let r = match code {
+                OpCode::Abs => a.abs(),
+                OpCode::Neg => -a,
+                OpCode::Ceiling => a.ceil(),
+                OpCode::Floor => a.floor(),
+                OpCode::Round => (a + 0.5).floor(),
+                OpCode::Truncate | OpCode::Cvi => a.trunc(),
+                OpCode::Sqrt => a.max(0.0).sqrt(),
+                OpCode::Sin => a.to_radians().sin(),
+                OpCode::Cos => a.to_radians().cos(),
+                OpCode::Ln => a.ln(),
+                OpCode::Log => a.log10(),
                 _ => a,
             };
             st.push(Val::N(r));
@@ -1071,15 +1059,15 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
             let b = popn(st);
             let a = popn(st);
             let (ia, ib) = (a as i64, b as i64);
-            let r = match name {
-                "add" => a + b,
-                "sub" => a - b,
-                "mul" => a * b,
-                "div" if b != 0.0 => a / b,
-                "idiv" if ib != 0 => (ia / ib) as f64,
-                "mod" if ib != 0 => (ia % ib) as f64,
-                "exp" => a.powf(b),
-                "atan" => {
+            let r = match code {
+                OpCode::Add => a + b,
+                OpCode::Sub => a - b,
+                OpCode::Mul => a * b,
+                OpCode::Div if b != 0.0 => a / b,
+                OpCode::Idiv if ib != 0 => (ia / ib) as f64,
+                OpCode::Mod if ib != 0 => (ia % ib) as f64,
+                OpCode::Exp => a.powf(b),
+                OpCode::Atan => {
                     let d = a.atan2(b).to_degrees();
                     if d < 0.0 {
                         d + 360.0
@@ -1087,7 +1075,7 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
                         d
                     }
                 }
-                "bitshift" => (if ib >= 0 {
+                OpCode::Bitshift => (if ib >= 0 {
                     ia << ib.min(63)
                 } else {
                     ia >> (-ib).min(63)
@@ -1102,25 +1090,68 @@ fn ps_op(name: &str, st: &mut Vec<Val>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::ps4;
 
     #[test]
     fn calculadora_postscript() {
+        let domain = vec![(0.0, 1.0)];
+        let range = vec![(0.0, 1.0), (0.0, 1.0)];
+        let prog = ps4::parse(b"{ dup 0.5 gt { 1 exch sub } { 2 mul } ifelse dup mul 0.25 }")
+            .unwrap();
+        let compiled = ps4::compile(&prog, &domain, &range);
+        assert!(compiled.is_some());
         let f = Function::PostScript {
-            domain: vec![(0.0, 1.0)],
-            range: vec![(0.0, 1.0), (0.0, 1.0)],
-            prog: ps_parse(b"{ dup 0.5 gt { 1 exch sub } { 2 mul } ifelse dup mul 0.25 }")
-                .unwrap(),
+            domain,
+            range,
+            prog,
+            compiled,
         };
         let v = f.eval(&[0.25]);
         assert!((v[0] - 0.25).abs() < 1e-6 && (v[1] - 0.25).abs() < 1e-6);
         let v = f.eval(&[0.75]);
         assert!((v[0] - 0.0625).abs() < 1e-6);
+        let rdom = vec![(0.0, 1.0); 3];
+        let rrng = vec![(0.0, 10.0); 3];
+        let rprog = ps4::parse(b"{ 3 1 roll }").unwrap();
+        let rcomp = ps4::compile(&rprog, &rdom, &rrng);
         let r = Function::PostScript {
-            domain: vec![(0.0, 1.0); 3],
-            range: vec![(0.0, 10.0); 3],
-            prog: ps_parse(b"{ 3 1 roll }").unwrap(),
+            domain: rdom,
+            range: rrng,
+            prog: rprog,
+            compiled: rcomp,
         };
         assert_eq!(r.eval(&[0.1, 0.2, 0.3]), vec![0.3, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn ps4_compiled_matches_interpreter_on_mandelbrot_step() {
+        let code = b"{ 0 0 0 2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 exch add 3 -2 roll } if 2 copy dup mul exch dup mul add 4 lt { 2 copy mul 2 mul 3 1 roll dup mul exch dup mul exch sub 4 index add exch 3 index add 3 -1 roll 1 add 3 -2 roll } if }";
+        let domain = vec![(-2.0, 1.0), (-1.5, 1.5)];
+        let range = vec![(-100.0, 100.0); 5];
+        let prog = ps4::parse(code).unwrap();
+        let compiled = ps4::compile(&prog, &domain, &range).unwrap();
+        let f_interp = Function::PostScript {
+            domain: domain.clone(),
+            range: range.clone(),
+            prog: prog.clone(),
+            compiled: None,
+        };
+        let f_comp = Function::PostScript {
+            domain,
+            range,
+            prog,
+            compiled: Some(compiled),
+        };
+        for &(x, y) in &[(-0.5f32, 0.5), (0.3, -0.4), (-1.2, 0.2)] {
+            let a = f_interp.eval(&[x, y]);
+            let b = f_comp.eval(&[x, y]);
+            for i in 0..5 {
+                assert!(
+                    (a[i] - b[i]).abs() < 1e-5,
+                    "mismatch at ({x},{y}) slot {i}: interp={a:?} compiled={b:?}"
+                );
+            }
+        }
     }
 
     #[test]

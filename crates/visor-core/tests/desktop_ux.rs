@@ -295,6 +295,7 @@ fn action_bar_and_style_bar_hit_testing() {
             Some(StyleHit::WidthDec) => sb_dec = true,
             Some(StyleHit::WidthInc) => sb_inc = true,
             Some(StyleHit::WidthSlider(_)) => sb_slider = true,
+            Some(StyleHit::HighlightArea(_)) => {}
             None => {}
         }
     }
@@ -1230,4 +1231,133 @@ fn in_app_confirm_dialog_hit_testing() {
         ),
         Some(ConfirmAction::Secondary)
     );
+}
+
+#[test]
+fn area_highlight_annotation_and_style_bar_toggle() {
+    use visor_core::motor::render::geom::Pt;
+    use visor_core::ui::{draw_style_bar_for, StyleHit};
+
+    let path = temp_pdf_path("area_highlight");
+    std::fs::write(&path, build_pdf(&["Scanned Page Placeholder"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    assert!(!v.is_dirty());
+
+    // Add a rectangular area highlight and verify it creates a standard /Highlight annotation.
+    v.add_area_highlight(0, Pt::new(60.0, 500.0), Pt::new(260.0, 620.0), [1.0, 0.85, 0.0])
+        .expect("area highlight should succeed");
+    assert!(v.is_dirty());
+    let doc = visor_core::motor::Document::from_bytes(v.document_data().to_vec()).unwrap();
+    let annots = visor_core::motor::annot::list(&doc, 0).unwrap();
+    assert_eq!(annots.len(), 1);
+    assert_eq!(annots[0].subtype, "Highlight");
+    assert!((annots[0].rect[0] - 60.0).abs() < 1.0);
+    assert!((annots[0].rect[2] - 260.0).abs() < 1.0);
+
+    // Undo cleanly removes it.
+    v.undo().expect("undo area highlight");
+    let doc_after = visor_core::motor::Document::from_bytes(v.document_data().to_vec()).unwrap();
+    assert!(visor_core::motor::annot::list(&doc_after, 0).unwrap().is_empty());
+
+    // StyleBar in Highlight mode exposes both Text and Area toggle buttons,
+    // and hides the freehand width slider when Area mode is active.
+    let Some(mut text) = Text::new(false) else {
+        let _ = std::fs::remove_file(&path);
+        return;
+    };
+    let mut px = vec![0u32; 1000 * 120];
+    let mut cv = Canvas { px: &mut px, w: 1000, h: 120 };
+    let mut style = AnnotStyle::default();
+    let bar_text = draw_style_bar_for(&mut cv, &mut text, style, StyleTarget::Highlight, None, 1.0);
+    assert!(bar_text.width_track.is_some());
+    // Scan across the bar to verify both HighlightArea(false) and HighlightArea(true) are hittable.
+    let mut found_text = false;
+    let mut found_area = false;
+    let cy = (bar_text.rect.1 + bar_text.rect.3) as f64 * 0.5;
+    for x in (bar_text.rect.0..bar_text.rect.2).step_by(4) {
+        match bar_text.hit(x as f64, cy) {
+            Some(StyleHit::HighlightArea(false)) => found_text = true,
+            Some(StyleHit::HighlightArea(true)) => found_area = true,
+            _ => {}
+        }
+    }
+    assert!(found_text && found_area, "Highlight StyleBar must expose Text and Area toggles");
+
+    style.highlight_area = true;
+    let bar_area = draw_style_bar_for(&mut cv, &mut text, style, StyleTarget::Highlight, None, 1.0);
+    assert!(bar_area.width_track.is_none(), "Area highlight hides freehand stroke-width slider");
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn page_navigation_spread_and_fit_page_flags() {
+    use visor_core::PageLayout;
+
+    let path = temp_pdf_path("page_nav");
+    std::fs::write(&path, build_pdf(&["P1", "P2", "P3", "P4"])).unwrap();
+    let mut v = Viewer::open(&path, Box::new(|| {})).unwrap();
+    let mut fb = vec![0u32; 1200 * 800];
+    let _ = v.render(&mut fb, 1200, 800);
+
+    // Single-page Fit Page: fits both horizontally and vertically, so Left/Right flip pages.
+    v.fit_page();
+    assert!(!v.can_scroll_x());
+    assert!(v.page_fits_height());
+    assert_eq!(v.current_page(), 0);
+    assert!(v.next_page());
+    assert_eq!(v.current_page(), 1);
+    assert!(v.next_page());
+    assert_eq!(v.current_page(), 2);
+    assert!(v.prev_page());
+    assert_eq!(v.current_page(), 1);
+
+    // Facing 2-page spread: next_page advances by row (0 -> 2), never stuck on row 0!
+    v.set_page_layout(PageLayout::Facing);
+    v.fit_page();
+    v.goto_page(0);
+    assert_eq!(v.current_page(), 0);
+    assert!(v.has_next_page());
+    assert!(v.next_page());
+    assert_eq!(v.current_page(), 2);
+    assert!(!v.has_next_page());
+    assert!(v.prev_page());
+    assert_eq!(v.current_page(), 0);
+
+    // Zoomed way in: can_scroll_x becomes true so Left/Right pan horizontally.
+    v.zoom_at(4.0, 600.0, 400.0);
+    assert!(v.can_scroll_x());
+    assert!(!v.page_fits_height());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn settings_menu_footer_is_non_interactive() {
+    use visor_core::ui::Menu;
+
+    let Some(mut text) = Text::new(false) else {
+        return;
+    };
+    let items = vec!["Language: English".to_string(), "Auto-open Layers: Off".to_string()];
+    let menu = Menu::layout_with_footer(
+        &text,
+        items,
+        Some(concat!("Cota PDF v", env!("CARGO_PKG_VERSION")).to_string()),
+        (900.0, 10.0, 934.0, 42.0),
+        (1000, 700),
+        Some(0),
+        1.0,
+    );
+    let mut px = vec![0u32; 1000 * 700];
+    let mut cv = Canvas { px: &mut px, w: 1000, h: 700 };
+    menu.draw(&mut cv, &mut text, None, 1.0);
+
+    let cx = (menu.rect.0 + menu.rect.2) as f64 * 0.5;
+    // First item is clickable.
+    assert_eq!(menu.hit(cx, (menu.rect.1 + 14) as f64), Some(0));
+    // Footer row at the bottom is inside the menu rect but never returns a clickable item index.
+    let fy = (menu.rect.3 - 10) as f64;
+    assert!(menu.contains(cx, fy));
+    assert_eq!(menu.hit(cx, fy), None);
 }

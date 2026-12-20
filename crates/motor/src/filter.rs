@@ -78,6 +78,13 @@ pub fn decode(raw: &[u8], dict: &Dict) -> Result<Vec<u8>> {
 /// Flate (zlib). Es tolerante: si los datos están truncados o corruptos devuelve
 /// lo que se pudo descomprimir, que es lo que hacen los visores de referencia.
 pub fn flate(input: &[u8]) -> Result<Vec<u8>> {
+    if input.len() >= (4 << 20) {
+        match crate::pdeflate::decompress_parallel_zlib(input, MAX_DECODED) {
+            crate::pdeflate::ParallelResult::Ok(out) => return Ok(out),
+            crate::pdeflate::ParallelResult::TooBig => return Err(too_big()),
+            crate::pdeflate::ParallelResult::Fallback => {}
+        }
+    }
     let mut out = Vec::with_capacity(input.len().saturating_mul(4).min(64 << 20));
     let limit = MAX_DECODED as u64 + 1;
     match ZlibDecoder::new(input).take(limit).read_to_end(&mut out) {

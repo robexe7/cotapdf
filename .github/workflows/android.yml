@@ -83,12 +83,14 @@ jobs:
           else
             echo "Aviso: sin ANDROID_KEYSTORE_B64, usando firma debug (versionCode=$ANDROID_VERSION_CODE)"
           fi
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          export ANDROID_VERSION_NAME="$VERSION"
           gradle -p android assembleRelease
-          cp android/app/build/outputs/apk/release/app-release.apk CotaPDF.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "CotaPDF-${VERSION}.apk"
 
       - name: Guardar el APK
         uses: actions/upload-artifact@v4
         with:
           name: cota-android
-          path: CotaPDF.apk
+          path: CotaPDF-*.apk
           retention-days: 30

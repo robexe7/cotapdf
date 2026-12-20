@@ -33,13 +33,228 @@ pub enum XrefEntry {
     },
 }
 
+/// Compact raw XRef stream kept in its decoded packed-row representation so
+/// million-object PDFs open in milliseconds without allocating a giant `Vec<Option<XrefEntry>>`.
+pub struct PackedXrefStream {
+    pub data: Vec<u8>,
+    pub w: [usize; 3],
+    pub row: usize,
+    /// `(start_obj, count, byte_offset_in_data)` for each `/Index` subsection.
+    pub sections: Vec<(usize, usize, usize)>,
+    pub max_obj: usize,
+}
+
+impl PackedXrefStream {
+    #[inline]
+    fn read_field(&self, p: usize, n: usize) -> u64 {
+        let mut acc = 0u64;
+        for &b in &self.data[p..p + n] {
+            acc = (acc << 8) | b as u64;
+        }
+        acc
+    }
+
+    #[inline]
+    pub fn get(&self, num: usize) -> Option<XrefEntry> {
+        if num >= self.max_obj {
+            return None;
+        }
+        for &(start, count, base) in &self.sections {
+            if num >= start && num < start + count {
+                let p = base + (num - start) * self.row;
+                if p + self.row > self.data.len() {
+                    return None;
+                }
+                let t = if self.w[0] == 0 {
+                    1
+                } else {
+                    self.read_field(p, self.w[0])
+                };
+                let a = self.read_field(p + self.w[0], self.w[1]);
+                let b = self.read_field(p + self.w[0] + self.w[1], self.w[2]);
+                return match t {
+                    0 => Some(XrefEntry::Free),
+                    1 => Some(XrefEntry::Offset {
+                        offset: a,
+                        generation: b.min(u16::MAX as u64) as u16,
+                    }),
+                    2 => Some(XrefEntry::Compressed {
+                        stream: a as u32,
+                        index: b as u32,
+                    }),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+}
+
 pub struct Xref {
     pub entries: Vec<Option<XrefEntry>>,
+    /// Large XRef streams (> 65,536 entries) kept packed for O(1) lazy lookup.
+    pub packed: Vec<PackedXrefStream>,
+    pub size: usize,
     pub trailer: Dict,
     /// true si hubo que reconstruir la tabla escaneando el fichero.
     pub reconstructed: bool,
     /// Posición de la última tabla (la de `startxref`), si era válida.
     pub startxref: Option<usize>,
+}
+
+impl Xref {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.size
+    }
+
+    #[inline]
+    pub fn get(&self, num: usize) -> Option<XrefEntry> {
+        if let Some(Some(e)) = self.entries.get(num) {
+            return Some(*e);
+        }
+        for p in &self.packed {
+            if let Some(e) = p.get(num) {
+                return Some(e);
+            }
+        }
+        None
+    }
+
+    /// Materializes a flat `Vec<Option<XrefEntry>>` (only used when editing/saving).
+    pub fn to_vec(&self) -> Vec<Option<XrefEntry>> {
+        if self.packed.is_empty() {
+            return self.entries.clone();
+        }
+        let mut out = self.entries.clone();
+        if out.len() < self.size {
+            out.resize(self.size, None);
+        }
+        for p in &self.packed {
+            for &(start, count, base) in &p.sections {
+                for i in 0..count {
+                    let obj = start + i;
+                    if obj >= out.len() || out[obj].is_some() {
+                        continue;
+                    }
+                    let off = base + i * p.row;
+                    if off + p.row > p.data.len() {
+                        break;
+                    }
+                    let t = if p.w[0] == 0 {
+                        1
+                    } else {
+                        p.read_field(off, p.w[0])
+                    };
+                    let a = p.read_field(off + p.w[0], p.w[1]);
+                    let b = p.read_field(off + p.w[0] + p.w[1], p.w[2]);
+                    let e = match t {
+                        0 => XrefEntry::Free,
+                        1 => XrefEntry::Offset {
+                            offset: a,
+                            generation: b.min(u16::MAX as u64) as u16,
+                        },
+                        2 => XrefEntry::Compressed {
+                            stream: a as u32,
+                            index: b as u32,
+                        },
+                        _ => continue,
+                    };
+                    out[obj] = Some(e);
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects all distinct ObjStm object numbers referenced by compressed entries
+    /// (parallelized across CPU cores for large packed XRef streams).
+    pub fn distinct_objstm_ids(&self) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        for e in self.entries.iter().flatten() {
+            if let XrefEntry::Compressed { stream, .. } = *e {
+                seen.insert(stream);
+            }
+        }
+        for p in &self.packed {
+            if p.w[0] == 0 {
+                continue;
+            }
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(1, 16);
+            let row = p.row;
+            let w0 = p.w[0];
+            let w1 = p.w[1];
+            let data = &p.data;
+            let total_rows = data.len() / row;
+            if total_rows >= 65_536 && n_threads > 1 {
+                let per = total_rows.div_ceil(n_threads);
+                let locals: Vec<HashSet<u32>> = std::thread::scope(|sc| {
+                    let mut hs = Vec::with_capacity(n_threads);
+                    for ti in 0..n_threads {
+                        let r0 = ti * per;
+                        let r1 = (r0 + per).min(total_rows);
+                        if r0 >= r1 {
+                            continue;
+                        }
+                        hs.push(sc.spawn(move || {
+                            let mut set = HashSet::new();
+                            let mut last = u32::MAX;
+                            for r in r0..r1 {
+                                let off = r * row;
+                                // Type == 2 check (most common w0 == 1 fast path).
+                                let is_t2 = if w0 == 1 {
+                                    data[off] == 2
+                                } else {
+                                    let mut t = 0u64;
+                                    for &b in &data[off..off + w0] {
+                                        t = (t << 8) | b as u64;
+                                    }
+                                    t == 2
+                                };
+                                if is_t2 {
+                                    let mut s = 0u64;
+                                    for &b in &data[off + w0..off + w0 + w1] {
+                                        s = (s << 8) | b as u64;
+                                    }
+                                    let sid = s as u32;
+                                    if sid != last {
+                                        set.insert(sid);
+                                        last = sid;
+                                    }
+                                }
+                            }
+                            set
+                        }));
+                    }
+                    hs.into_iter().filter_map(|h| h.join().ok()).collect()
+                });
+                for l in locals {
+                    seen.extend(l);
+                }
+            } else {
+                for r in 0..total_rows {
+                    let off = r * row;
+                    let mut t = 0u64;
+                    for &b in &data[off..off + w0] {
+                        t = (t << 8) | b as u64;
+                    }
+                    if t == 2 {
+                        let mut s = 0u64;
+                        for &b in &data[off + w0..off + w0 + w1] {
+                            s = (s << 8) | b as u64;
+                        }
+                        seen.insert(s as u32);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<u32> = seen.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
 }
 
 /// Carga la tabla; si falla o le falta el catálogo, la reconstruye.
@@ -76,6 +291,7 @@ fn find_startxref(data: &[u8]) -> Result<usize> {
 
 fn load_normal(data: &[u8]) -> Result<Xref> {
     let mut entries = Vec::new();
+    let mut packed = Vec::new();
     let mut trailer: Option<Dict> = None;
     let mut visited = HashSet::new();
     let first = find_startxref(data)?;
@@ -85,12 +301,12 @@ fn load_normal(data: &[u8]) -> Result<Xref> {
         if off >= data.len() || !visited.insert(off) {
             break;
         }
-        let t = read_section(data, off, &mut entries)?;
+        let t = read_section(data, off, &mut entries, &mut packed)?;
         // Fichero híbrido: tabla clásica + xref stream complementario.
         if let Some(s) = t.get_int(b"XRefStm") {
             let s = s.max(0) as usize;
             if visited.insert(s) {
-                let _ = read_xref_stream(data, s, &mut entries);
+                let _ = read_xref_stream(data, s, &mut entries, &mut packed);
             }
         }
         next = t.get_int(b"Prev").filter(|&p| p >= 0).map(|p| p as usize);
@@ -99,22 +315,33 @@ fn load_normal(data: &[u8]) -> Result<Xref> {
         }
     }
 
+    let size = entries
+        .len()
+        .max(packed.iter().map(|p| p.max_obj).max().unwrap_or(0));
+
     Ok(Xref {
         entries,
+        packed,
+        size,
         trailer: trailer.unwrap_or_default(),
         reconstructed: false,
         startxref: Some(first),
     })
 }
 
-fn read_section(data: &[u8], off: usize, entries: &mut Vec<Option<XrefEntry>>) -> Result<Dict> {
+fn read_section(
+    data: &[u8],
+    off: usize,
+    entries: &mut Vec<Option<XrefEntry>>,
+    packed: &mut Vec<PackedXrefStream>,
+) -> Result<Dict> {
     let mut lex = Lexer::at(data, off);
     lex.skip_ws();
     if data[lex.pos()..].starts_with(b"xref") {
         lex.set_pos(lex.pos() + 4);
         read_table(lex, entries)
     } else {
-        read_xref_stream(data, lex.pos(), entries)
+        read_xref_stream(data, lex.pos(), entries, packed)
     }
 }
 
@@ -203,7 +430,12 @@ fn read_table(mut lex: Lexer<'_>, entries: &mut Vec<Option<XrefEntry>>) -> Resul
     }
 }
 
-fn read_xref_stream(data: &[u8], off: usize, entries: &mut Vec<Option<XrefEntry>>) -> Result<Dict> {
+fn read_xref_stream(
+    data: &[u8],
+    off: usize,
+    entries: &mut Vec<Option<XrefEntry>>,
+    packed: &mut Vec<PackedXrefStream>,
+) -> Result<Dict> {
     let (_, obj) = Parser::new(data, off).parse_indirect(|_| None)?;
     let Object::Stream(s) = obj else {
         return Err(Error::syntax("se esperaba un xref stream"));
@@ -242,6 +474,35 @@ fn read_xref_stream(data: &[u8], off: usize, entries: &mut Vec<Option<XrefEntry>
     if row == 0 {
         return Err(Error::syntax("xref stream con /W vacío"));
     }
+
+    // Keep very large XRef streams (> 65,536 entries) in packed form for instant O(1) lazy lookup.
+    let total_entries: usize = index.iter().map(|&(_, c)| c).sum();
+    if total_entries > 65_536 {
+        let mut sections = Vec::with_capacity(index.len());
+        let mut pos = 0usize;
+        let mut max_obj = 0usize;
+        for (start, count) in index {
+            if pos >= dec.len() {
+                break;
+            }
+            let avail = (dec.len() - pos) / row;
+            let cnt = count.min(avail).min(MAX_OBJECTS.saturating_sub(start));
+            if cnt > 0 {
+                sections.push((start, cnt, pos));
+                max_obj = max_obj.max(start + cnt);
+            }
+            pos = pos.saturating_add(count.saturating_mul(row));
+        }
+        packed.push(PackedXrefStream {
+            data: dec,
+            w: [w[0], w[1], w[2]],
+            row,
+            sections,
+            max_obj,
+        });
+        return Ok(s.dict);
+    }
+
     let field = |p: usize, n: usize| -> u64 {
         dec[p..p + n]
             .iter()
@@ -317,8 +578,11 @@ pub fn reconstruct(data: &[u8]) -> Result<Xref> {
     if trailer.get(b"Root").is_none() {
         return Err(Error::invalid("no se encontró el catálogo del documento"));
     }
+    let size = entries.len();
     Ok(Xref {
         entries,
+        packed: Vec::new(),
+        size,
         trailer,
         reconstructed: true,
         startxref: None,

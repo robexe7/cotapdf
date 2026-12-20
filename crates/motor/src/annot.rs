@@ -68,6 +68,23 @@ pub fn add_highlight(doc: &Document, page: usize, quads: &[[Pt; 4]], rgb: [f32; 
     add_markup(doc, page, quads, Markup::Highlight, rgb)
 }
 
+/// Adds a rectangular area highlight annotation (ISO 32000 `/Highlight` with Multiply blending)
+/// between opposite page corners `a` and `b`, ideal for scanned / non-OCRed PDFs.
+pub fn add_area_highlight(doc: &Document, page: usize, a: Pt, b: Pt, rgb: [f32; 3]) -> Result<Vec<u8>> {
+    let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+    let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+    if (x1 - x0) < 1.0 || (y1 - y0) < 1.0 {
+        return Err(Error::invalid("the highlight area is too small"));
+    }
+    let quad = [
+        Pt::new(x0, y0),
+        Pt::new(x1, y0),
+        Pt::new(x1, y1),
+        Pt::new(x0, y1),
+    ];
+    add_markup_styled(doc, page, &[quad], Markup::Highlight, rgb, 1.0)
+}
+
 /// Text markup (highlight, underline, strikeout, or squiggly) over `quads`.
 pub fn add_markup(doc: &Document, page: usize, quads: &[[Pt; 4]], kind: Markup, rgb: [f32; 3]) -> Result<Vec<u8>> {
     add_markup_styled(doc, page, quads, kind, rgb, 1.0)

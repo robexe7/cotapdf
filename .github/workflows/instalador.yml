@@ -482,14 +482,16 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
             trap 'rm -f "$ANDROID_KEYSTORE_PATH"' EXIT
           fi
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          export ANDROID_VERSION_NAME="$VERSION"
           gradle -p android assembleRelease
-          cp android/app/build/outputs/apk/release/app-release.apk CotaPDF.apk
+          cp android/app/build/outputs/apk/release/app-release.apk "CotaPDF-${VERSION}.apk"
 
       - name: Guardar el APK
         uses: actions/upload-artifact@v4
         with:
           name: cota-android-release
-          path: CotaPDF.apk
+          path: CotaPDF-*.apk
           retention-days: 30
 
   linux-repos:
@@ -587,7 +589,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist/release
-          cp dist/win/*.exe dist/macos/*.dmg dist/linux/*.AppImage dist/linux/*.deb dist/linux/*.rpm dist/android/CotaPDF.apk dist/release/
+          cp dist/win/*.exe dist/macos/*.dmg dist/linux/*.AppImage dist/linux/*.deb dist/linux/*.rpm dist/android/*.apk dist/release/
 
           (
             cd dist/release

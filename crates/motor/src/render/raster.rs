@@ -21,6 +21,9 @@ pub struct Rasterizer {
     width: i32,
     height: i32,
     rows: Vec<Vec<Cell>>,
+    dense: bool,
+    dense_cover: Vec<f32>,
+    dense_area: Vec<f32>,
     ymin: i32,
     ymax: i32,
     scratch: Vec<u8>,
@@ -32,6 +35,9 @@ impl Rasterizer {
             width: width as i32,
             height: height as i32,
             rows: (0..height).map(|_| Vec::new()).collect(),
+            dense: false,
+            dense_cover: Vec::new(),
+            dense_area: Vec::new(),
             ymin: i32::MAX,
             ymax: i32::MIN,
             scratch: Vec::new(),
@@ -58,13 +64,48 @@ impl Rasterizer {
 
     /// Descarta las aristas acumuladas.
     pub fn reset(&mut self) {
-        if self.ymin <= self.ymax {
+        if self.dense {
+            if self.ymin <= self.ymax {
+                let w = self.width as usize;
+                let y0 = self.ymin.max(0) as usize;
+                let y1 = (self.ymax + 1).min(self.height) as usize;
+                let start = y0 * w;
+                let end = (y1 * w).min(self.dense_cover.len());
+                if start < end {
+                    self.dense_cover[start..end].fill(0.0);
+                    self.dense_area[start..end].fill(0.0);
+                }
+            }
+            self.dense = false;
+        } else if self.ymin <= self.ymax {
             for y in self.ymin..=self.ymax {
                 self.rows[y as usize].clear();
             }
         }
         self.ymin = i32::MAX;
         self.ymax = i32::MIN;
+    }
+
+    #[cold]
+    fn switch_to_dense(&mut self) {
+        let w = self.width as usize;
+        let total = w * self.height as usize;
+        if self.dense_cover.len() < total {
+            self.dense_cover.resize(total, 0.0);
+            self.dense_area.resize(total, 0.0);
+        }
+        if self.ymin <= self.ymax {
+            for y in self.ymin..=self.ymax {
+                let row_off = y as usize * w;
+                let cells = &mut self.rows[y as usize];
+                for c in cells.drain(..) {
+                    let o = row_off + c.x as usize;
+                    self.dense_cover[o] += c.cover;
+                    self.dense_area[o] += c.area;
+                }
+            }
+        }
+        self.dense = true;
     }
 
     /// Añade un polígono cerrado.
@@ -172,7 +213,17 @@ impl Rasterizer {
         let x = x.max(0);
         self.ymin = self.ymin.min(row);
         self.ymax = self.ymax.max(row);
-        self.rows[row as usize].push(Cell { x, cover, area });
+        if self.dense {
+            let o = row as usize * self.width as usize + x as usize;
+            self.dense_cover[o] += cover;
+            self.dense_area[o] += area;
+            return;
+        }
+        let r = &mut self.rows[row as usize];
+        r.push(Cell { x, cover, area });
+        if r.len() > (self.width as usize).max(64) {
+            self.switch_to_dense();
+        }
     }
 
     /// Tramo de arista dentro de una fila: se reparte entre las columnas que cruza.
@@ -234,6 +285,37 @@ impl Rasterizer {
     ) {
         let width = self.width;
         let mut buf = std::mem::take(&mut self.scratch);
+        if self.dense {
+            let w = width as usize;
+            buf.resize(w, 0);
+            for y in self.ymin..=self.ymax {
+                let row_off = y as usize * w;
+                let covers = &mut self.dense_cover[row_off..row_off + w];
+                let areas = &mut self.dense_area[row_off..row_off + w];
+                let mut acc = 0.0f32;
+                let mut any = false;
+                for x in 0..w {
+                    let a = areas[x];
+                    let c = covers[x];
+                    areas[x] = 0.0;
+                    covers[x] = 0.0;
+                    let v = cov(acc + a);
+                    buf[x] = v;
+                    if v != 0 {
+                        any = true;
+                    }
+                    acc += c;
+                }
+                if any {
+                    span(y as u32, 0, &buf);
+                }
+            }
+            self.dense = false;
+            self.scratch = buf;
+            self.ymin = i32::MAX;
+            self.ymax = i32::MIN;
+            return;
+        }
         for y in self.ymin..=self.ymax {
             let cells = &mut self.rows[y as usize];
             let n = cells.len();

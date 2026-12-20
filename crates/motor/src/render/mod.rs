@@ -15,6 +15,7 @@ pub mod geom;
 pub mod image;
 pub mod paint;
 pub mod pixmap;
+pub mod ps4;
 pub mod raster;
 pub mod shading;
 pub mod stroke;

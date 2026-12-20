@@ -28,6 +28,7 @@ pub mod object;
 pub mod objstm;
 pub mod pages;
 pub mod parser;
+pub mod pdeflate;
 pub mod snap;
 pub mod sync;
 pub mod render;

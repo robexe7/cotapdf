@@ -33,7 +33,7 @@ Pre-built binaries are published on **[GitHub Releases](https://github.com/robex
 | **Windows 10 / 11 Portable** (x64 & ARM64) | `CotaPDF-*-portable-x64.exe` · `CotaPDF-*-portable-arm64.exe` | Standalone single-file executable (zero DLLs, no installation; stores `cota-settings.txt` alongside the `.exe`). |
 | **macOS** (Apple Silicon & Intel) | `CotaPDF-*-macOS-universal.dmg` | Universal binary. Unsigned ad-hoc build: on first launch, **Right-click → Open**. |
 | **Linux** (x86_64 AppImage, DEB & RPM) | `CotaPDF-*-x86_64.AppImage` · `cotapdf_*_amd64.deb` · `cotapdf-*-1.x86_64.rpm` | Built on Ubuntu 22.04 (glibc 2.35+), Wayland/X11, XDG Desktop Portal. Supports `COTA_CONFIG_DIR`, `XDG_CONFIG_HOME`, portable mode (`cota-settings.txt` next to the binary or `.AppImage`), and signed APT/RPM repos below. |
-| **Android** (arm64 tablets & phones) | `CotaPDF.apk` | **Zero permissions** (not even `INTERNET`). Consistently signed in CI — works with **Obtainium** and updates in place without touching your library or notes. |
+| **Android** (arm64 tablets & phones) | `CotaPDF-<ver>.apk` | **Zero permissions** (not even `INTERNET`). Consistently signed in CI — works with **Obtainium** and updates in place without touching your library or notes. |
 
 ### Windows (Scoop)
 

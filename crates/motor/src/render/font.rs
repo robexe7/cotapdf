@@ -586,13 +586,16 @@ impl Font {
         if let Some(prog) = &self.program {
             let gid = if self.is_cid {
                 let cid = self.cid(code);
-                match prog.cff() {
-                    // CFF con CID: el charset de la fuente traduce CID → glifo.
-                    Some(c) => c.gid_for_cid(cid)? as u32,
-                    None => match &self.cid_to_gid {
-                        Some(map) => *map.get(cid as usize)? as u32,
+                if let Some(map) = &self.cid_to_gid {
+                    // Explicit /CIDToGIDMap stream takes precedence, including for
+                    // OpenType-CFF fonts embedded in CIDFontType2 / FontFile2.
+                    *map.get(cid as usize)? as u32
+                } else {
+                    match prog.cff() {
+                        // CID-keyed CFF: the font's charset maps CID to GID.
+                        Some(c) => c.gid_for_cid(cid)? as u32,
                         None => cid,
-                    },
+                    }
                 }
             } else {
                 *self.simple_gids.as_ref()?.get(code as usize)?

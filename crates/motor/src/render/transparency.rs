@@ -110,7 +110,7 @@ impl Blend {
         }
     }
 
-    fn mix(self, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    pub(crate) fn mix(self, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
         match self {
             Blend::Hue => set_lum(set_sat(cs, sat(cb)), lum(cb)),
             Blend::Saturation => set_lum(set_sat(cb, sat(cs)), lum(cb)),

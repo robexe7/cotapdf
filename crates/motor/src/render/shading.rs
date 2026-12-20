@@ -11,12 +11,13 @@
 //! (con su transparencia) y se repite muestreándola.
 
 use crate::sync::LockExt;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use super::color::{ColorSpace, Function};
 use super::display::DisplayList;
 use super::geom::{BBox, Matrix, Pt};
-use super::paint::paint;
+use super::paint::{paint, paint_in_rect};
 use super::pixmap::{Mask, Pixmap};
 use crate::document::Document;
 use crate::object::{Dict, Object};
@@ -39,14 +40,22 @@ pub struct Patch {
     pub c: [[f32; 3]; 4],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct LatticeVert {
+    pub x: f32,
+    pub y: f32,
+    pub c: [u8; 4],
+}
+
+const LATTICE_BLOCK: usize = 16;
+
 pub enum Kind {
     Function {
         /// Espacio del degradado → dominio de la función.
         inv: Matrix,
-        domain: [f32; 4],
-        grid: Vec<[u8; 3]>,
-        gw: usize,
-        gh: usize,
+        domain: [f64; 4],
+        cs: ColorSpace,
+        funcs: Vec<Function>,
     },
     Axial {
         p0: (f64, f64),
@@ -65,6 +74,15 @@ pub enum Kind {
     Mesh {
         tris: Vec<[Vertex; 3]>,
         lut: Option<Vec<[u8; 3]>>,
+    },
+    /// Compact Type 5 Gouraud lattice mesh with 16x16 spatial block culling.
+    Lattice {
+        per_row: usize,
+        rows: usize,
+        verts: Vec<LatticeVert>,
+        blocks: Vec<BBox>,
+        block_cols: usize,
+        block_rows: usize,
     },
     Patches {
         patches: Vec<Patch>,
@@ -170,31 +188,29 @@ impl Shading {
                 let m = nums(get(b"Matrix").as_ref())
                     .and_then(|v| Matrix::from_slice(&v))
                     .unwrap_or(Matrix::IDENTITY);
-                let domain = [dom[0] as f32, dom[1] as f32, dom[2] as f32, dom[3] as f32];
-                let (gw, gh) = (64usize, 64usize);
-                let mut grid = Vec::with_capacity(gw * gh);
-                for j in 0..gh {
-                    for i in 0..gw {
-                        let x = domain[0] + (domain[1] - domain[0]) * i as f32 / (gw - 1) as f32;
-                        let y = domain[2] + (domain[3] - domain[2]) * j as f32 / (gh - 1) as f32;
-                        grid.push(cs.to_rgb8(&eval(&funcs, &[x, y])));
+                let domain = [dom[0], dom[1], dom[2], dom[3]];
+                let mut probe = Vec::with_capacity(16);
+                for j in 0..4usize {
+                    for i in 0..4usize {
+                        let x = (domain[0] + (domain[1] - domain[0]) * (i as f64 + 0.5) / 4.0) as f32;
+                        let y = (domain[2] + (domain[3] - domain[2]) * (j as f64 + 0.5) / 4.0) as f32;
+                        probe.push(cs.to_rgb8(&eval(&funcs, &[x, y])));
                     }
                 }
                 let dbox = BBox {
-                    x0: domain[0].min(domain[1]),
-                    y0: domain[2].min(domain[3]),
-                    x1: domain[0].max(domain[1]),
-                    y1: domain[2].max(domain[3]),
+                    x0: domain[0].min(domain[1]) as f32,
+                    y0: domain[2].min(domain[3]) as f32,
+                    x1: domain[0].max(domain[1]) as f32,
+                    y1: domain[2].max(domain[3]) as f32,
                 }
                 .transform(&m);
-                let average = lut_avg(&grid);
+                let average = lut_avg(&probe);
                 Some(Shading {
                     kind: Kind::Function {
                         inv: m.invert()?,
                         domain,
-                        grid,
-                        gw,
-                        gh,
+                        cs,
+                        funcs,
                     },
                     bounds: Some(bbox.map_or(dbox, |b| intersect(&b, &dbox))),
                     average,
@@ -290,7 +306,140 @@ impl Shading {
                     }
                 };
                 let mut bounds = BBox::EMPTY;
-                let shading_kind = if kind <= 5 {
+                let shading_kind = if kind == 5
+                    && rd.bpcoord == 16
+                    && rd.bpcomp == 8
+                    && ncomp == 3
+                    && lut.is_none()
+                    && matches!(cs, ColorSpace::Rgb)
+                {
+                    let per_row = d.get_int(b"VerticesPerRow").unwrap_or(2).max(2) as usize;
+                    let nverts = (data.len() / 7).min(25_000_000);
+                    let rows = nverts / per_row;
+                    if rows < 2 {
+                        return None;
+                    }
+                    let total = rows * per_row;
+                    let (x0, sx) = (decode[0], (decode[1] - decode[0]) / 65535.0);
+                    let (y0, sy) = (decode[2], (decode[3] - decode[2]) / 65535.0);
+                    let default_rgb = (decode[4] - 0.0).abs() < 1e-6
+                        && (decode[5] - 1.0).abs() < 1e-6
+                        && (decode[6] - 0.0).abs() < 1e-6
+                        && (decode[7] - 1.0).abs() < 1e-6
+                        && (decode[8] - 0.0).abs() < 1e-6
+                        && (decode[9] - 1.0).abs() < 1e-6;
+                    let (r0, sr) = (decode[4], (decode[5] - decode[4]) / 255.0);
+                    let (g0, sg) = (decode[6], (decode[7] - decode[6]) / 255.0);
+                    let (b0, sb) = (decode[8], (decode[9] - decode[8]) / 255.0);
+                    let mut verts = vec![
+                        LatticeVert {
+                            x: 0.0,
+                            y: 0.0,
+                            c: [0; 4],
+                        };
+                        total
+                    ];
+                    let nthreads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(rows.max(1));
+                    let chunk_rows = rows.div_ceil(nthreads);
+                    std::thread::scope(|sc| {
+                        let mut rest = verts.as_mut_slice();
+                        for ti in 0..nthreads {
+                            let r_start = ti * chunk_rows;
+                            if r_start >= rows {
+                                break;
+                            }
+                            let r_cnt = chunk_rows.min(rows - r_start);
+                            let (slice, next) = rest.split_at_mut(r_cnt * per_row);
+                            rest = next;
+                            let bytes = &data[r_start * per_row * 7..(r_start + r_cnt) * per_row * 7];
+                            sc.spawn(move || {
+                                if default_rgb {
+                                    for (v, ch) in slice.iter_mut().zip(bytes.chunks_exact(7)) {
+                                        let rx = u16::from_be_bytes([ch[0], ch[1]]) as f64;
+                                        let ry = u16::from_be_bytes([ch[2], ch[3]]) as f64;
+                                        v.x = (x0 + rx * sx) as f32;
+                                        v.y = (y0 + ry * sy) as f32;
+                                        v.c = [ch[4], ch[5], ch[6], 0];
+                                    }
+                                } else {
+                                    for (v, ch) in slice.iter_mut().zip(bytes.chunks_exact(7)) {
+                                        let rx = u16::from_be_bytes([ch[0], ch[1]]) as f64;
+                                        let ry = u16::from_be_bytes([ch[2], ch[3]]) as f64;
+                                        v.x = (x0 + rx * sx) as f32;
+                                        v.y = (y0 + ry * sy) as f32;
+                                        v.c = [
+                                            ((r0 + ch[4] as f64 * sr).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                            ((g0 + ch[5] as f64 * sg).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                            ((b0 + ch[6] as f64 * sb).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                            0,
+                                        ];
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    let cell_cols = per_row - 1;
+                    let cell_rows = rows - 1;
+                    let block_cols = cell_cols.div_ceil(LATTICE_BLOCK);
+                    let block_rows = cell_rows.div_ceil(LATTICE_BLOCK);
+                    let mut blocks = vec![BBox::EMPTY; block_rows * block_cols];
+                    let verts_ref = verts.as_slice();
+                    let br_chunk = block_rows.div_ceil(nthreads);
+                    std::thread::scope(|sc| {
+                        let mut rest = blocks.as_mut_slice();
+                        for ti in 0..nthreads {
+                            let br0 = ti * br_chunk;
+                            if br0 >= block_rows {
+                                break;
+                            }
+                            let br_cnt = br_chunk.min(block_rows - br0);
+                            let (bslice, next) = rest.split_at_mut(br_cnt * block_cols);
+                            rest = next;
+                            sc.spawn(move || {
+                                for dr in 0..br_cnt {
+                                    let br = br0 + dr;
+                                    let r0 = br * LATTICE_BLOCK;
+                                    let r1 = (r0 + LATTICE_BLOCK).min(rows - 1);
+                                    for bc in 0..block_cols {
+                                        let c0 = bc * LATTICE_BLOCK;
+                                        let c1 = (c0 + LATTICE_BLOCK).min(per_row - 1);
+                                        let mut bb = BBox::EMPTY;
+                                        for r in r0..=r1 {
+                                            let ro = r * per_row;
+                                            for c in c0..=c1 {
+                                                let v = verts_ref[ro + c];
+                                                bb.x0 = bb.x0.min(v.x);
+                                                bb.y0 = bb.y0.min(v.y);
+                                                bb.x1 = bb.x1.max(v.x);
+                                                bb.y1 = bb.y1.max(v.y);
+                                            }
+                                        }
+                                        bslice[dr * block_cols + bc] = bb;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    for b in &blocks {
+                        if !b.is_empty() {
+                            bounds.x0 = bounds.x0.min(b.x0);
+                            bounds.y0 = bounds.y0.min(b.y0);
+                            bounds.x1 = bounds.x1.max(b.x1);
+                            bounds.y1 = bounds.y1.max(b.y1);
+                        }
+                    }
+                    Kind::Lattice {
+                        per_row,
+                        rows,
+                        verts,
+                        blocks,
+                        block_cols,
+                        block_rows,
+                    }
+                } else if kind <= 5 {
                     let tris = if kind == 4 {
                         rd.free_triangles(&color)
                     } else {
@@ -322,6 +471,21 @@ impl Shading {
                     (_, Some(l)) => lut_avg(l),
                     (Kind::Mesh { tris, .. }, None) => {
                         average(tris.iter().flat_map(|t| t.iter().map(|v| v.c)))
+                    }
+                    (Kind::Lattice { verts, .. }, None) => {
+                        let step = (verts.len() / 4096).max(1);
+                        let (mut r, mut g, mut b, mut cnt) = (0u64, 0u64, 0u64, 0u64);
+                        for v in verts.iter().step_by(step) {
+                            r += v.c[0] as u64;
+                            g += v.c[1] as u64;
+                            b += v.c[2] as u64;
+                            cnt += 1;
+                        }
+                        if cnt == 0 {
+                            [128; 3]
+                        } else {
+                            [(r / cnt) as u8, (g / cnt) as u8, (b / cnt) as u8]
+                        }
                     }
                     (Kind::Patches { patches, .. }, None) => {
                         average(patches.iter().flat_map(|p| p.c.iter().copied()))
@@ -709,34 +873,73 @@ pub fn draw(pix: &mut Pixmap, sh: &Shading, m: &Matrix, alpha: f32, area: &Area)
         Kind::Function {
             inv: finv,
             domain,
-            grid,
-            gw,
-            gh,
+            cs,
+            funcs,
         } => {
+            use super::ps4::{VmScratch, LANES};
             let full = inv.then(finv);
-            let (dx0, dx1, dy0, dy1) = (domain[0], domain[1], domain[2], domain[3]);
+            let (xmin, xmax) = (domain[0].min(domain[1]), domain[0].max(domain[1]));
+            let (ymin, ymax) = (domain[2].min(domain[3]), domain[2].max(domain[3]));
+            let mut scratch = VmScratch::new();
+            let total_out: usize = funcs.iter().map(Function::out_count).sum();
+            let mut outs = vec![[0.0f32; LANES]; total_out.max(1)];
+            let mut ins = [[0.0f64; LANES]; 2];
+            let mut comp_buf = vec![0.0f32; total_out.max(1)];
+            let is_rgb = matches!(cs, ColorSpace::Rgb) && total_out >= 3;
+
             for y in ar.y0..ar.y1 {
-                for x in ar.x0..ar.x1 {
-                    let (u, v) = full.apply(x as f64 + 0.5, y as f64 + 0.5);
-                    let (u, v) = (u as f32, v as f32);
-                    if u < dx0.min(dx1) || u > dx0.max(dx1) || v < dy0.min(dy1) || v > dy0.max(dy1)
-                    {
-                        continue;
+                let py = y as f64 + 0.5;
+                let row_off = (y * pix.width) as usize;
+                let mut x = ar.x0;
+                while x < ar.x1 {
+                    let count = ((ar.x1 - x) as usize).min(LANES);
+                    let mut active = 0u64;
+                    for k in 0..count {
+                        let px_x = x + k as u32;
+                        if let Some(mask) = ar.mask {
+                            if mask.data[row_off + px_x as usize] == 0 {
+                                continue;
+                            }
+                        }
+                        let (u, v) = full.apply(px_x as f64 + 0.5, py);
+                        if u < xmin || u > xmax || v < ymin || v > ymax {
+                            continue;
+                        }
+                        ins[0][k] = u;
+                        ins[1][k] = v;
+                        active |= 1u64 << k;
                     }
-                    let fx = (u - dx0) / (dx1 - dx0) * (*gw - 1) as f32;
-                    let fy = (v - dy0) / (dy1 - dy0) * (*gh - 1) as f32;
-                    let (ix, iy) = (fx.floor() as usize, fy.floor() as usize);
-                    let (tx, ty) = (fx - ix as f32, fy - iy as f32);
-                    let at = |i: usize, j: usize| grid[j.min(gh - 1) * gw + i.min(gw - 1)];
-                    let mut c = [0u8; 3];
-                    for (k, ck) in c.iter_mut().enumerate() {
-                        let v = at(ix, iy)[k] as f32 * (1.0 - tx) * (1.0 - ty)
-                            + at(ix + 1, iy)[k] as f32 * tx * (1.0 - ty)
-                            + at(ix, iy + 1)[k] as f32 * (1.0 - tx) * ty
-                            + at(ix + 1, iy + 1)[k] as f32 * tx * ty;
-                        *ck = (v + 0.5) as u8;
+                    if active != 0 {
+                        if funcs.len() == 1 {
+                            funcs[0].eval_batch64(&ins, &mut outs, active, &mut scratch);
+                        } else {
+                            let mut off = 0usize;
+                            for f in funcs {
+                                let n = f.out_count();
+                                f.eval_batch64(&ins, &mut outs[off..off + n], active, &mut scratch);
+                                off += n;
+                            }
+                        }
+                        let mut m = active;
+                        while m != 0 {
+                            let k = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let c = if is_rgb {
+                                [
+                                    (outs[0][k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    (outs[1][k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                    (outs[2][k].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                                ]
+                            } else {
+                                for o in 0..total_out {
+                                    comp_buf[o] = outs[o][k];
+                                }
+                                cs.to_rgb8(&comp_buf[..total_out])
+                            };
+                            put(pix, &ar, x + k as u32, y, c, a);
+                        }
                     }
-                    put(pix, &ar, x, y, c, a);
+                    x += count as u32;
                 }
             }
         }
@@ -749,10 +952,135 @@ pub fn draw(pix: &mut Pixmap, sh: &Shading, m: &Matrix, alpha: f32, area: &Area)
                 triangle(pix, &ar, &v, lut.as_deref(), a);
             }
         }
+        Kind::Lattice {
+            per_row,
+            rows,
+            verts,
+            blocks,
+            block_cols,
+            block_rows,
+        } => {
+            let ar_box = BBox {
+                x0: ar.x0 as f32,
+                y0: ar.y0 as f32,
+                x1: ar.x1 as f32,
+                y1: ar.y1 as f32,
+            }
+            .expand(2.0)
+            .transform(&inv);
+            let (ax0, ay0, ax1, ay1) = (ar.x0 as f32, ar.y0 as f32, ar.x1 as f32, ar.y1 as f32);
+            let mut pts = [Pt::default(); (LATTICE_BLOCK + 1) * (LATTICE_BLOCK + 1)];
+            let mut cols = [[0u8; 4]; (LATTICE_BLOCK + 1) * (LATTICE_BLOCK + 1)];
+            for br in 0..*block_rows {
+                let r0 = br * LATTICE_BLOCK;
+                let r1 = (r0 + LATTICE_BLOCK).min(*rows - 1);
+                let bh = r1 - r0;
+                for bc in 0..*block_cols {
+                    if !blocks[br * *block_cols + bc].intersects(&ar_box) {
+                        continue;
+                    }
+                    let c0 = bc * LATTICE_BLOCK;
+                    let c1 = (c0 + LATTICE_BLOCK).min(*per_row - 1);
+                    let bw = c1 - c0;
+                    let stride = bw + 1;
+                    // Transform the <= 17x17 block vertices once into stack arrays.
+                    for dr in 0..=bh {
+                        let vrow = (r0 + dr) * *per_row + c0;
+                        let brow = dr * stride;
+                        for dc in 0..=bw {
+                            let lv = verts[vrow + dc];
+                            pts[brow + dc] = m.apply_f32(Pt::new(lv.x, lv.y));
+                            cols[brow + dc] = lv.c;
+                        }
+                    }
+                    for dr in 0..bh {
+                        let r_a = dr * stride;
+                        let r_b = (dr + 1) * stride;
+                        for dc in 0..bw {
+                            let pa = pts[r_a + dc];
+                            let pb = pts[r_a + dc + 1];
+                            let pc = pts[r_b + dc];
+                            let pd = pts[r_b + dc + 1];
+                            let qx0 = pa.x.min(pb.x).min(pc.x).min(pd.x);
+                            let qx1 = pa.x.max(pb.x).max(pc.x).max(pd.x);
+                            if qx1 <= ax0 || qx0 >= ax1 {
+                                continue;
+                            }
+                            let qy0 = pa.y.min(pb.y).min(pc.y).min(pd.y);
+                            let qy1 = pa.y.max(pb.y).max(pc.y).max(pd.y);
+                            if qy1 <= ay0 || qy0 >= ay1 {
+                                continue;
+                            }
+                            let ca = cols[r_a + dc];
+                            let cb = cols[r_a + dc + 1];
+                            let cc = cols[r_b + dc];
+                            let cd = cols[r_b + dc + 1];
+                            triangle_rgb8(pix, &ar, pa, pb, pc, ca, cb, cc, a);
+                            triangle_rgb8(pix, &ar, pb, pd, pc, cb, cd, cc, a);
+                        }
+                    }
+                }
+            }
+        }
         Kind::Patches { patches, lut } => {
             for p in patches {
                 patch(pix, &ar, p, m, lut.as_deref(), a);
             }
+        }
+    }
+}
+
+/// Fast RGB8 Gouraud triangle rasterizer for compact lattice meshes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn triangle_rgb8(
+    pix: &mut Pixmap,
+    ar: &Area,
+    p0: Pt,
+    p1: Pt,
+    p2: Pt,
+    c0: [u8; 4],
+    c1: [u8; 4],
+    c2: [u8; 4],
+    a: u32,
+) {
+    let area = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let minx = p0.x.min(p1.x).min(p2.x).floor().max(ar.x0 as f32) as u32;
+    let maxx = (p0.x.max(p1.x).max(p2.x).ceil().max(0.0) as u32).min(ar.x1);
+    let miny = p0.y.min(p1.y).min(p2.y).floor().max(ar.y0 as f32) as u32;
+    let maxy = (p0.y.max(p1.y).max(p2.y).ceil().max(0.0) as u32).min(ar.y1);
+    if minx >= maxx || miny >= maxy {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let e0x = (p2.x - p1.x) * inv_area;
+    let e0y = (p2.y - p1.y) * inv_area;
+    let e1x = (p0.x - p2.x) * inv_area;
+    let e1y = (p0.y - p2.y) * inv_area;
+    const EPS: f32 = -1e-4;
+    for y in miny..maxy {
+        let py = y as f32 + 0.5;
+        let x_start = minx as f32 + 0.5;
+        let mut w0 = e0x * (py - p1.y) - e0y * (x_start - p1.x);
+        let mut w1 = e1x * (py - p2.y) - e1y * (x_start - p2.x);
+        for x in minx..maxx {
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= EPS && w1 >= EPS && w2 >= EPS {
+                let c = [
+                    (w0 * c0[0] as f32 + w1 * c1[0] as f32 + w2 * c2[0] as f32 + 0.5)
+                        .clamp(0.0, 255.0) as u8,
+                    (w0 * c0[1] as f32 + w1 * c1[1] as f32 + w2 * c2[1] as f32 + 0.5)
+                        .clamp(0.0, 255.0) as u8,
+                    (w0 * c0[2] as f32 + w1 * c1[2] as f32 + w2 * c2[2] as f32 + 0.5)
+                        .clamp(0.0, 255.0) as u8,
+                ];
+                put(pix, ar, x, y, c, a);
+            }
+            w0 -= e0y;
+            w1 -= e1y;
         }
     }
 }
@@ -874,10 +1202,10 @@ pub struct Tiling {
     pub ystep: f64,
     /// PaintType 1: la celda trae sus colores; 2: se pinta con el color actual.
     pub colored: bool,
-    cache: Mutex<Option<(u32, u32, Arc<Cell>)>>,
+    cache: Mutex<HashMap<(u32, u32), Arc<Cell>>>,
 }
 
-/// Celda rasterizada: color y opacidad por píxel.
+/// Celda rasterizada: premultiplied RGBA por píxel.
 struct Cell {
     w: usize,
     h: usize,
@@ -892,21 +1220,55 @@ impl Tiling {
             xstep: if xstep == 0.0 { 1.0 } else { xstep.abs() },
             ystep: if ystep == 0.0 { 1.0 } else { ystep.abs() },
             colored,
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
     fn cell(&self, rw: u32, rh: u32) -> Arc<Cell> {
-        if let Some((w, h, c)) = &*self.cache.lk() {
-            if *w == rw && *h == rh {
-                return c.clone();
+        if let Some(c) = self.cache.lk().get(&(rw, rh)).cloned() {
+            return c;
+        }
+        // For sub-pixel or tiny tile cells, render a minimum 8x8 base once and
+        // box-average premultiplied RGBA so nested patterns average accurately
+        // without aliasing or exponential recursion.
+        let mul_x = if rw < 8 { (8 + rw - 1) / rw } else { 1 };
+        let mul_y = if rh < 8 { (8 + rh - 1) / rh } else { 1 };
+        if mul_x > 1 || mul_y > 1 {
+            let base = self.cell(rw * mul_x, rh * mul_y);
+            let count = mul_x * mul_y;
+            let half = count / 2;
+            let mut rgba = vec![0u8; (rw * rh) as usize * 4];
+            for y in 0..rh {
+                for x in 0..rw {
+                    let mut sum = [0u32; 4];
+                    let y0 = y * mul_y;
+                    let x0 = x * mul_x;
+                    for oy in 0..mul_y {
+                        let row = (y0 + oy) as usize * base.w;
+                        for ox in 0..mul_x {
+                            let i = (row + (x0 + ox) as usize) * 4;
+                            sum[0] += base.rgba[i] as u32;
+                            sum[1] += base.rgba[i + 1] as u32;
+                            sum[2] += base.rgba[i + 2] as u32;
+                            sum[3] += base.rgba[i + 3] as u32;
+                        }
+                    }
+                    let o = (y as usize * rw as usize + x as usize) * 4;
+                    rgba[o] = ((sum[0] + half) / count) as u8;
+                    rgba[o + 1] = ((sum[1] + half) / count) as u8;
+                    rgba[o + 2] = ((sum[2] + half) / count) as u8;
+                    rgba[o + 3] = ((sum[3] + half) / count) as u8;
+                }
             }
+            let c = Arc::new(Cell {
+                w: rw as usize,
+                h: rh as usize,
+                rgba,
+            });
+            return self.cache.lk().entry((rw, rh)).or_insert(c).clone();
         }
         let (kx, ky) = (rw as f64 / self.xstep, rh as f64 / self.ystep);
-        // Se pinta sobre blanco y sobre negro: la diferencia da la opacidad.
-        let mut white = Pixmap::new(rw, rh);
-        let mut black = Pixmap::new(rw, rh);
-        black.data.chunks_exact_mut(4).for_each(|p| p[..3].fill(0));
+        let mut pix = Pixmap::transparent(rw, rh);
         let range = |lo: f32, hi: f32, step: f64| {
             let a = ((-(hi as f64)) / step).floor().max(-4.0) as i64;
             let b = ((step - lo as f64) / step).ceil().min(4.0) as i64;
@@ -916,31 +1278,15 @@ impl Tiling {
             for j in range(self.bbox.y0, self.bbox.y1, self.ystep) {
                 let mt = Matrix::translate(i as f64 * self.xstep, j as f64 * self.ystep)
                     .then(&Matrix::scale(kx, ky));
-                paint(&self.list, &mt, &mut white);
-                paint(&self.list, &mt, &mut black);
+                paint(&self.list, &mt, &mut pix);
             }
-        }
-        let n = (rw * rh) as usize;
-        let mut rgba = vec![0u8; n * 4];
-        for i in 0..n {
-            let (wp, bp) = (&white.data[i * 4..i * 4 + 3], &black.data[i * 4..i * 4 + 3]);
-            let diff: u32 = (0..3).map(|k| wp[k] as u32 - bp[k].min(wp[k]) as u32).sum::<u32>() / 3;
-            let al = 255 - diff.min(255);
-            let o = &mut rgba[i * 4..i * 4 + 4];
-            if al > 0 {
-                for k in 0..3 {
-                    o[k] = ((bp[k] as u32 * 255 + al / 2) / al).min(255) as u8;
-                }
-            }
-            o[3] = al as u8;
         }
         let c = Arc::new(Cell {
             w: rw as usize,
             h: rh as usize,
-            rgba,
+            rgba: pix.data,
         });
-        *self.cache.lk() = Some((rw, rh, c.clone()));
-        c
+        self.cache.lk().entry((rw, rh)).or_insert(c).clone()
     }
 }
 
@@ -957,11 +1303,133 @@ pub fn draw_tiling(
     if a == 0 || area.x0 >= area.x1 || area.y0 >= area.y1 {
         return;
     }
+    let sx = m.a.hypot(m.b);
+    let sy = m.c.hypot(m.d);
+    let cell_px_w = t.xstep * sx;
+    let cell_px_h = t.ystep * sy;
+    if !cell_px_w.is_finite() || !cell_px_h.is_finite() {
+        return;
+    }
+
+    // Sub-pixel tile fast path: fill the area with the exact area-averaged 1x1 cell
+    // without needing to invert a near-singular pattern matrix.
+    if cell_px_w <= 1.0 && cell_px_h <= 1.0 {
+        let cell = t.cell(1, 1);
+        let sa = cell.rgba[3] as u32;
+        if sa == 0 {
+            return;
+        }
+        let col = if t.colored {
+            [
+                ((cell.rgba[0] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+                ((cell.rgba[1] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+                ((cell.rgba[2] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+            ]
+        } else {
+            color
+        };
+        let eff_a = (sa * a + 127) / 255;
+        if eff_a == 0 {
+            return;
+        }
+        const ONES: [u8; 256] = [255u8; 256];
+        for y in area.y0..area.y1 {
+            let mut x = area.x0;
+            while x < area.x1 {
+                let chunk = (area.x1 - x).min(ONES.len() as u32);
+                pix.blend_span(y, x, &ONES[..chunk as usize], col, eff_a, area.mask);
+                x += chunk;
+            }
+        }
+        return;
+    }
+
     let Some(inv) = m.invert() else { return };
-    let sx = (m.a * m.a + m.b * m.b).sqrt();
-    let sy = (m.c * m.c + m.d * m.d).sqrt();
-    let rw = ((t.xstep * sx).ceil() as u32).clamp(1, 1024);
-    let rh = ((t.ystep * sy).ceil() as u32).clamp(1, 1024);
+
+    // Large-cell direct vector path: when a single tile cell exceeds the raster cache
+    // resolution (e.g. deep zoom into a pattern), render only the few intersecting tile
+    // instances directly into `area` at full vector precision.
+    if cell_px_w > 512.0 || cell_px_h > 512.0 {
+        let corners = [
+            inv.apply(area.x0 as f64, area.y0 as f64),
+            inv.apply(area.x1 as f64, area.y0 as f64),
+            inv.apply(area.x1 as f64, area.y1 as f64),
+            inv.apply(area.x0 as f64, area.y1 as f64),
+        ];
+        if corners.iter().all(|(u, v)| u.is_finite() && v.is_finite()) {
+            let u_min = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+            let u_max = corners.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+            let v_min = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+            let v_max = corners.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+            let ix0_f = ((u_min - t.bbox.x1 as f64) / t.xstep - 1e-6).ceil();
+            let ix1_f = ((u_max - t.bbox.x0 as f64) / t.xstep + 1e-6).floor();
+            let iy0_f = ((v_min - t.bbox.y1 as f64) / t.ystep - 1e-6).ceil();
+            let iy1_f = ((v_max - t.bbox.y0 as f64) / t.ystep + 1e-6).floor();
+            if ix0_f > ix1_f || iy0_f > iy1_f {
+                return;
+            }
+            let nx = ix1_f - ix0_f + 1.0;
+            let ny = iy1_f - iy0_f + 1.0;
+            if nx * ny <= 64.0 && ix0_f.abs() < 1e15 && iy0_f.abs() < 1e15 {
+                let (ix0, ix1) = (ix0_f as i64, ix1_f as i64);
+                let (iy0, iy1) = (iy0_f as i64, iy1_f as i64);
+                if t.colored && a >= 255 && area.mask.is_none() {
+                    let rect = [area.x0, area.y0, area.x1, area.y1];
+                    for iy in iy0..=iy1 {
+                        for ix in ix0..=ix1 {
+                            let tile_m = Matrix::translate(
+                                ix as f64 * t.xstep,
+                                iy as f64 * t.ystep,
+                            )
+                            .then(m);
+                            paint_in_rect(&t.list, &tile_m, pix, rect);
+                        }
+                    }
+                    return;
+                }
+                let aw = area.x1 - area.x0;
+                let ah = area.y1 - area.y0;
+                let shift = Matrix::translate(-(area.x0 as f64), -(area.y0 as f64));
+                let mut sub = Pixmap::transparent(aw, ah);
+                for iy in iy0..=iy1 {
+                    for ix in ix0..=ix1 {
+                        let tile_m = Matrix::translate(
+                            ix as f64 * t.xstep,
+                            iy as f64 * t.ystep,
+                        )
+                        .then(m)
+                        .then(&shift);
+                        paint(&t.list, &tile_m, &mut sub);
+                    }
+                }
+                for dy in 0..ah {
+                    let y = area.y0 + dy;
+                    let row = (dy * aw) as usize;
+                    for dx in 0..aw {
+                        let i = (row + dx as usize) * 4;
+                        let sa = sub.data[i + 3] as u32;
+                        if sa == 0 {
+                            continue;
+                        }
+                        let col = if t.colored {
+                            [
+                                ((sub.data[i] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+                                ((sub.data[i + 1] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+                                ((sub.data[i + 2] as u32 * 255 + sa / 2) / sa).min(255) as u8,
+                            ]
+                        } else {
+                            color
+                        };
+                        put(pix, area, area.x0 + dx, y, col, sa * a / 255);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    let rw = (cell_px_w.ceil() as u32).clamp(1, 512);
+    let rh = (cell_px_h.ceil() as u32).clamp(1, 512);
     let cell = t.cell(rw, rh);
     let (kx, ky) = (rw as f64 / t.xstep, rh as f64 / t.ystep);
     let (cw, ch) = (cell.w as i64, cell.h as i64);
@@ -985,20 +1453,19 @@ pub fn draw_tiling(
                 let sx = (bx + dx).rem_euclid(cw) as usize;
                 let sy = (by + dy).rem_euclid(ch) as usize;
                 let i = (sy * cell.w + sx) * 4;
-                let wa = w * cell.rgba[i + 3] as f32;
                 for k in 0..3 {
-                    c[k] += wa * cell.rgba[i + k] as f32;
+                    c[k] += w * cell.rgba[i + k] as f32;
                 }
-                sa += wa;
+                sa += w * cell.rgba[i + 3] as f32;
             }
             if sa < 0.5 {
                 continue;
             }
             let col = if t.colored {
                 [
-                    (c[0] / sa + 0.5) as u8,
-                    (c[1] / sa + 0.5) as u8,
-                    (c[2] / sa + 0.5) as u8,
+                    (c[0] * 255.0 / sa + 0.5).clamp(0.0, 255.0) as u8,
+                    (c[1] * 255.0 / sa + 0.5).clamp(0.0, 255.0) as u8,
+                    (c[2] * 255.0 / sa + 0.5).clamp(0.0, 255.0) as u8,
                 ]
             } else {
                 color

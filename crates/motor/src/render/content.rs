@@ -2,13 +2,15 @@
 //! una [`DisplayList`].
 
 use crate::sync::LockExt;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use memchr::memmem;
 
 use super::color::{ColorSpace, RenderIntent};
-use super::display::{CmykColor, CmykScene, DisplayList, Item, PathRef, SpotPlate, StrokeStyle};
+use super::display::{CmykColor, CmykScene, DisplayList, FormDef, Item, PathRef, SpotPlate, StrokeStyle};
 use super::font::Font;
 use super::geom::{BBox, Matrix, Path, Pt, Seg};
 use super::image;
@@ -24,7 +26,7 @@ use crate::lexer::{is_whitespace, Lexer, Token};
 use crate::object::{Dict, Object, Stream, StreamData};
 use crate::parser::Parser;
 
-const MAX_FORM_DEPTH: u32 = 24;
+const MAX_FORM_DEPTH: u32 = 64;
 const MAX_STACK: usize = 512;
 
 #[derive(Clone)]
@@ -92,6 +94,9 @@ struct GState {
     dash_phase: f64,
     /// Número total de recortes activos (para deshacerlos en `Q`).
     clips: usize,
+    /// True once a `PushClip` has already been emitted in the current `q` frame;
+    /// further clips before the next `q`/`Q` can intersect in place via `IntersectClip`.
+    frame_clipped: bool,
     text: TextState,
 }
 
@@ -122,6 +127,7 @@ impl GState {
             dash: Vec::new(),
             dash_phase: 0.0,
             clips: 0,
+            frame_clipped: false,
             text: TextState {
                 font: None,
                 font_name: Vec::new(),
@@ -147,6 +153,34 @@ struct PendingImage {
     item: usize,
 }
 
+/// Inherited non-transform graphics state key for reusable Form XObject definitions.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FormKey {
+    fill: [u8; 3],
+    stroke: [u8; 3],
+    fill_alpha: u32,
+    stroke_alpha: u32,
+    line_width: u64,
+    cap: u8,
+    join: u8,
+    miter_limit: u64,
+    dash: Vec<u64>,
+    dash_phase: u64,
+    group_reset: bool,
+}
+
+/// Caches shared across a page interpreter and all its child interpreters
+/// (Form XObjects, Tiling patterns, SoftMasks) so DAG-shaped resource graphs
+/// are parsed once per unique definition instead of exponentially.
+#[derive(Default)]
+struct SharedCache {
+    fonts: HashMap<usize, Arc<Font>>,
+    patterns: HashMap<usize, Option<PatDef>>,
+    shadings: HashMap<usize, Option<Arc<Shading>>>,
+    forms: HashMap<(usize, FormKey), Option<Arc<FormDef>>>,
+    smasks: HashMap<(usize, bool, [u8; 3], Option<Vec<u8>>), (Matrix, Arc<SoftMask>)>,
+}
+
 pub struct Interpreter<'d> {
     doc: &'d Document,
     list: DisplayList,
@@ -161,7 +195,7 @@ pub struct Interpreter<'d> {
     tlm: Matrix,
     depth: u32,
     forms: Vec<u32>,
-    fonts: HashMap<usize, Arc<Font>>,
+    cache: Rc<RefCell<SharedCache>>,
     /// Cached fallback Helvetica font used when /Resources or a /Font entry is missing/invalid.
     fallback_font: Option<Arc<Font>>,
     /// Accumulated glyph outlines for text clipping modes (Tr 4..=7) inside BT..ET.
@@ -175,10 +209,6 @@ pub struct Interpreter<'d> {
     /// Espacio por defecto del contenido actual (página o formulario): los
     /// patrones se colocan respecto a él, no respecto a la CTM.
     base_ctm: Matrix,
-    patterns: HashMap<usize, Option<PatDef>>,
-    shadings: HashMap<usize, Option<Arc<Shading>>>,
-    /// Cached soft masks keyed by (G obj num, luminosity, backdrop, has_transfer) with their CTM.
-    smasks: HashMap<(usize, bool, [u8; 3], Option<Vec<u8>>), (Matrix, Arc<SoftMask>)>,
     /// Letras con su posición (solo al extraer texto).
     text: Option<Vec<RawGlyph>>,
     /// Extraer texto sin pintar nada (ni trazados, ni imágenes, ni degradados).
@@ -477,6 +507,14 @@ fn num(o: &Object) -> f64 {
 
 impl<'d> Interpreter<'d> {
     pub fn new(doc: &'d Document) -> Self {
+        Self::with_cache(doc, Rc::new(RefCell::new(SharedCache::default())))
+    }
+
+    fn child(&self) -> Self {
+        Self::with_cache(self.doc, Rc::clone(&self.cache))
+    }
+
+    fn with_cache(doc: &'d Document, cache: Rc<RefCell<SharedCache>>) -> Self {
         Interpreter {
             doc,
             list: DisplayList::default(),
@@ -491,7 +529,7 @@ impl<'d> Interpreter<'d> {
             tlm: Matrix::IDENTITY,
             depth: 0,
             forms: Vec::new(),
-            fonts: HashMap::new(),
+            cache,
             fallback_font: None,
             text_clip: Vec::new(),
             has_text_clip: false,
@@ -499,9 +537,6 @@ impl<'d> Interpreter<'d> {
             pending: Vec::new(),
             marked: Vec::new(),
             base_ctm: Matrix::IDENTITY,
-            patterns: HashMap::new(),
-            shadings: HashMap::new(),
-            smasks: HashMap::new(),
             text: None,
             text_only: false,
             src: Vec::new(),
@@ -641,6 +676,7 @@ impl<'d> Interpreter<'d> {
             b"q" => {
                 if self.stack.len() < MAX_STACK {
                     self.stack.push(self.gs.clone());
+                    self.gs.frame_clipped = false;
                 }
             }
             b"Q" => self.restore(),
@@ -1047,12 +1083,21 @@ impl<'d> Interpreter<'d> {
             self.emit_stroke(path, bbox);
         }
         if let Some(eo) = clip {
-            self.list.items.push(Item::PushClip {
-                path,
-                even_odd: eo,
-                bbox,
-            });
-            self.gs.clips += 1;
+            if self.gs.frame_clipped {
+                self.list.items.push(Item::IntersectClip {
+                    path,
+                    even_odd: eo,
+                    bbox,
+                });
+            } else {
+                self.list.items.push(Item::PushClip {
+                    path,
+                    even_odd: eo,
+                    bbox,
+                });
+                self.gs.clips += 1;
+                self.gs.frame_clipped = true;
+            }
         }
     }
 
@@ -1606,6 +1651,37 @@ impl<'d> Interpreter<'d> {
         }
     }
 
+    fn form_key(&self, group_reset: bool) -> FormKey {
+        let cap = match self.gs.cap {
+            Cap::Butt => 0,
+            Cap::Round => 1,
+            Cap::Square => 2,
+        };
+        let join = match self.gs.join {
+            Join::Miter => 0,
+            Join::Round => 1,
+            Join::Bevel => 2,
+        };
+        let (fa, sa) = if group_reset {
+            (1.0f32.to_bits(), 1.0f32.to_bits())
+        } else {
+            (self.gs.fill_alpha.to_bits(), self.gs.stroke_alpha.to_bits())
+        };
+        FormKey {
+            fill: self.gs.fill,
+            stroke: self.gs.stroke,
+            fill_alpha: fa,
+            stroke_alpha: sa,
+            line_width: self.gs.line_width.to_bits(),
+            cap,
+            join,
+            miter_limit: self.gs.miter_limit.to_bits(),
+            dash: self.gs.dash.iter().map(|v| v.to_bits()).collect(),
+            dash_phase: self.gs.dash_phase.to_bits(),
+            group_reset,
+        }
+    }
+
     fn form(&mut self, num: Option<usize>, s: &Stream, parent_res: &Dict) {
         if self.depth >= MAX_FORM_DEPTH {
             return;
@@ -1614,6 +1690,143 @@ impl<'d> Interpreter<'d> {
             if self.forms.contains(&(n as u32)) {
                 return; // ciclo
             }
+        }
+        let d = &s.dict;
+        let m = d
+            .get(b"Matrix")
+            .and_then(|o| o.as_array())
+            .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
+            .and_then(|v| Matrix::from_slice(&v))
+            .unwrap_or(Matrix::IDENTITY);
+        let (is_group, isolated) = d
+            .get(b"Group")
+            .map(|o| self.doc.resolve_deep(o, 0))
+            .and_then(|g| {
+                let gd = g.as_dict()?;
+                if gd.get_name(b"S") == Some(b"Transparency") {
+                    let iso = gd.get(b"I").and_then(|v| v.as_bool()).unwrap_or(false);
+                    Some((true, iso))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((false, false));
+        let open_group = is_group
+            && !self.hidden()
+            && (isolated
+                || self.gs.fill_alpha < 1.0
+                || self.gs.blend != Blend::Normal
+                || self.gs.smask.is_some());
+        let own_res = d
+            .get(b"Resources")
+            .and_then(|r| self.doc.resolve(r).ok())
+            .and_then(|r| r.as_dict().cloned());
+        let local_bbox = d
+            .get(b"BBox")
+            .and_then(|o| o.as_array())
+            .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
+            .filter(|v| v.len() >= 4)
+            .map(|v| BBox {
+                x0: v[0].min(v[2]) as f32,
+                y0: v[1].min(v[3]) as f32,
+                x1: v[0].max(v[2]) as f32,
+                y1: v[1].max(v[3]) as f32,
+            })
+            .filter(|b| b.x1 > b.x0 && b.y1 > b.y0);
+
+        // Reuse indirect self-contained Form XObjects via `FormDef` + `Item::Form`
+        // so repeated or nested Form DAGs parse once instead of expanding exponentially.
+        let can_instance = num.is_some()
+            && own_res.is_some()
+            && local_bbox.is_some()
+            && !self.text_only
+            && !self.hidden()
+            && !self.cmyk_track
+            && self.gs.fill_paint.is_none()
+            && self.gs.stroke_paint.is_none()
+            && (open_group || (self.gs.blend == Blend::Normal && self.gs.smask.is_none()));
+
+        if can_instance {
+            let n = num.unwrap();
+            let bb = local_bbox.unwrap();
+            let key = (n, self.form_key(open_group));
+            let cached = self.cache.borrow().forms.get(&key).cloned();
+            let def = match cached {
+                Some(opt) => opt,
+                None => {
+                    let built = self.doc.decode_stream(s).ok().map(|data| {
+                        let mut sub = self.child();
+                        sub.depth = self.depth + 1;
+                        sub.forms = self.forms.clone();
+                        sub.forms.push(n as u32);
+                        sub.gs.fill = self.gs.fill;
+                        sub.gs.stroke = self.gs.stroke;
+                        sub.gs.fill_cs = self.gs.fill_cs.clone();
+                        sub.gs.stroke_cs = self.gs.stroke_cs.clone();
+                        sub.gs.fill_comps = self.gs.fill_comps.clone();
+                        sub.gs.stroke_comps = self.gs.stroke_comps.clone();
+                        sub.gs.line_width = self.gs.line_width;
+                        sub.gs.cap = self.gs.cap;
+                        sub.gs.join = self.gs.join;
+                        sub.gs.miter_limit = self.gs.miter_limit;
+                        sub.gs.dash = self.gs.dash.clone();
+                        sub.gs.dash_phase = self.gs.dash_phase;
+                        sub.gs.intent = self.gs.intent;
+                        if !open_group {
+                            sub.gs.fill_alpha = self.gs.fill_alpha;
+                            sub.gs.stroke_alpha = self.gs.stroke_alpha;
+                        }
+                        if self.text.is_some() {
+                            sub.text = Some(Vec::new());
+                        }
+                        let rect = Path::rect(bb.x0, bb.y0, bb.x1 - bb.x0, bb.y1 - bb.y0);
+                        let path = sub.list.push_path(&rect.segs);
+                        sub.list.items.push(Item::PushClip {
+                            path,
+                            even_odd: false,
+                            bbox: bb,
+                        });
+                        sub.gs.clips += 1;
+                        sub.src = vec![(s.owner, 0, data.len())];
+                        sub.run(&data, own_res.as_ref().unwrap());
+                        sub.decode_images();
+                        while !sub.stack.is_empty() {
+                            sub.restore();
+                        }
+                        for _ in 0..sub.gs.clips {
+                            sub.list.items.push(Item::PopClip);
+                        }
+                        for w in std::mem::take(&mut sub.list.warnings) {
+                            self.warn(&w);
+                        }
+                        let has_text = sub.text.as_ref().is_some_and(|t| !t.is_empty());
+                        Arc::new(FormDef::new(sub.list, bb, isolated, has_text))
+                    });
+                    self.cache.borrow_mut().forms.insert(key, built.clone());
+                    built
+                }
+            };
+            if let Some(form) = def {
+                if self.text.is_none() || !form.has_text {
+                    let fm = m.then(&self.gs.ctm);
+                    let bbox = form.bbox.transform(&fm);
+                    self.list.items.push(Item::Form {
+                        form,
+                        matrix: fm,
+                        bbox,
+                        is_group: open_group,
+                        alpha: if open_group { self.gs.fill_alpha } else { 1.0 },
+                        blend: if open_group { self.gs.blend } else { Blend::Normal },
+                        smask: if open_group { self.gs.smask.clone() } else { None },
+                    });
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        if let Some(n) = num {
             self.forms.push(n as u32);
         }
         let Ok(data) = self.doc.decode_stream(s) else {
@@ -1622,13 +1835,6 @@ impl<'d> Interpreter<'d> {
             }
             return;
         };
-        let d = &s.dict;
-        let m = d
-            .get(b"Matrix")
-            .and_then(|o| o.as_array())
-            .map(|a| a.iter().map(num_of).collect::<Vec<f64>>())
-            .and_then(|v| Matrix::from_slice(&v))
-            .unwrap_or(Matrix::IDENTITY);
 
         let base = self.stack.len();
         self.stack.push(self.gs.clone());
@@ -1640,13 +1846,6 @@ impl<'d> Interpreter<'d> {
         // Grupo de transparencia: el contenido se compone como un todo con la
         // opacidad, el modo de fusión y la máscara actuales (que dentro se
         // reinician). Si no cambia nada, no hace falta capa aparte.
-        let is_group = d
-            .get(b"Group")
-            .map(|o| self.doc.resolve_deep(o, 0))
-            .is_some_and(|g| g.as_dict().is_some_and(|g| g.get_name(b"S") == Some(b"Transparency")));
-        let open_group = is_group
-            && !self.hidden()
-            && (self.gs.fill_alpha < 1.0 || self.gs.blend != Blend::Normal || self.gs.smask.is_some());
         if open_group {
             if self.in_cmyk_group && self.gs.blend != Blend::Normal {
                 self.cmyk_used = true;
@@ -1699,10 +1898,6 @@ impl<'d> Interpreter<'d> {
         // Los grupos de transparencia (/Group) se pintan sin aislar: aproximación
         // correcta para la mayoría de PDFs; el aislamiento real llegará después.
 
-        let own_res = d
-            .get(b"Resources")
-            .and_then(|r| self.doc.resolve(r).ok())
-            .and_then(|r| r.as_dict().cloned());
         self.depth += 1;
         let marked = self.marked.len();
         let saved_src = std::mem::replace(&mut self.src, vec![(s.owner, 0, data.len())]);
@@ -1738,13 +1933,13 @@ impl<'d> Interpreter<'d> {
         let Some((num, obj)) = self.lookup(res, b"Shading", name) else {
             return;
         };
-        let cached = num.and_then(|n| self.shadings.get(&n).cloned());
+        let cached = num.and_then(|n| self.cache.borrow().shadings.get(&n).cloned());
         let sh = match cached {
             Some(sh) => sh,
             None => {
                 let sh = Shading::parse(self.doc, &obj, Some(res)).map(Arc::new);
                 if let Some(n) = num {
-                    self.shadings.insert(n, sh.clone());
+                    self.cache.borrow_mut().shadings.insert(n, sh.clone());
                 }
                 sh
             }
@@ -1815,13 +2010,14 @@ impl<'d> Interpreter<'d> {
         };
         let cache_key = num.map(|n| (n, luminosity, backdrop, transfer.clone()));
         if let Some(ref k) = cache_key {
-            if let Some((m, sm)) = self.smasks.get(k) {
-                if *m == self.gs.ctm {
-                    return Some(sm.clone());
+            let hit = self.cache.borrow().smasks.get(k).cloned();
+            if let Some((m, sm)) = hit {
+                if m == self.gs.ctm {
+                    return Some(sm);
                 }
             }
         }
-        let mut sub = Interpreter::new(self.doc);
+        let mut sub = self.child();
         sub.gs.ctm = self.gs.ctm;
         sub.base_ctm = self.gs.ctm;
         sub.depth = self.depth + 1;
@@ -1844,7 +2040,7 @@ impl<'d> Interpreter<'d> {
             transfer,
         });
         if let Some(k) = cache_key {
-            self.smasks.insert(k, (self.gs.ctm, sm.clone()));
+            self.cache.borrow_mut().smasks.insert(k, (self.gs.ctm, sm.clone()));
         }
         Some(sm)
     }
@@ -1855,13 +2051,13 @@ impl<'d> Interpreter<'d> {
         }
         let (num, obj) = self.lookup(res, b"Pattern", name)?;
         if let Some(n) = num {
-            if let Some(p) = self.patterns.get(&n) {
-                return p.clone();
+            if let Some(p) = self.cache.borrow().patterns.get(&n).cloned() {
+                return p;
             }
         }
         let def = self.parse_pattern(&obj, num, res);
         if let Some(n) = num {
-            self.patterns.insert(n, def.clone());
+            self.cache.borrow_mut().patterns.insert(n, def.clone());
         }
         def
     }
@@ -1917,10 +2113,12 @@ impl<'d> Interpreter<'d> {
         let xstep = f(b"XStep").and_then(|o| o.as_f64()).unwrap_or(bbox.x1 as f64 - bbox.x0 as f64);
         let ystep = f(b"YStep").and_then(|o| o.as_f64()).unwrap_or(bbox.y1 as f64 - bbox.y0 as f64);
         let colored = d.get_int(b"PaintType").unwrap_or(1) != 2;
-        let res = f(b"Resources")
+        let res = d
+            .get(b"Resources")
+            .and_then(|r| self.doc.resolve(r).ok())
             .and_then(|r| r.as_dict().cloned())
             .unwrap_or_default();
-        let mut sub = Interpreter::new(self.doc);
+        let mut sub = self.child();
         sub.depth = self.depth + 1;
         sub.forms = self.forms.clone();
         if let Some(n) = num {
@@ -2147,8 +2345,8 @@ impl<'d> Interpreter<'d> {
             return Some(self.fallback_font());
         };
         if let Some(n) = num {
-            if let Some(f) = self.fonts.get(&n) {
-                return Some(f.clone());
+            if let Some(f) = self.cache.borrow().fonts.get(&n).cloned() {
+                return Some(f);
             }
         }
         let f = Arc::new(Font::load(self.doc, &obj));
@@ -2156,7 +2354,7 @@ impl<'d> Interpreter<'d> {
             self.warn(w);
         }
         if let Some(n) = num {
-            self.fonts.insert(n, f.clone());
+            self.cache.borrow_mut().fonts.insert(n, f.clone());
         }
         Some(f)
     }
@@ -2282,6 +2480,7 @@ impl<'d> Interpreter<'d> {
                         self.gs.ctm = t3.matrix.then(&trm);
                         let saved_base = std::mem::replace(&mut self.base_ctm, self.gs.ctm);
                         self.gs.clips = 0;
+                        self.gs.frame_clipped = false;
                         self.depth += 1;
                         let gres = t3.resources.as_ref().unwrap_or(res);
                         self.run(proc_bytes, gres);

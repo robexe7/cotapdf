@@ -7,11 +7,12 @@
 //! que se ve.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::color::IccProfile;
 use super::geom::{BBox, Matrix, Pt, Seg};
 use super::image::Image;
+use super::pixmap::Pixmap;
 use super::shading::{Shading, Tiling};
 use super::transparency::{Blend, SoftMask};
 use super::stroke::{Cap, Join};
@@ -88,6 +89,32 @@ pub struct StrokeStyle {
     pub dash_phase: f32,
 }
 
+/// Reusable Form XObject interpreted once in its own local coordinate space.
+pub struct FormDef {
+    pub list: DisplayList,
+    /// Form `/BBox` in local Form coordinates.
+    pub bbox: BBox,
+    /// True when the Form defines an isolated transparency group (`/Group << /S /Transparency /I true >>`).
+    pub isolated: bool,
+    /// True when interpreting this Form emitted text glyphs (so text extraction can inline it).
+    pub has_text: bool,
+    /// Cached premultiplied RGBA sprites keyed by power-of-2 `(width, height)`.
+    /// Per-size `OnceLock` ensures parallel tiles never redundantly render the same sprite.
+    pub sprites: Mutex<HashMap<(u32, u32), Arc<OnceLock<Arc<Pixmap>>>>>,
+}
+
+impl FormDef {
+    pub fn new(list: DisplayList, bbox: BBox, isolated: bool, has_text: bool) -> FormDef {
+        FormDef {
+            list,
+            bbox,
+            isolated,
+            has_text,
+            sprites: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
 pub enum Item {
     Fill {
         path: PathRef,
@@ -128,6 +155,16 @@ pub enum Item {
         alpha: f32,
         bbox: BBox,
     },
+    /// Instanced Form XObject placed with `matrix` (Form local space -> parent space).
+    Form {
+        form: Arc<FormDef>,
+        matrix: Matrix,
+        bbox: BBox,
+        is_group: bool,
+        alpha: f32,
+        blend: Blend,
+        smask: Option<Arc<SoftMask>>,
+    },
     /// Abre un grupo de transparencia: lo que sigue se pinta en una capa
     /// aparte y al cerrarlo se compone con opacidad, máscara suave y modo
     /// de fusión.
@@ -139,6 +176,13 @@ pub enum Item {
     },
     PopGroup,
     PushClip {
+        path: PathRef,
+        even_odd: bool,
+        bbox: BBox,
+    },
+    /// Intersects an additional clip path directly into the current frame's top clip
+    /// without pushing a new stack frame (no matching `PopClip`).
+    IntersectClip {
         path: PathRef,
         even_odd: bool,
         bbox: BBox,
@@ -232,12 +276,14 @@ impl Grid {
             Item::Fill { bbox, .. }
             | Item::Image { bbox, .. }
             | Item::Shade { bbox, .. }
-            | Item::Tiling { bbox, .. } => Some((*bbox, 0.0)),
+            | Item::Tiling { bbox, .. }
+            | Item::Form { bbox, .. } => Some((*bbox, 0.0)),
             Item::Stroke { bbox, style, .. } => {
                 let hw = style.width * 0.5;
                 Some((bbox.expand(hw), hw))
             }
             Item::PushClip { .. }
+            | Item::IntersectClip { .. }
             | Item::PopClip
             | Item::PushGroup { .. }
             | Item::PopGroup => None,
@@ -434,6 +480,17 @@ impl SpatialIndex {
 
         for (i, item) in items.iter().enumerate() {
             match item {
+                Item::IntersectClip { .. } => {
+                    if let Some(s) = run_start.take() {
+                        if let Some(grid) = Grid::build(items, s, i) {
+                            runs.push(Run {
+                                start: s as u32,
+                                end: i as u32,
+                                grid,
+                            });
+                        }
+                    }
+                }
                 Item::PushClip { .. } | Item::PushGroup { .. } => {
                     if let Some(s) = run_start.take() {
                         if let Some(grid) = Grid::build(items, s, i) {
@@ -578,10 +635,10 @@ impl DisplayList {
         let (mut f, mut s, mut i, mut c) = (0, 0, 0, 0);
         for it in &self.items {
             match it {
-                Item::Fill { .. } | Item::Shade { .. } | Item::Tiling { .. } => f += 1,
+                Item::Fill { .. } | Item::Shade { .. } | Item::Tiling { .. } | Item::Form { .. } => f += 1,
                 Item::Stroke { .. } => s += 1,
                 Item::Image { .. } => i += 1,
-                Item::PushClip { .. } => c += 1,
+                Item::PushClip { .. } | Item::IntersectClip { .. } => c += 1,
                 Item::PopClip | Item::PushGroup { .. } | Item::PopGroup => {}
             }
         }

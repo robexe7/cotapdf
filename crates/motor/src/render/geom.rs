@@ -65,20 +65,31 @@ impl Matrix {
 
     pub fn invert(&self) -> Option<Matrix> {
         let det = self.det();
-        if det.abs() < 1e-12 || !det.is_finite() {
+        if det == 0.0 || !det.is_finite() {
             return None;
         }
         let ia = self.d / det;
         let ib = -self.b / det;
         let ic = -self.c / det;
         let id = self.a / det;
+        let ie = -(self.e * ia + self.f * ic);
+        let if_ = -(self.e * ib + self.f * id);
+        if !(ia.is_finite()
+            && ib.is_finite()
+            && ic.is_finite()
+            && id.is_finite()
+            && ie.is_finite()
+            && if_.is_finite())
+        {
+            return None;
+        }
         Some(Matrix {
             a: ia,
             b: ib,
             c: ic,
             d: id,
-            e: -(self.e * ia + self.f * ic),
-            f: -(self.e * ib + self.f * id),
+            e: ie,
+            f: if_,
         })
     }
 
@@ -420,6 +431,97 @@ pub fn flatten_cubic(p0: Pt, p1: Pt, p2: Pt, p3: Pt, out: &mut Vec<Pt>) {
         ));
     }
     out.push(p3);
+}
+
+/// Streams a filled path directly into `emit(p0, p1)` without allocating an
+/// intermediate polyline buffer, using the cubic Bezier convex-hull property
+/// and vertical winding invariance to replace curves wholly outside `[0..w, 0..h]`
+/// with a single straight chord (mathematically identical raster coverage).
+pub fn stream_fill_edges(
+    segs: impl IntoIterator<Item = Seg>,
+    m: &Matrix,
+    w: f32,
+    h: f32,
+    mut emit: impl FnMut(Pt, Pt),
+) {
+    let mut last = Pt::default();
+    let mut start = Pt::default();
+    let mut open = false;
+    for s in segs {
+        match s {
+            Seg::Move(p) => {
+                if open {
+                    emit(last, start);
+                }
+                let p = m.apply_f32(p);
+                last = p;
+                start = p;
+                open = true;
+            }
+            Seg::Line(p) => {
+                let p = m.apply_f32(p);
+                emit(last, p);
+                last = p;
+                open = true;
+            }
+            Seg::Cubic(c1, c2, p) => {
+                let (c1, c2, p) = (m.apply_f32(c1), m.apply_f32(c2), m.apply_f32(p));
+                // Convex-hull cull: any curve completely outside Y=[0,h] or X=[0,w]
+                // has the exact same rasterization & left-edge winding as its chord.
+                if (last.y <= 0.0 && c1.y <= 0.0 && c2.y <= 0.0 && p.y <= 0.0)
+                    || (last.y >= h && c1.y >= h && c2.y >= h && p.y >= h)
+                    || (last.x >= w && c1.x >= w && c2.x >= w && p.x >= w)
+                    || (last.x <= 0.0 && c1.x <= 0.0 && c2.x <= 0.0 && p.x <= 0.0)
+                {
+                    emit(last, p);
+                } else {
+                    let p0 = last;
+                    let ddx = (p0.x - 2.0 * c1.x + c2.x)
+                        .abs()
+                        .max((c1.x - 2.0 * c2.x + p.x).abs());
+                    let ddy = (p0.y - 2.0 * c1.y + c2.y)
+                        .abs()
+                        .max((c1.y - 2.0 * c2.y + p.y).abs());
+                    let dd2 = ddx * ddx + ddy * ddy;
+                    if !dd2.is_finite() || dd2 <= (FLATTEN_TOLERANCE / 0.75) * (FLATTEN_TOLERANCE / 0.75) {
+                        emit(p0, p);
+                    } else {
+                        let dd = dd2.sqrt();
+                        let n = ((0.75 * dd / FLATTEN_TOLERANCE).sqrt().ceil() as usize).clamp(1, 512);
+                        let step = 1.0 / n as f32;
+                        let mut prev = p0;
+                        for i in 1..n {
+                            let t = i as f32 * step;
+                            let mt = 1.0 - t;
+                            let a = mt * mt * mt;
+                            let b = 3.0 * mt * mt * t;
+                            let c = 3.0 * mt * t * t;
+                            let d = t * t * t;
+                            let pt = Pt::new(
+                                a * p0.x + b * c1.x + c * c2.x + d * p.x,
+                                a * p0.y + b * c1.y + c * c2.y + d * p.y,
+                            );
+                            emit(prev, pt);
+                            prev = pt;
+                        }
+                        emit(prev, p);
+                    }
+                }
+                last = p;
+                open = true;
+            }
+            Seg::Close => {
+                if open {
+                    emit(last, start);
+                    open = false;
+                }
+                last = start;
+            }
+        }
+    }
+    if open {
+        emit(last, start);
+    }
 }
 
 #[cfg(test)]

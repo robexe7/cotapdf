@@ -541,7 +541,7 @@ impl Viewer {
         let p = self.current_page();
         let sizes = self.layout.sizes.clone();
         self.layout = Layout::with_mode(sizes, mode);
-        if !self.layout.is_empty() {
+        if !self.layout.is_empty() && self.fitted && self.w > 1 && self.h > 1 {
             self.fit_page_index(p);
         }
     }
@@ -649,7 +649,11 @@ impl Viewer {
         if self.layout.is_empty() {
             return;
         }
-        if zoom.is_finite() && zoom >= MIN_ZOOM && zoom <= MAX_ZOOM {
+        // Self-heal bogus tiny zoom values saved before viewport initialization.
+        if !zoom.is_finite() || (zoom <= MIN_ZOOM + 1e-6 && y < 0.0) {
+            return;
+        }
+        if zoom >= MIN_ZOOM && zoom <= MAX_ZOOM {
             self.set_zoom_now(zoom);
         }
         let p = page.min(self.layout.len() - 1);
@@ -1890,6 +1894,13 @@ impl Viewer {
     }
 
     /// Forma entre dos puntos de la página.
+    /// Adds a rectangular area highlight (Multiply-blended `/Highlight`) between two
+    /// page points, ideal for scanned / non-OCRed PDFs.
+    pub fn add_area_highlight(&mut self, page: usize, a: Pt, b: Pt, rgb: [f32; 3]) -> motor::Result<()> {
+        let bytes = motor::annot::add_area_highlight(&self.engine.shared.doc, page, a, b, rgb)?;
+        self.apply_bytes(bytes, Scope::Annotations(vec![page]))
+    }
+
     pub fn add_shape(&mut self, page: usize, kind: Shape, a: Pt, b: Pt) -> motor::Result<()> {
         self.add_shape_styled(page, kind, a, b, DRAW_COLOR, 1.5)
     }
@@ -2940,8 +2951,61 @@ impl Viewer {
         }
         self.touched = true;
         let i = i.min(self.layout.len() - 1);
-        self.y = self.layout.rect(i).1 - crate::layout::GAP;
+        self.y = self.layout.row_top(i) - crate::layout::GAP;
         self.center_x_on(i);
+    }
+
+    /// Advances to the next page (or next spread row in Facing/Book layout).
+    pub fn next_page(&mut self) -> bool {
+        if self.layout.is_empty() {
+            return false;
+        }
+        let cur = self.current_page();
+        let next = self.layout.next_row_page(cur);
+        if next == cur {
+            return false;
+        }
+        self.goto_page(next);
+        true
+    }
+
+    /// Moves back to the previous page (or previous spread row in Facing/Book layout).
+    pub fn prev_page(&mut self) -> bool {
+        if self.layout.is_empty() {
+            return false;
+        }
+        let cur = self.current_page();
+        let prev = self.layout.prev_row_page(cur);
+        if prev == cur {
+            return false;
+        }
+        self.goto_page(prev);
+        true
+    }
+
+    /// Returns true if there is another page / spread row after the current one.
+    pub fn has_next_page(&self) -> bool {
+        if self.layout.is_empty() {
+            return false;
+        }
+        let cur = self.current_page();
+        self.layout.next_row_page(cur) != cur
+    }
+
+    /// Returns true when the document is wider than the viewport and can scroll horizontally.
+    pub fn can_scroll_x(&self) -> bool {
+        let vw = self.w as f64 / self.zoom;
+        self.layout.width() > vw + 0.5
+    }
+
+    /// Returns true when the current page row fits vertically inside the viewport (e.g. Fit Page).
+    pub fn page_fits_height(&self) -> bool {
+        if self.layout.is_empty() {
+            return false;
+        }
+        let vh = self.h as f64 / self.zoom;
+        let (_, rh) = self.layout.row_size(self.current_page());
+        rh + 2.0 * crate::layout::GAP <= vh + 1.5
     }
 
     fn clamp(&mut self) {

@@ -71,6 +71,30 @@ impl Canvas<'_> {
         }
     }
 
+    /// Tints a rectangle using Multiply blending so underlying page text remains sharp.
+    pub fn multiply_rect(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
+        let x0 = x0.clamp(0, self.w as i32) as usize;
+        let x1 = x1.clamp(0, self.w as i32) as usize;
+        let y0 = y0.clamp(0, self.h as i32) as usize;
+        let y1 = y1.clamp(0, self.h as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let cr = (c >> 16) & 0xFF;
+        let cg = (c >> 8) & 0xFF;
+        let cb = c & 0xFF;
+        for y in y0..y1 {
+            let row = &mut self.px[y * self.w + x0..y * self.w + x1];
+            for d in row.iter_mut() {
+                let dv = *d;
+                let r = (((dv >> 16) & 0xFF) * cr + 127) / 255;
+                let g = (((dv >> 8) & 0xFF) * cg + 127) / 255;
+                let b = ((dv & 0xFF) * cb + 127) / 255;
+                *d = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
     /// Mezcla una cobertura 0..255 con un color.
     #[inline]
     fn blend(&mut self, x: i32, y: i32, cov: u8, c: u32) {
@@ -883,6 +907,8 @@ pub struct AnnotStyle {
     pub highlight_color: u32,
     /// Continuous freehand highlighter stroke width in PDF points (`4.0..=36.0`, default `14.0`).
     pub highlight_width_pt: f64,
+    /// When true, the Highlight tool drags rectangular Area Highlights (ideal for scanned PDFs).
+    pub highlight_area: bool,
     /// Independent `0xRRGGBB` color for Underline (default Blue `#60A5FA`).
     pub underline_color: u32,
     /// Continuous thickness multiplier (`0.5..=3.0`, default `1.0`) for Underline.
@@ -904,6 +930,7 @@ impl Default for AnnotStyle {
         Self {
             highlight_color: ANNOT_PALETTE[0].hex,
             highlight_width_pt: 14.0,
+            highlight_area: false,
             underline_color: ANNOT_PALETTE[3].hex,
             underline_width_scale: 1.0,
             strikeout_color: ANNOT_PALETTE[5].hex,
@@ -1500,6 +1527,8 @@ pub enum StyleHit {
     WidthDec,
     WidthInc,
     WidthSlider(f32),
+    /// Toggle Highlight mode: `false` = Text / Freehand, `true` = Area rectangle.
+    HighlightArea(bool),
 }
 
 /// Floating contextual pill for choosing per-tool color and continuous value-based thickness.
@@ -1560,7 +1589,10 @@ pub fn draw_style_bar_for(
     mouse: Option<(f64, f64)>,
     scale: f32,
 ) -> StyleBar {
+    use crate::i18n::pick;
     let cover_mode = target == StyleTarget::Cover;
+    let is_highlight = target == StyleTarget::Highlight;
+    let show_width = !cover_mode && !(is_highlight && style.highlight_area);
     let colors: Vec<u32> = if cover_mode {
         COVER_PALETTE.iter().map(|(h, _)| *h).collect()
     } else {
@@ -1570,12 +1602,30 @@ pub fn draw_style_bar_for(
     let is_custom = !colors.contains(&active_hex);
     let pad = (8.0 * scale) as i32;
     let dot_step = (26.0 * scale) as i32;
-    let sep_w = if cover_mode { 0 } else { (14.0 * scale) as i32 };
-    let step_btn = if cover_mode { 0 } else { (24.0 * scale) as i32 };
-    let slider_w = if cover_mode { 0 } else { (92.0 * scale) as i32 };
-    let val_w = if cover_mode { 0 } else { (44.0 * scale) as i32 };
+    let mode_sz = 11.5 * scale;
+    let txt_lbl = pick("Text", "Texto", "Text", "Texte", "Texto", "Testo");
+    let area_lbl = pick("Area", "Área", "Bereich", "Zone", "Área", "Area");
+    let mode_btn_pad = (16.0 * scale) as i32;
+    let txt_w = if is_highlight {
+        (text.width(txt_lbl, mode_sz) as i32 + mode_btn_pad).max((42.0 * scale) as i32)
+    } else {
+        0
+    };
+    let area_w = if is_highlight {
+        (text.width(area_lbl, mode_sz) as i32 + mode_btn_pad).max((42.0 * scale) as i32)
+    } else {
+        0
+    };
+    let mode_gap = if is_highlight { (2.0 * scale) as i32 } else { 0 };
+    let mode_sep = if is_highlight { (12.0 * scale) as i32 } else { 0 };
+    let mode_total = if is_highlight { txt_w + mode_gap + area_w + mode_sep } else { 0 };
+
+    let sep_w = if show_width { (14.0 * scale) as i32 } else { 0 };
+    let step_btn = if show_width { (24.0 * scale) as i32 } else { 0 };
+    let slider_w = if show_width { (92.0 * scale) as i32 } else { 0 };
+    let val_w = if show_width { (44.0 * scale) as i32 } else { 0 };
     let h = (36.0 * scale) as i32;
-    let w = pad * 2 + (colors.len() as i32 + 1) * dot_step + sep_w + step_btn * 2 + slider_w + val_w;
+    let w = pad * 2 + mode_total + (colors.len() as i32 + 1) * dot_step + sep_w + step_btn * 2 + slider_w + val_w;
     let x0 = ((cv.w as i32 - w) / 2).max(8);
     let y0 = (10.0 * scale) as i32;
     let rect = (x0, y0, x0 + w, y0 + h);
@@ -1585,6 +1635,50 @@ pub fn draw_style_bar_for(
     let mut items = Vec::new();
     let mut x = x0 + pad;
     let cy = y0 as f32 + h as f32 * 0.5;
+
+    if is_highlight {
+        let seg_y0 = y0 + (5.0 * scale) as i32;
+        let seg_y1 = y0 + h - (5.0 * scale) as i32;
+        let seg_x1 = x + txt_w + mode_gap + area_w;
+        cv.rrect(x as f32, seg_y0 as f32, seg_x1 as f32, seg_y1 as f32, 7.0 * scale, 0x161920);
+        for (is_area, lbl, bw) in [(false, txt_lbl, txt_w), (true, area_lbl, area_w)] {
+            let r = (x, seg_y0, x + bw, seg_y1);
+            let active = style.highlight_area == is_area;
+            let over = mouse.is_some_and(|(mx, my)| {
+                let (mx, my) = (mx as i32, my as i32);
+                mx >= r.0 && mx < r.2 && my >= r.1 && my < r.3
+            });
+            if active {
+                cv.rrect_framed(
+                    r.0 as f32 + 1.0,
+                    r.1 as f32 + 1.0,
+                    r.2 as f32 - 1.0,
+                    r.3 as f32 - 1.0,
+                    6.0 * scale,
+                    ACTIVE_BG,
+                    ACTIVE_BORDER,
+                );
+            } else if over {
+                cv.rrect(
+                    r.0 as f32 + 1.0,
+                    r.1 as f32 + 1.0,
+                    r.2 as f32 - 1.0,
+                    r.3 as f32 - 1.0,
+                    6.0 * scale,
+                    HOVER,
+                );
+            }
+            let lw = text.width(lbl, mode_sz);
+            let tc = if active { ACTIVE_ICON } else if over { TEXT } else { DIM };
+            text.draw(cv, (r.0 + r.2) as f32 * 0.5 - lw * 0.5, cy + mode_sz * 0.35, lbl, mode_sz, tc);
+            items.push((StyleHit::HighlightArea(is_area), r));
+            x += bw + if !is_area { mode_gap } else { 0 };
+        }
+        let sx = x + mode_sep / 2;
+        cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
+        x += mode_sep;
+    }
+
     for (i, &hex) in colors.iter().enumerate() {
         let r = (x, y0 + (4.0 * scale) as i32, x + dot_step, y0 + h - (4.0 * scale) as i32);
         let over = mouse.is_some_and(|(mx, my)| {
@@ -1629,7 +1723,7 @@ pub fn draw_style_bar_for(
     }
 
     let mut width_track = None;
-    if !cover_mode {
+    if show_width {
         let sx = x + sep_w / 2;
         cv.fill(sx, y0 + (8.0 * scale) as i32, sx + 1, y0 + h - (8.0 * scale) as i32, EDGE);
         x += sep_w;
@@ -3501,6 +3595,19 @@ pub fn draw_welcome_with_recents(
         }
     }
 
+    // Subtle version label at the bottom center of the Welcome screen.
+    let ver = concat!("Cota PDF v", env!("CARGO_PKG_VERSION"));
+    let vsize = 11.0 * scale;
+    let vw = text.width(ver, vsize);
+    text.draw(
+        cv,
+        (cv.w as f32 - vw) * 0.5,
+        (cv.h as f32 - 14.0 * scale).max(y0 + total_h + 22.0 * scale),
+        ver,
+        vsize,
+        0x555C6C,
+    );
+
     WelcomeHits {
         open_btn,
         recents: rec_hits,
@@ -4958,24 +5065,44 @@ pub struct Menu {
     rows: usize,
     col_w: i32,
     pub selected: Option<usize>,
+    footer: Option<String>,
+    footer_h: i32,
 }
 
 impl Menu {
     pub fn layout(text: &Text, items: Vec<String>, anchor: (f64, f64, f64, f64), area: (i32, i32), selected: Option<usize>, scale: f32) -> Menu {
+        Self::layout_with_footer(text, items, None, anchor, area, selected, scale)
+    }
+
+    pub fn layout_with_footer(
+        text: &Text,
+        items: Vec<String>,
+        footer: Option<String>,
+        anchor: (f64, f64, f64, f64),
+        area: (i32, i32),
+        selected: Option<usize>,
+        scale: f32,
+    ) -> Menu {
         let size = 13.0 * scale;
         let item_h = (28.0 * scale) as i32;
         let pad_y = (5.0 * scale) as i32;
         let margin = (6.0 * scale) as i32;
+        let footer_h = if footer.is_some() { (26.0 * scale) as i32 } else { 0 };
+        let footer_w = footer
+            .as_deref()
+            .map(|f| text.width(f, 11.5 * scale) as i32)
+            .unwrap_or(0);
         let col_w = items
             .iter()
             .map(|s| text.width(s, size) as i32)
             .max()
             .unwrap_or(0)
+            .max(footer_w)
             .max((anchor.2 - anchor.0) as i32)
             + (30.0 * scale) as i32;
-        let avail_h = (area.1 - 2 * margin - 2 * pad_y).max(item_h);
+        let avail_h = (area.1 - 2 * margin - 2 * pad_y - footer_h).max(item_h);
         let max_rows_vert = (avail_h / item_h).max(1) as usize;
-        let below_h = (area.1 - margin - (anchor.3 as i32 + margin) - 2 * pad_y).max(0);
+        let below_h = (area.1 - margin - (anchor.3 as i32 + margin) - 2 * pad_y - footer_h).max(0);
         let rows_below = (below_h / item_h) as usize;
 
         let (cols, rows) = if items.len() <= 12 && items.len() <= max_rows_vert {
@@ -4990,7 +5117,7 @@ impl Menu {
 
         let w = (col_w * cols as i32).min((area.0 - 2 * margin).max(col_w));
         let col_w = (w / cols as i32).max(1);
-        let h = item_h * rows as i32 + 2 * pad_y;
+        let h = item_h * rows as i32 + 2 * pad_y + footer_h;
         let x0 = (anchor.0 as i32).clamp(margin, (area.0 - w - margin).max(margin));
         let mut y0 = anchor.3 as i32 + (6.0 * scale) as i32;
         if y0 + h > area.1 - margin {
@@ -5000,8 +5127,9 @@ impl Menu {
             } else {
                 // Neither side fits fully: keep on the side with more space without covering the anchor if possible.
                 let space_below = area.1 - margin - (anchor.3 as i32 + (6.0 * scale) as i32);
-                let space_above = anchor.1 as i32 - margin - (6.0 * scale) as i32;
-                y0 = if space_below >= space_above {
+                let space_above = anchor.1 as i32 - margin - (anchor.3 as i32 - anchor.1 as i32).max(0) - (6.0 * scale) as i32;
+                let _ = space_above;
+                y0 = if space_below >= anchor.1 as i32 - margin - (6.0 * scale) as i32 {
                     (area.1 - margin - h).max(margin)
                 } else {
                     margin
@@ -5017,12 +5145,15 @@ impl Menu {
             rows,
             col_w,
             selected,
+            footer,
+            footer_h,
         }
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Option<usize> {
         let (x, y) = (x as i32, y as i32);
-        if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 + self.pad_y || y >= self.rect.3 - self.pad_y {
+        let items_bottom = self.rect.3 - self.pad_y - self.footer_h;
+        if x < self.rect.0 || x >= self.rect.2 || y < self.rect.1 + self.pad_y || y >= items_bottom {
             return None;
         }
         let col = ((x - self.rect.0) / self.col_w.max(1)) as usize;
@@ -5045,10 +5176,11 @@ impl Menu {
         let hover = mouse.and_then(|(x, y)| self.hit(x, y));
         let size = 12.5 * scale;
         let inset = 5.0 * scale;
+        let items_bottom = y1 - self.pad_y - self.footer_h;
         if self.cols > 1 {
             for c in 1..self.cols {
                 let dx = x0 + c as i32 * self.col_w;
-                cv.fill(dx, y0 + self.pad_y, dx + 1, y1 - self.pad_y, 0x2E3340);
+                cv.fill(dx, y0 + self.pad_y, dx + 1, items_bottom, 0x2E3340);
             }
         }
         let max_vis = self.cols * self.rows;
@@ -5079,6 +5211,19 @@ impl Menu {
             }
             let tc = if hover == Some(i) { 0xFFFFFF } else { TEXT };
             text.draw(cv, cx0 as f32 + 15.0 * scale, iy as f32 + self.item_h as f32 / 2.0 + size * 0.36, item, size, tc);
+        }
+        if let Some(footer) = &self.footer {
+            let fy = items_bottom + (2.0 * scale) as i32;
+            cv.fill(x0 + (10.0 * scale) as i32, fy, x1 - (10.0 * scale) as i32, fy + 1, 0x2E3340);
+            let fsz = 11.2 * scale;
+            text.draw(
+                cv,
+                x0 as f32 + 15.0 * scale,
+                fy as f32 + (self.footer_h as f32) * 0.55 + fsz * 0.32,
+                footer,
+                fsz,
+                DIM,
+            );
         }
     }
 }

@@ -161,6 +161,43 @@ impl Layout {
         self.row_sizes.get(i).copied().unwrap_or((1.0, 1.0))
     }
 
+    /// Top Y coordinate of the row containing page `i`.
+    pub fn row_top(&self, i: usize) -> f64 {
+        self.row_tops.get(i).copied().unwrap_or(GAP)
+    }
+
+    /// First page index of the row strictly after the row containing page `i`
+    /// (returns the first page of the last row if already at the end).
+    pub fn next_row_page(&self, i: usize) -> usize {
+        if self.row_tops.is_empty() {
+            return 0;
+        }
+        let cur = i.min(self.row_tops.len() - 1);
+        let cur_top = self.row_tops[cur];
+        for j in (cur + 1)..self.row_tops.len() {
+            if self.row_tops[j] > cur_top + 1e-6 {
+                return j;
+            }
+        }
+        self.page_at(cur_top + 0.5)
+    }
+
+    /// First page index of the row strictly before the row containing page `i`
+    /// (returns `0` if already on the first row).
+    pub fn prev_row_page(&self, i: usize) -> usize {
+        if self.row_tops.is_empty() {
+            return 0;
+        }
+        let cur = i.min(self.row_tops.len() - 1);
+        let cur_top = self.row_tops[cur];
+        for j in (0..cur).rev() {
+            if self.row_tops[j] + 1e-6 < cur_top {
+                return self.page_at(self.row_tops[j] + 0.5);
+            }
+        }
+        0
+    }
+
     /// Total document width including outer margins.
     pub fn width(&self) -> f64 {
         self.max_w + 2.0 * GAP
@@ -257,5 +294,21 @@ mod tests {
         assert_eq!(b.visible_pages(0.0, 100.0), 0..=0);
         assert_eq!(b.rect(1).1, b.rect(2).1);
         assert!(b.rect(3).1 > b.rect(2).1);
+
+        // Row navigation across Facing and Book spreads.
+        assert_eq!(f.next_row_page(0), 2);
+        assert_eq!(f.next_row_page(1), 2);
+        assert_eq!(f.next_row_page(2), 2);
+        assert_eq!(f.prev_row_page(2), 0);
+        assert_eq!(f.prev_row_page(3), 0);
+        assert_eq!(f.prev_row_page(0), 0);
+
+        assert_eq!(b.next_row_page(0), 1);
+        assert_eq!(b.next_row_page(1), 3);
+        assert_eq!(b.next_row_page(2), 3);
+        assert_eq!(b.next_row_page(3), 3);
+        assert_eq!(b.prev_row_page(3), 1);
+        assert_eq!(b.prev_row_page(1), 0);
+        assert_eq!(b.prev_row_page(2), 0);
     }
 }
