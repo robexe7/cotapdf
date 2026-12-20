@@ -36,3 +36,22 @@ Description: Fast PDF reader, editor, and CAD measurement tool in pure Rust
  Cota PDF is a lightweight PDF viewer, editor, annotation, form-filling,
  and precision CAD measurement application written from scratch in Rust.
 
+Package: cotapdf
+Version: 0.1.9
+Architecture: amd64
+Maintainer: Robexe <254796564+robexe7@users.noreply.github.com>
+Installed-Size: 9792
+Depends: libc6 (>= 2.34), libx11-6, libxcb1, libxkbcommon0, libxkbcommon-x11-0
+Recommends: libwayland-client0, fonts-dejavu-core | fonts-liberation, xdg-desktop-portal
+Filename: pool/main/cotapdf_0.1.9_amd64.deb
+Size: 3600094
+MD5sum: fbb15a66ceb7e0373ae601e9afc668a6
+SHA1: 36eee5c059edba3336e9662cf3728296e0275805
+SHA256: f2c96671ffb210b4b009490336924a022fa8c113e775b2cbe54156098fdccb52
+Section: graphics
+Priority: optional
+Homepage: https://github.com/robexe7/cotapdf
+Description: Fast PDF reader, editor, and CAD measurement tool in pure Rust
+ Cota PDF is a lightweight PDF viewer, editor, annotation, form-filling,
+ and precision CAD measurement application written from scratch in Rust.
+
