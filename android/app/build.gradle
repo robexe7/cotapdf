@@ -51,3 +51,8 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 }
+
+dependencies {
+    // OCR local (sin conexión) para la página actual del PDF.
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
+}

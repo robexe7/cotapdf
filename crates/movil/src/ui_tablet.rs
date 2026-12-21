@@ -3,23 +3,52 @@
 
 use visor_core::ui::Canvas;
 
-// Paleta moderna y limpia (chrome oscuro neutro con acentos claros).
-pub const CANVAS_BG: u32 = 0x26282E;
-pub const TOP_BAR_BG: u32 = 0x1C1D22;
-pub const TOOL_BAR_BG: u32 = 0x23252C;
-pub const SIDEBAR_BG: u32 = 0x1E2026;
-pub const POPOVER_BG: u32 = 0x25272F;
-pub const CARD_BG: u32 = 0x2B2E37;
-pub const SURFACE_ALT: u32 = 0x31343F;
-pub const BORDER: u32 = 0x373A46;
-pub const DIVIDER: u32 = 0x2F323C;
-pub const TEXT_PRIMARY: u32 = 0xF3F4F6;
-pub const TEXT_SECONDARY: u32 = 0x9CA3AF;
-pub const TEXT_DISABLED: u32 = 0x5A5E6B;
-pub const ACCENT: u32 = 0x3B82F6;
-pub const ACCENT_SOFT: u32 = 0x243B63;
-pub const DANGER: u32 = 0xE04F44;
-pub const ORANGE: u32 = 0xFF9A32;
+// Paleta profesional «60/30/10»: 60% fondo neutro oscuro (CANVAS/TOP_BAR/TOOLBAR/
+// SIDEBAR, todos de la misma familia casi-negra para que no compitan entre sí),
+// 30% superficies que flotan encima (CARD/POPOVER/SURFACE_ALT()/bordes, un peldaño
+// más claras) y 10% acento (ACCENT, reservado para la acción principal y estados
+// activos — el resto de la interfaz es deliberadamente neutra para que resalte).
+#[allow(non_snake_case)]
+pub fn CANVAS_BG() -> u32 { if is_light_theme() { 0xF4F5F7 } else { 0x121317 } }
+#[allow(non_snake_case)]
+pub fn TOP_BAR_BG() -> u32 { if is_light_theme() { 0xFFFFFF } else { 0x101114 } }
+#[allow(non_snake_case)]
+pub fn TOOL_BAR_BG() -> u32 { if is_light_theme() { 0xFFFFFF } else { 0x16181D } }
+#[allow(non_snake_case)]
+pub fn SIDEBAR_BG() -> u32 { if is_light_theme() { 0xFFFFFF } else { 0x16181D } }
+#[allow(non_snake_case)]
+pub fn POPOVER_BG() -> u32 { if is_light_theme() { 0xFFFFFF } else { 0x1E2027 } }
+#[allow(non_snake_case)]
+pub fn CARD_BG() -> u32 { if is_light_theme() { 0xFFFFFF } else { 0x1B1D23 } }
+#[allow(non_snake_case)]
+pub fn SURFACE_ALT() -> u32 { if is_light_theme() { 0xEDEEF1 } else { 0x262933 } }
+#[allow(non_snake_case)]
+pub fn BORDER() -> u32 { if is_light_theme() { 0xDDDFE3 } else { 0x2E323C } }
+#[allow(non_snake_case)]
+pub fn DIVIDER() -> u32 { if is_light_theme() { 0xE7E8EB } else { 0x23252C } }
+#[allow(non_snake_case)]
+pub fn TEXT_PRIMARY() -> u32 { if is_light_theme() { 0x16181D } else { 0xF5F6F8 } }
+#[allow(non_snake_case)]
+pub fn TEXT_SECONDARY() -> u32 { if is_light_theme() { 0x5B6472 } else { 0x9BA1AE } }
+#[allow(non_snake_case)]
+pub fn TEXT_DISABLED() -> u32 { if is_light_theme() { 0xA8ADB6 } else { 0x565B66 } }
+pub const ACCENT: u32 = 0x8A05BE;
+pub const ACCENT_SOFT: u32 = 0x2E1240;
+pub const DANGER: u32 = 0xE5484D;
+pub const ORANGE: u32 = 0xF5A524;
+
+static LIGHT_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Activa/desactiva el tema claro (afecta a todos los colores de superficie/texto;
+/// los de acento, peligro y aviso se mantienen iguales en ambos temas).
+pub fn set_light_theme(on: bool) {
+    LIGHT_THEME.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Si el tema claro está activo.
+pub fn is_light_theme() -> bool {
+    LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Mezcla un píxel (x, y) con color `c` (0RGB) y opacidad `alpha` (0..=255).
 #[inline(always)]
@@ -300,6 +329,15 @@ pub fn icon_sidebar(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     draw_line(cv, x + 2.4 * s, y + 10.4 * s, sx - 2.0 * s, y + 10.4 * s, (1.4 * s).max(1.0), c, 210);
 }
 
+/// Icono de menú hamburguesa (tres líneas horizontales).
+pub fn icon_menu(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let w = 17.0 * s;
+    let t = (2.0 * s).max(1.4);
+    draw_line(cv, cx - w * 0.5, cy - 5.2 * s, cx + w * 0.5, cy - 5.2 * s, t, c, 255);
+    draw_line(cv, cx - w * 0.5, cy, cx + w * 0.5, cy, t, c, 255);
+    draw_line(cv, cx - w * 0.5, cy + 5.2 * s, cx + w * 0.5, cy + 5.2 * s, t, c, 255);
+}
+
 /// Icono de bolígrafo diagonal limpio.
 pub fn icon_pen(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, tip: u32) {
     // Cuerpo inclinado.
@@ -308,7 +346,7 @@ pub fn icon_pen(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, tip: u32) {
     draw_line(cv, cx - 7.8 * s, cy + 7.8 * s, cx - 4.0 * s, cy + 4.0 * s, 2.2 * s, tip, 255);
     fill_circle(cv, cx - 7.8 * s, cy + 7.8 * s, 1.3 * s, tip, 255);
     // Detalle superior.
-    draw_line(cv, cx + 2.5 * s, cy - 5.0 * s, cx + 5.0 * s, cy - 2.5 * s, 1.4 * s, TOOL_BAR_BG, 220);
+    draw_line(cv, cx + 2.5 * s, cy - 5.0 * s, cx + 5.0 * s, cy - 2.5 * s, 1.4 * s, TOOL_BAR_BG(), 220);
 }
 
 /// Icono de subrayador biselado con punta de color.
@@ -406,7 +444,7 @@ pub fn draw_dashed_rect(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, width: 
 /// Icono de borrador inclinado.
 pub fn icon_eraser(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     // Línea de borrado.
-    draw_line(cv, cx - 6.5 * s, cy + 7.5 * s, cx + 7.0 * s, cy + 7.5 * s, (1.6 * s).max(1.2), TEXT_SECONDARY, 200);
+    draw_line(cv, cx - 6.5 * s, cy + 7.5 * s, cx + 7.0 * s, cy + 7.5 * s, (1.6 * s).max(1.2), TEXT_SECONDARY(), 200);
     // Mitad trasera.
     draw_line(cv, cx + 0.5 * s, cy - 0.5 * s, cx + 4.8 * s, cy - 4.8 * s, 7.6 * s, c, 255);
     // Punta rosada/clara de goma.
@@ -471,6 +509,36 @@ pub fn icon_cover(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, fill_col: u
     stroke_rrect(cv, x0, y0, w, h, 2.2 * s, (1.6 * s).max(1.2), c, 255);
 }
 
+/// Icono de la herramienta de formas vacías: cambia según `kind` (Rect,
+/// Ellipse, Line, Arrow) para que el usuario vea qué va a dibujar antes de
+/// arrastrar; tocar de nuevo el botón ya activo cicla entre las cuatro.
+pub fn icon_shape(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32, kind: visor_core::motor::annot::Shape) {
+    use visor_core::motor::annot::Shape;
+    let t = (1.7 * s).max(1.2);
+    match kind {
+        Shape::Rect => {
+            stroke_rrect(cv, cx - 7.0 * s, cy - 5.5 * s, 14.0 * s, 11.0 * s, 1.6 * s, t, c, 255);
+        }
+        Shape::Ellipse => {
+            let segs = 28usize;
+            let (rx, ry) = (7.0 * s, 5.5 * s);
+            for i in 0..segs {
+                let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                draw_line(cv, cx + rx * a0.cos(), cy + ry * a0.sin(), cx + rx * a1.cos(), cy + ry * a1.sin(), t, c, 255);
+            }
+        }
+        Shape::Line => {
+            draw_line(cv, cx - 7.2 * s, cy + 5.2 * s, cx + 7.2 * s, cy - 5.2 * s, t, c, 255);
+        }
+        Shape::Arrow => {
+            draw_line(cv, cx - 7.2 * s, cy + 5.2 * s, cx + 6.4 * s, cy - 5.0 * s, t, c, 255);
+            draw_line(cv, cx + 6.4 * s, cy - 5.0 * s, cx + 1.6 * s, cy - 5.4 * s, t, c, 255);
+            draw_line(cv, cx + 6.4 * s, cy - 5.0 * s, cx + 4.4 * s, cy - 0.6 * s, t, c, 255);
+        }
+    }
+}
+
 /// Horizontal page swipe mode icon (page outline with left-right swipe arrows).
 pub fn icon_swipe_horiz(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let t = (1.6 * s).max(1.2);
@@ -517,7 +585,7 @@ pub fn icon_duplicate_page(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     // Hoja delantera (esquina inferior derecha).
     let fx = cx - w * 0.5 + 2.0 * s;
     let fy = cy - h * 0.5 + 2.0 * s;
-    fill_rrect(cv, fx, fy, w, h, 2.2 * s, POPOVER_BG, 240);
+    fill_rrect(cv, fx, fy, w, h, 2.2 * s, POPOVER_BG(), 240);
     stroke_rrect(cv, fx, fy, w, h, 2.2 * s, t, c, 255);
 }
 
@@ -629,6 +697,111 @@ pub fn icon_close(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
     let d = 5.0 * s;
     draw_line(cv, cx - d, cy - d, cx + d, cy + d, t, c, 255);
     draw_line(cv, cx + d, cy - d, cx - d, cy + d, t, c, 255);
+}
+
+/// Icono de carimbo/sello: óvalo con una línea de texto dentro.
+pub fn icon_stamp(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.5 * s).max(1.1);
+    stroke_rrect(cv, cx - 9.0 * s, cy - 7.0 * s, 18.0 * s, 14.0 * s, 6.0 * s, t, c, 255);
+    draw_line(cv, cx - 5.0 * s, cy, cx + 5.0 * s, cy, t, c, 255);
+    draw_line(cv, cx - 9.0 * s, cy + 9.0 * s, cx + 9.0 * s, cy + 9.0 * s, t, c, 255);
+}
+
+/// Icono de marcador de página (bandera/etiqueta); `filled` si la página
+/// actual ya tiene marcador manual.
+pub fn icon_bookmark(cv: &mut Canvas, cx: f32, cy: f32, s: f32, filled: bool, c: u32) {
+    let w = 7.0 * s;
+    let top = cy - 9.0 * s;
+    let bot = cy + 9.0 * s;
+    let pts = [(cx - w, top), (cx + w, top), (cx + w, bot), (cx, bot - 5.0 * s), (cx - w, bot)];
+    if filled {
+        for i in 1..pts.len() - 1 {
+            fill_triangle(cv, pts[0].0, pts[0].1, pts[i].0, pts[i].1, pts[i + 1].0, pts[i + 1].1, c, 255);
+        }
+    }
+    let t = (1.6 * s).max(1.2);
+    for i in 0..pts.len() {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % pts.len()];
+        draw_line(cv, x0, y0, x1, y1, t, c, 255);
+    }
+}
+
+/// Icono de firma: garabato en zigzag con una raya debajo.
+pub fn icon_signature(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (1.6 * s).max(1.2);
+    let w = 9.0 * s;
+    let pts = [
+        (cx - w, cy + 2.0 * s),
+        (cx - w * 0.5, cy - 4.0 * s),
+        (cx - w * 0.1, cy + 3.0 * s),
+        (cx + w * 0.4, cy - 5.0 * s),
+        (cx + w * 0.75, cy),
+        (cx + w, cy - 2.0 * s),
+    ];
+    for pair in pts.windows(2) {
+        draw_line(cv, pair[0].0, pair[0].1, pair[1].0, pair[1].1, t, c, 255);
+    }
+    draw_line(cv, cx - w, cy + 7.0 * s, cx + w, cy + 7.0 * s, t, c, 255);
+}
+
+/// Icono `+` (botón flotante de añadir).
+pub fn icon_plus(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: u32) {
+    let t = (2.2 * s).max(1.6);
+    let d = 7.0 * s;
+    draw_line(cv, cx - d, cy, cx + d, cy, t, c, 255);
+    draw_line(cv, cx, cy - d, cx, cy + d, t, c, 255);
+}
+
+/// Icono de estrella (favorito). Contorno de 5 puntas; si `filled` también
+/// rellena el interior con triángulos desde el centro (aproximación simple,
+/// suficiente para un icono pequeño).
+pub fn icon_star(cv: &mut Canvas, cx: f32, cy: f32, s: f32, filled: bool, c: u32) {
+    let r_out = 9.0 * s;
+    let r_in = 3.6 * s;
+    let mut pts = [(0.0f32, 0.0f32); 10];
+    for (i, p) in pts.iter_mut().enumerate() {
+        let r = if i % 2 == 0 { r_out } else { r_in };
+        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        *p = (cx + r * ang.cos(), cy + r * ang.sin());
+    }
+    if filled {
+        // Relleno simple: triángulos desde el centro hacia cada arista.
+        for i in 0..10 {
+            let (x0, y0) = pts[i];
+            let (x1, y1) = pts[(i + 1) % 10];
+            fill_triangle(cv, cx, cy, x0, y0, x1, y1, c, 255);
+        }
+    }
+    let t = (1.4 * s).max(1.0);
+    for i in 0..10 {
+        let (x0, y0) = pts[i];
+        let (x1, y1) = pts[(i + 1) % 10];
+        draw_line(cv, x0, y0, x1, y1, t, c, 255);
+    }
+}
+
+/// Relleno sólido de un triángulo (sin antialiasing: suficiente para iconos
+/// pequeños como el relleno de la estrella de favorito).
+fn fill_triangle(cv: &mut Canvas, x0: f32, y0: f32, x1: f32, y1: f32, x2: f32, y2: f32, c: u32, alpha: u8) {
+    let min_x = x0.min(x1).min(x2).floor().max(0.0) as i32;
+    let max_x = x0.max(x1).max(x2).ceil().min(cv.w as f32) as i32;
+    let min_y = y0.min(y1).min(y2).floor().max(0.0) as i32;
+    let max_y = y0.max(y1).max(y2).ceil().min(cv.h as f32) as i32;
+    let sign = |ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| (ax - cx) * (by - cy) - (bx - cx) * (ay - cy);
+    for py in min_y..max_y {
+        for px in min_x..max_x {
+            let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+            let d1 = sign(fx, fy, x0, y0, x1, y1);
+            let d2 = sign(fx, fy, x1, y1, x2, y2);
+            let d3 = sign(fx, fy, x2, y2, x0, y0);
+            let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+            let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+            if !(has_neg && has_pos) {
+                blend_px(cv, px, py, c, alpha);
+            }
+        }
+    }
 }
 
 /// Crisp outline floppy-save icon for saving back to the original PDF file.

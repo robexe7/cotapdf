@@ -6,11 +6,15 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -22,11 +26,20 @@ import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 
+import com.google.mlkit.vision.common.InputImage;
+import com.google.mlkit.vision.text.Text;
+import com.google.mlkit.vision.text.TextRecognition;
+import com.google.mlkit.vision.text.TextRecognizer;
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -43,14 +56,22 @@ import java.util.Map;
  */
 public class MainActivity extends NativeActivity {
     private static final int IMPORTAR = 1;
+    private static final int IMPORTAR_PASTA = 2;
 
     private String opened;
     private String error;
     private int busy;
+    private volatile int importTotal;
+    private volatile int importDone;
     private String textEvent;
     private String searchEvent;
     private String folderEvent;
+    private String passwordEvent;
+    private String pinEvent;
+    private volatile String ocrEvent;
+    private TextRecognizer ocrRecognizer;
     private File importDir;
+    private File importDirPasta;
     private volatile int topInsetPx;
     private volatile int bottomInsetPx;
 
@@ -69,6 +90,49 @@ public class MainActivity extends NativeActivity {
             content.requestApplyInsets();
         }
         handle(getIntent());
+        maybeAskAllFilesAccess();
+    }
+
+    /**
+     * Pregunta una sola vez (nunca más, salvo que el usuario borre datos de la app) si
+     * quiere conceder «Acceso a todos los archivos». Con ella, importar deja de copiar
+     * el PDF/EPUB a la biblioteca interna: se enlaza directo al archivo original (se lee
+     * y se guarda ahí mismo, sin duplicar espacio). Sin ella, todo sigue igual que antes.
+     */
+    private void maybeAskAllFilesAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()) {
+            return;
+        }
+        SharedPreferences prefs = sourcePrefs();
+        if (prefs.getBoolean("asked_all_files_access", false)) {
+            return;
+        }
+        prefs.edit().putBoolean("asked_all_files_access", true).apply();
+        try {
+            new AlertDialog.Builder(this)
+                .setTitle("Importar sem duplicar")
+                .setMessage(
+                    "O Cota PDF pode abrir e salvar seus PDF/EPUB direto na pasta original, "
+                        + "em vez de copiá-los pra dentro do app (o que hoje ocupa o dobro de espaço). "
+                        + "Isso exige a permissão «Acesso a todos os arquivos».\n\n"
+                        + "Pode conceder agora ou continuar como está (continua copiando)."
+                )
+                .setPositiveButton("Abrir configurações", (d, w) -> {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+                        i.setData(Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Exception e) {
+                        try {
+                            startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                })
+                .setNegativeButton("Agora não", null)
+                .show();
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
@@ -141,6 +205,18 @@ public class MainActivity extends NativeActivity {
     /** Alto de la barra de navegación inferior en píxeles físicos. */
     public int bottomInset() {
         return bottomInsetPx;
+    }
+
+    /**
+     * Densidad real de pantalla (px físicos por dp), según {@code DisplayMetrics}.
+     * Se usa como fuente de verdad desde el lado nativo (NDK) porque
+     * {@code AConfiguration_getDensity()} puede devolver un valor incorrecto
+     * o ausente en algunos fabricantes (visto en MIUI/HyperOS), lo que
+     * desajusta toda la interfaz dibujada a mano (textos e iconos quedan
+     * superpuestos porque la escala no coincide con los píxeles reales).
+     */
+    public float displayDensity() {
+        return getResources().getDisplayMetrics().density;
     }
 
     /** Abre un cuadro nativo con el teclado de la tablet para crear o editar una caja de texto. */
@@ -399,6 +475,208 @@ public class MainActivity extends NativeActivity {
         return e;
     }
 
+    /** Abre un cuadro nativo con teclado para pedir la contraseña de un PDF protegido. */
+    public void pedirContrasena() {
+        synchronized (this) {
+            passwordEvent = null;
+        }
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder b = new AlertDialog.Builder(
+                    this,
+                    android.R.style.Theme_Material_Dialog_Alert
+                );
+                float d = getResources().getDisplayMetrics().density;
+                int padH = (int) (20 * d);
+                int padV = (int) (12 * d);
+
+                LinearLayout box = new LinearLayout(b.getContext());
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(padH, padV, padH, padV / 2);
+
+                EditText edit = new EditText(b.getContext());
+                edit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                edit.setSingleLine(true);
+                edit.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                edit.setHint("Contraseña del PDF…");
+                box.addView(edit);
+
+                b.setTitle("PDF protegido");
+                b.setView(box);
+                b.setPositiveButton("Abrir", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        passwordEvent = "P" + edit.getText().toString();
+                    }
+                });
+                b.setNegativeButton("Cancelar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        passwordEvent = "C";
+                    }
+                });
+                AlertDialog dlg = b.create();
+                edit.setOnEditorActionListener((v, actionId, ev) -> {
+                    if (actionId == EditorInfo.IME_ACTION_DONE
+                        || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                        synchronized (MainActivity.this) {
+                            passwordEvent = "P" + edit.getText().toString();
+                        }
+                        dlg.dismiss();
+                        return true;
+                    }
+                    return false;
+                });
+                dlg.setOnCancelListener(d2 -> {
+                    synchronized (MainActivity.this) {
+                        if (passwordEvent == null) {
+                            passwordEvent = "C";
+                        }
+                    }
+                });
+                if (dlg.getWindow() != null) {
+                    dlg.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    );
+                }
+                dlg.show();
+                edit.requestFocus();
+            } catch (Exception e) {
+                synchronized (MainActivity.this) {
+                    passwordEvent = "C";
+                }
+                setError("No se pudo abrir el diálogo de contraseña: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Resultado del cuadro de contraseña: null (pendiente), "C" (cancelado), "P..." (contraseña). */
+    public synchronized String takePasswordEvent() {
+        String e = passwordEvent;
+        passwordEvent = null;
+        return e;
+    }
+
+    /** Abre un cuadro nativo con teclado numérico para pedir/crear el PIN de la app. */
+    public void pedirPin(final String titulo) {
+        synchronized (this) {
+            pinEvent = null;
+        }
+        runOnUiThread(() -> {
+            try {
+                AlertDialog.Builder b = new AlertDialog.Builder(
+                    this,
+                    android.R.style.Theme_Material_Dialog_Alert
+                );
+                float d = getResources().getDisplayMetrics().density;
+                int padH = (int) (20 * d);
+                int padV = (int) (12 * d);
+
+                LinearLayout box = new LinearLayout(b.getContext());
+                box.setOrientation(LinearLayout.VERTICAL);
+                box.setPadding(padH, padV, padH, padV / 2);
+
+                EditText edit = new EditText(b.getContext());
+                edit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+                edit.setSingleLine(true);
+                edit.setImeOptions(EditorInfo.IME_ACTION_DONE);
+                edit.setHint("PIN (4-8 dígitos)…");
+                box.addView(edit);
+
+                b.setTitle(titulo);
+                b.setView(box);
+                b.setPositiveButton("Aceptar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        pinEvent = "P" + edit.getText().toString();
+                    }
+                });
+                b.setNegativeButton("Cancelar", (dlg, which) -> {
+                    synchronized (MainActivity.this) {
+                        pinEvent = "C";
+                    }
+                });
+                AlertDialog dlg = b.create();
+                edit.setOnEditorActionListener((v, actionId, ev) -> {
+                    if (actionId == EditorInfo.IME_ACTION_DONE
+                        || (ev != null && ev.getKeyCode() == KeyEvent.KEYCODE_ENTER && ev.getAction() == KeyEvent.ACTION_DOWN)) {
+                        synchronized (MainActivity.this) {
+                            pinEvent = "P" + edit.getText().toString();
+                        }
+                        dlg.dismiss();
+                        return true;
+                    }
+                    return false;
+                });
+                dlg.setOnCancelListener(d2 -> {
+                    synchronized (MainActivity.this) {
+                        if (pinEvent == null) {
+                            pinEvent = "C";
+                        }
+                    }
+                });
+                if (dlg.getWindow() != null) {
+                    dlg.getWindow().setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                    );
+                }
+                dlg.show();
+                edit.requestFocus();
+            } catch (Exception e) {
+                synchronized (MainActivity.this) {
+                    pinEvent = "C";
+                }
+                setError("No se pudo abrir el diálogo de PIN: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Resultado del cuadro de PIN: null (pendiente), "C" (cancelado), "P..." (PIN). */
+    public synchronized String takePinEvent() {
+        String e = pinEvent;
+        pinEvent = null;
+        return e;
+    }
+
+    /**
+     * Reconoce el texto de una página (RGBA de w×h) con ML Kit (en el dispositivo,
+     * sin conexión tras la primera vez que se descarga el modelo). El resultado llega
+     * por takeOcrEvent(): "T..." con el texto, o "E..." con el mensaje de error.
+     */
+    public void reconocerTexto(byte[] rgba, int w, int h) {
+        synchronized (this) {
+            ocrEvent = null;
+        }
+        try {
+            if (ocrRecognizer == null) {
+                ocrRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS);
+            }
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(rgba));
+            InputImage image = InputImage.fromBitmap(bmp, 0);
+            ocrRecognizer
+                .process(image)
+                .addOnSuccessListener((Text result) -> {
+                    synchronized (MainActivity.this) {
+                        ocrEvent = "T" + result.getText();
+                    }
+                })
+                .addOnFailureListener((Exception e) -> {
+                    synchronized (MainActivity.this) {
+                        ocrEvent = "E" + e.getMessage();
+                    }
+                });
+        } catch (Exception e) {
+            synchronized (this) {
+                ocrEvent = "E" + e.getMessage();
+            }
+        }
+    }
+
+    /** Resultado del OCR: null (pendiente), "T..." (texto reconocido), "E..." (error). */
+    public synchronized String takeOcrEvent() {
+        String e = ocrEvent;
+        ocrEvent = null;
+        return e;
+    }
+
     /** Comparte o exporta un PDF de la biblioteca (raíz o subcarpeta) hacia otras apps. */
     public void compartir(final String ruta) {
         runOnUiThread(() -> {
@@ -494,6 +772,7 @@ public class MainActivity extends NativeActivity {
             );
             try {
                 startActivityForResult(i, IMPORTAR);
+                overridePendingTransition(0, 0);
             } catch (Exception e) {
                 setError("No hay selector de archivos: " + e.getMessage());
             }
@@ -505,9 +784,160 @@ public class MainActivity extends NativeActivity {
         importarEn(null);
     }
 
+    /** Abre el selector de carpetas del sistema guardando en la carpeta `ruta` (o la raíz si es null). */
+    public void importarPastaEn(final String ruta) {
+        File dest = library();
+        if (ruta != null && !ruta.isEmpty()) {
+            try {
+                File cand = new File(ruta);
+                String libCanon = dest.getCanonicalPath();
+                String candCanon = cand.getCanonicalPath();
+                if (cand.isDirectory() && (candCanon.equals(libCanon) || candCanon.startsWith(libCanon + File.separator))) {
+                    dest = cand;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        synchronized (this) {
+            importDirPasta = dest;
+        }
+        runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            i.addFlags(
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            );
+            try {
+                startActivityForResult(i, IMPORTAR_PASTA);
+                overridePendingTransition(0, 0);
+            } catch (Exception e) {
+                setError("No hay selector de carpetas: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Recoge todos los .pdf y .epub (recursivo) bajo el árbol de documentos `tree` y los
+     * copia a `targetDir`, recreando ahí las mismas subcarpetas en las que estaban. */
+    private void copyTreeAsync(final Uri tree, final File targetDir) {
+        synchronized (this) {
+            busy++;
+        }
+        new Thread(() -> {
+            String last = null;
+            try {
+                try {
+                    getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {
+                }
+                List<android.util.Pair<String, Uri>> found = new ArrayList<>();
+                String rootDocId = DocumentsContract.getTreeDocumentId(tree);
+                collectPdfs(tree, rootDocId, "", found);
+                if (found.isEmpty()) {
+                    setError("No se encontró ningún PDF o EPUB en esa carpeta");
+                } else {
+                    synchronized (this) {
+                        importTotal = found.size();
+                        importDone = 0;
+                    }
+                    final File dir = (targetDir != null && targetDir.isDirectory()) ? targetDir : library();
+                    String libCanon = library().getCanonicalPath();
+                    for (android.util.Pair<String, Uri> entry : found) {
+                        try {
+                            File sub = dir;
+                            if (!entry.first.isEmpty()) {
+                                sub = new File(dir, entry.first);
+                                // No salir de la biblioteca ni seguir enlaces raros al recrear subcarpetas.
+                                if (!sub.getCanonicalPath().startsWith(libCanon + File.separator)) {
+                                    sub = dir;
+                                }
+                                sub.mkdirs();
+                            }
+                            last = copy(entry.second, sub, false);
+                        } catch (Exception e) {
+                            setError("No se pudo importar: " + e.getMessage());
+                        }
+                        synchronized (this) {
+                            importDone++;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                setError("No se pudo leer la carpeta: " + e.getMessage());
+            }
+            // Una carpeta puede tener muchos PDF: nunca se abre automáticamente,
+            // todos quedan listados en la biblioteca.
+            finished(last, false);
+        }).start();
+    }
+
+    /** Nombre de carpeta seguro para crear en el sistema de archivos local. */
+    private String sanitizeFolderName(String name) {
+        if (name == null) {
+            return "Carpeta";
+        }
+        String s = name.replaceAll("[/\\\\]+", "_").trim();
+        while (s.startsWith(".")) {
+            s = s.substring(1);
+        }
+        if (s.isEmpty()) {
+            s = "Carpeta";
+        }
+        return s;
+    }
+
+    /** Recorre recursivamente `docId` (dentro del árbol `tree`) buscando archivos PDF o
+     * EPUB, guardando junto a cada uno la ruta relativa (subcarpetas) en la que estaba. */
+    private void collectPdfs(Uri tree, String docId, String relPath, List<android.util.Pair<String, Uri>> out) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        try (Cursor c = getContentResolver().query(
+            children,
+            new String[] {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+            },
+            null, null, null
+        )) {
+            if (c == null) {
+                return;
+            }
+            while (c.moveToNext()) {
+                String childId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (childId == null) {
+                    continue;
+                }
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    String childRel = relPath.isEmpty() ? sanitizeFolderName(name) : relPath + File.separator + sanitizeFolderName(name);
+                    collectPdfs(tree, childId, childRel, out);
+                } else if (name != null && (name.toLowerCase().endsWith(".pdf") || name.toLowerCase().endsWith(".epub"))) {
+                    out.add(new android.util.Pair<>(relPath, DocumentsContract.buildDocumentUriUsingTree(tree, childId)));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        // Sin esto, Android hace un fundido cruzado entre la pantalla del selector de
+        // sistema y la nuestra al volver, y como pintamos con un buffer de píxeles crudo
+        // (no una View normal), ese fundido puede mezclar un fotograma viejo con el nuevo
+        // y dejar texto fantasma superpuesto por un instante.
+        overridePendingTransition(0, 0);
+        if (request == IMPORTAR_PASTA) {
+            if (result != RESULT_OK || data == null || data.getData() == null) {
+                return;
+            }
+            File targetDir;
+            synchronized (this) {
+                targetDir = (importDirPasta != null && importDirPasta.isDirectory()) ? importDirPasta : library();
+            }
+            copyTreeAsync(data.getData(), targetDir);
+            return;
+        }
         if (request != IMPORTAR || result != RESULT_OK || data == null) {
             return;
         }
@@ -545,6 +975,16 @@ public class MainActivity extends NativeActivity {
     /** Copias en curso. */
     public synchronized int busy() {
         return busy;
+    }
+
+    /** Total de archivos encontrados en el import de carpeta en curso (0 si no hay). */
+    public int importTotal() {
+        return importTotal;
+    }
+
+    /** Cuántos de `importTotal()` ya se copiaron/enlazaron. */
+    public int importDone() {
+        return importDone;
     }
 
     private synchronized void setError(String e) {
@@ -594,11 +1034,18 @@ public class MainActivity extends NativeActivity {
         if (name == null) {
             name = uri.getLastPathSegment();
         }
+        return sanitizeImportName(name);
+    }
+
+    /** Limpia un nombre de archivo (de un Uri o de una ruta real) para usarlo en la
+     * biblioteca: sin separadores raros, y con extensión .pdf si no tiene una reconocida. */
+    private String sanitizeImportName(String name) {
         if (name == null || name.trim().isEmpty()) {
             name = "documento";
         }
         name = name.replace('/', '_').replace('\\', '_').replace(':', '_').trim();
-        if (!name.toLowerCase().endsWith(".pdf")) {
+        String lower = name.toLowerCase();
+        if (!lower.endsWith(".pdf") && !lower.endsWith(".epub")) {
             name = name + ".pdf";
         }
         return name;
@@ -713,11 +1160,44 @@ public class MainActivity extends NativeActivity {
     }
 
     private String copy(Uri uri, File dir) throws Exception {
-        tryPersistUri(uri);
+        return copy(uri, dir, true);
+    }
+
+    /**
+     * Copia `uri` a `dir`. Si `honorLink` es true (importación normal, «Abrir con»,
+     * «Compartir»): si ya estaba vinculado a una copia existente en la biblioteca
+     * (en cualquier carpeta), esa copia se actualiza en su sitio en vez de duplicarla.
+     * Si es false (importar una carpeta entera): siempre se guarda en `dir`, aunque
+     * ya hubiera un vínculo antiguo con otra carpeta; esa copia antigua, si queda
+     * huérfana (ya no es la vinculada), se borra para no dejar duplicados sueltos.
+     */
+    private String copy(Uri uri, File dir, boolean honorLink) throws Exception {
         dir.mkdirs();
+
+        // Camino rápido: si el Uri resuelve a una ruta real y tenemos «Acceso a todos los
+        // archivos», enlazamos directo SIN tocar el ContentResolver para nada (ni para leer
+        // el nombre, ni para persistir el permiso) — por eso es mucho más rápido: cada llamada
+        // al ContentResolver es una IPC real con el proveedor de documentos.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()) {
+            File real = resolveRealPath(uri);
+            if (real != null && real.isFile() && real.canRead()) {
+                String name = sanitizeImportName(real.getName());
+                File linked = honorLink ? findLinkedLibraryFile(uri) : null;
+                File targetDir = (linked != null && linked.getParentFile() != null) ? linked.getParentFile() : dir;
+                String direct = tryDirectLink(uri, targetDir, linked, name, real);
+                if (direct != null) {
+                    return direct;
+                }
+            }
+        }
+
+        // Camino de siempre: copia de verdad por ContentResolver (nube, sin el permiso, etc.).
+        tryPersistUri(uri);
         String name = displayName(uri);
-        File linked = findLinkedLibraryFile(uri);
+        File previousLink = findLinkedLibraryFile(uri);
+        File linked = honorLink ? previousLink : null;
         File targetDir = (linked != null && linked.getParentFile() != null) ? linked.getParentFile() : dir;
+
         File tmp = new File(targetDir, "." + name + ".importando");
         long size = 0;
         try (InputStream in = getContentResolver().openInputStream(uri);
@@ -747,17 +1227,130 @@ public class MainActivity extends NativeActivity {
         if (dest.exists() && dest.length() == size) {
             tmp.delete();
             rememberSourceUri(dest, uri);
+            removeStaleLinkedCopy(previousLink, dest);
             return dest.getAbsolutePath();
         }
-        String base = name.substring(0, name.length() - 4);
+        String ext = name.toLowerCase().endsWith(".epub") ? ".epub" : ".pdf";
+        String base = name.substring(0, name.length() - ext.length());
         for (int k = 2; dest.exists(); k++) {
-            dest = new File(dir, base + " (" + k + ").pdf");
+            dest = new File(dir, base + " (" + k + ")" + ext);
         }
         if (!tmp.renameTo(dest)) {
             tmp.delete();
             throw new Exception("no se pudo guardar");
         }
         rememberSourceUri(dest, uri);
+        removeStaleLinkedCopy(previousLink, dest);
         return dest.getAbsolutePath();
+    }
+
+    /**
+     * Si `uri` resuelve a una ruta real del dispositivo (almacenamiento externo, tarjeta SD)
+     * y la app tiene «Acceso a todos los archivos», crea (o reutiliza) un enlace simbólico en
+     * `targetDir` que apunta directo a esa ruta: no se copian bytes, y abrir/guardar ahí
+     * lee/escribe el archivo original en el mismo sitio. Devuelve la ruta del enlace, o `null`
+     * si no se pudo (sin permiso, proveedor sin ruta real como Drive, o falló el symlink) —
+     * en ese caso el llamador debe copiar como siempre.
+     */
+    private String tryDirectLink(Uri uri, File targetDir, File linked, String name, File real) {
+        String realCanon;
+        try {
+            realCanon = real.getCanonicalPath();
+        } catch (Exception e) {
+            return null;
+        }
+        if (linked != null) {
+            if (isSymlinkTo(linked, realCanon)) {
+                rememberSourceUri(linked, uri);
+                return linked.getAbsolutePath();
+            }
+            // Era una copia (o un enlace a otra ruta) de antes de tener este permiso: se
+            // reemplaza por el enlace nuevo, no se deja la copia vieja duplicada.
+            linked.delete();
+        }
+        targetDir.mkdirs();
+        File dest = new File(targetDir, name);
+        if (isSymlinkTo(dest, realCanon)) {
+            rememberSourceUri(dest, uri);
+            return dest.getAbsolutePath();
+        }
+        if (dest.exists()) {
+            String ext = name.toLowerCase().endsWith(".epub") ? ".epub" : ".pdf";
+            String base = name.substring(0, name.length() - ext.length());
+            for (int k = 2; dest.exists(); k++) {
+                dest = new File(targetDir, base + " (" + k + ")" + ext);
+            }
+        }
+        try {
+            android.system.Os.symlink(real.getAbsolutePath(), dest.getAbsolutePath());
+        } catch (Exception e) {
+            return null;
+        }
+        rememberSourceUri(dest, uri);
+        return dest.getAbsolutePath();
+    }
+
+    /** Ruta real en disco a la que apunta `uri`, o `null` si el proveedor no da una
+     * (nube, otros proveedores de documentos sin respaldo local, etc.). */
+    private File resolveRealPath(Uri uri) {
+        try {
+            if ("file".equals(uri.getScheme())) {
+                String p = uri.getPath();
+                return p != null ? new File(p) : null;
+            }
+            if (!"content".equals(uri.getScheme()) || !"com.android.externalstorage.documents".equals(uri.getAuthority())) {
+                return null;
+            }
+            // getDocumentId() ya sabe leer tanto un Uri de documento simple («/document/<id>»)
+            // como uno de documento-dentro-de-árbol («/tree/<t>/document/<id>», el formato que
+            // usa el import de carpetas): NUNCA hay que mirar isTreeUri() aquí, porque esa
+            // función solo mira si el Uri *empieza* con «/tree/», y estos Uris sí empiezan así
+            // aunque tengan un documento colgando — por eso antes resolvía siempre a la raíz
+            // del árbol en vez de al archivo real.
+            String docId;
+            try {
+                docId = DocumentsContract.getDocumentId(uri);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+            int sep = docId.indexOf(':');
+            if (sep < 0) {
+                return null;
+            }
+            String volume = docId.substring(0, sep);
+            String rel = docId.substring(sep + 1);
+            File base = "primary".equals(volume) ? Environment.getExternalStorageDirectory() : new File("/storage/" + volume);
+            return new File(base, rel);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** `true` si `link` es un enlace simbólico que apunta (ya resuelto) a `realCanon`. */
+    private boolean isSymlinkTo(File link, String realCanon) {
+        try {
+            String target = android.system.Os.readlink(link.getAbsolutePath());
+            File t = new File(target);
+            if (!t.isAbsolute()) {
+                t = new File(link.getParentFile(), target);
+            }
+            return t.getCanonicalPath().equals(realCanon);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Si `old` es una copia distinta de `dest` que ya estaba vinculada a esta misma
+     * fuente (de antes de importar por carpetas), se borra para no dejar un PDF
+     * duplicado suelto sin carpeta.
+     */
+    private void removeStaleLinkedCopy(File old, File dest) {
+        try {
+            if (old != null && old.isFile() && !old.getCanonicalPath().equals(dest.getCanonicalPath())) {
+                old.delete();
+            }
+        } catch (Exception ignored) {
+        }
     }
 }

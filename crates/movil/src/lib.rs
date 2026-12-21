@@ -38,21 +38,21 @@ mod saver;
 
 use saver::{BgSaver, SaveDone, SaveJob};
 mod prefs;
+mod epub;
 mod ui_tablet;
-
 use ui_tablet::{
     downscale_thumb, draw_dashed_polyline, draw_dashed_rect, draw_hue_bar, draw_line, draw_sv_square,
     fill_circle, fill_rrect, format_hex, hsv_to_u32, icon_add_page, icon_arrow_down, icon_arrow_up,
-    icon_back, icon_close, icon_color_wheel, icon_cover, icon_duplicate_page, icon_eraser,
+    icon_back, icon_bookmark, icon_close, icon_color_wheel, icon_cover, icon_duplicate_page, icon_eraser,
     icon_fit_page, icon_fit_width, icon_folder, icon_grip, icon_lasso,
-    icon_highlighter, icon_next, icon_pen, icon_redo, icon_rotate_cw, icon_save, icon_search, icon_share,
-    icon_sidebar, icon_swipe_horiz, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle,
+    icon_highlighter, icon_menu, icon_next, icon_pen, icon_plus, icon_redo, icon_rotate_cw, icon_save, icon_search, icon_share,
+    icon_shape,
+    icon_sidebar, icon_signature, icon_stamp, icon_star, icon_swipe_horiz, icon_text, icon_trash, icon_undo, parse_hex, stroke_circle,
     stroke_rrect,
     u32_to_hsv, u32_to_rgb_f32, ACCENT, ACCENT_SOFT, BORDER, CANVAS_BG, CARD_BG, DANGER, DIVIDER,
     ORANGE, POPOVER_BG, SIDEBAR_BG, SURFACE_ALT, TEXT_DISABLED, TEXT_PRIMARY, TEXT_SECONDARY,
     TOOL_BAR_BG, TOP_BAR_BG,
 };
-
 /// Aviso de que hay mosaicos nuevos que pintar.
 pub struct Wake;
 
@@ -79,11 +79,48 @@ pub enum FolderResult {
     Cancel,
 }
 
+/// Resultado del cuadro nativo que pide la contraseña de un PDF protegido.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PasswordResult {
+    Submit(String),
+    Cancel,
+}
+
+/// Resultado del cuadro nativo que pide/crea el PIN de la app.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PinResult {
+    Submit(String),
+    Cancel,
+}
+
+/// Resultado del reconocimiento de texto (OCR) de una página.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OcrResult {
+    Done(String),
+    Error(String),
+}
+
+/// Aplana el árbol de sumario del PDF (`/Outlines`) en una lista de
+/// `(título con sangría según su profundidad, objetivo de navegación)`,
+/// para mostrarlo como una lista sencilla en el popover del móvil.
+fn flatten_outline(items: &[visor_core::motor::nav::OutlineItem], depth: usize, out: &mut Vec<(String, Option<visor_core::motor::nav::NavTarget>)>) {
+    for item in items {
+        let indent = "    ".repeat(depth);
+        out.push((format!("{indent}{}", item.title), item.target.clone()));
+        flatten_outline(&item.children, depth + 1, out);
+    }
+}
+
 /// Lo que depende del sistema: importar, texto nativo y márgenes de pantalla.
 pub trait Platform {
     /// Abrir el selector de archivos para importar PDF a la carpeta destino `dest`.
     fn import(&mut self, _dest: &Path) -> Result<(), String> {
         Err("Importar solo está en la tablet o el móvil".into())
+    }
+    /// Abrir el selector de carpetas del sistema e importar todos los PDF
+    /// que haya dentro (incluyendo subcarpetas) a la carpeta destino `dest`.
+    fn import_folder(&mut self, _dest: &Path) -> Result<(), String> {
+        Err("Importar carpeta solo está en la tablet o el móvil".into())
     }
     /// Documento que hay que abrir (importado, «Abrir con», «Compartir»), o
     /// un error para enseñar.
@@ -94,10 +131,25 @@ pub trait Platform {
     fn busy(&mut self) -> bool {
         false
     }
+    /// Progreso de la importación en curso: `(archivos ya copiados, total encontrado)`,
+    /// o `None` si no se sabe el total (import de un solo archivo, por ejemplo).
+    fn import_progress(&mut self) -> Option<(u32, u32)> {
+        None
+    }
     /// Márgenes del sistema `(arriba, abajo)` en píxeles físicos (barra de
     /// estado / cámara arriba y barra de gestos abajo).
     fn insets(&mut self) -> (i32, i32) {
         (0, 0)
+    }
+    /// Densidad de pantalla real (`DisplayMetrics.density` de Java), si el
+    /// sistema la expone de forma fiable. En algunos fabricantes (p. ej. MIUI/
+    /// HyperOS en ciertos modelos) `AConfiguration_getDensity()` del lado NDK
+    /// devuelve un bucket incorrecto o ausente, lo que desajusta toda la
+    /// interfaz (textos e iconos se superponen porque la escala no encaja con
+    /// los píxeles reales). Java siempre tiene el valor correcto, así que se
+    /// usa como fuente preferida cuando está disponible.
+    fn display_density(&mut self) -> Option<f64> {
+        None
     }
     /// Abre un cuadro nativo con teclado para escribir o editar una caja de texto.
     fn edit_text(&mut self, _initial: &str, _allow_delete: bool) -> Result<(), String> {
@@ -135,6 +187,31 @@ pub trait Platform {
     fn take_folder(&mut self) -> Option<FolderResult> {
         None
     }
+    /// Abre un cuadro nativo con teclado para pedir la contraseña de un PDF protegido.
+    fn ask_password(&mut self, _path: &Path) -> Result<(), String> {
+        Err("Pedir contraseña con teclado nativo está disponible en Android".into())
+    }
+    /// Recoge el resultado del cuadro de contraseña.
+    fn take_password(&mut self) -> Option<PasswordResult> {
+        None
+    }
+    /// Abre un cuadro nativo con teclado numérico para pedir/crear el PIN de la app.
+    fn ask_pin(&mut self, _title: &str) -> Result<(), String> {
+        Err("Pedir PIN con teclado nativo está disponible en Android".into())
+    }
+    /// Recoge el resultado del cuadro de PIN.
+    fn take_pin(&mut self) -> Option<PinResult> {
+        None
+    }
+    /// Reconoce el texto de una página ya renderizada en RGBA (`w`×`h`). En Android
+    /// usa ML Kit (en el dispositivo); en otras plataformas no está disponible.
+    fn run_ocr(&mut self, _rgba: &[u8], _w: u32, _h: u32) -> Result<(), String> {
+        Err("El reconocimiento de texto (OCR) está disponible en Android".into())
+    }
+    /// Recoge el resultado del OCR.
+    fn take_ocr(&mut self) -> Option<OcrResult> {
+        None
+    }
 }
 
 /// Escritorio (pruebas): sin importar.
@@ -156,9 +233,36 @@ enum Button {
     FitWidth,
     Back,
     Import,
+    ImportFolder,
     NewFolder,
     FolderUp,
     Lang,
+    Menu,
+    EpubToc,
+    /// Sumario (bookmarks) nativo del PDF abierto.
+    PdfToc,
+    /// Buscar por nombre en toda la biblioteca (todas las subcarpetas).
+    LibrarySearch,
+    /// Firma reutilizable: dibujar/guardar/colocar.
+    Signature,
+    /// Marcar/desmarcar la página actual (marcador manual).
+    Bookmark,
+    /// Carimbos/sellos prestablecidos.
+    Stamp,
+    /// Desbloquea la app (pantalla de bloqueo por PIN).
+    Unlock,
+    /// Activa/desactiva el modo de selección múltiple en la biblioteca para fusionar PDFs.
+    MergeMode,
+    /// Fusiona los PDF seleccionados en `merge_selection`.
+    MergeGo,
+    /// Extrae a un PDF nuevo las páginas marcadas manualmente del documento abierto.
+    ExtractBookmarks,
+    /// Reconoce el texto (OCR) de la página actual.
+    Ocr,
+    /// El dedo dibuja/borra con Lápiz, Marcador o Goma (sin stylus).
+    ToggleFingerDraw,
+    /// Menú del botón flotante «+» de la biblioteca.
+    Add,
     Tool(Ink),
     Color(usize),
     ColorPicker,
@@ -179,6 +283,8 @@ pub enum Ink {
     Cover,
     Lasso,
     Eraser,
+    /// Rectángulo/óvalo/línea/flecha vacíos (el tipo concreto vive en `Screen::shape_kind`).
+    Shape,
 }
 
 /// Acción de la barra flotante sobre una selección hecha con el Lazo.
@@ -249,6 +355,16 @@ enum Popover {
         targets: Vec<(String, PathBuf)>,
     },
     Lang,
+    Menu,
+    EpubToc,
+    /// Sumario (bookmarks) nativo del PDF abierto.
+    PdfToc,
+    /// Panel para dibujar/guardar/colocar la firma reutilizable.
+    Signature,
+    /// Carimbos/sellos prestablecidos (Aprobado, Rechazado, Revisado, fecha de hoy).
+    Stamps,
+    /// Menú del botón flotante «+» de la biblioteca.
+    Add,
 }
 
 /// Action inside a floating popover.
@@ -266,7 +382,31 @@ enum PopHit {
     DeletePage,
     MoveTarget(usize),
     SetLang(visor_core::i18n::Lang),
+    OpenLang,
+    ShowAbout,
+    EpubGoto(usize),
+    /// Salta al elemento `i` del sumario de PDF, ya aplanado (ver `flatten_outline`).
+    PdfGoto(usize),
     Close,
+    /// Vuelve a disparar un botón normal de la barra (p.ej. desde el menú del «+»).
+    QuickButton(Button),
+    /// Borra el trazo de firma dibujado hasta ahora en el panel.
+    SigClear,
+    /// Guarda el trazo dibujado en el panel como firma reutilizable.
+    SigSave,
+    /// Coloca la firma guardada en la página actual (posición fija; se mueve con el lazo).
+    SigPlace,
+    /// Borra la firma guardada por completo.
+    SigDelete,
+    /// Activa/desactiva el tema claro.
+    ToggleLightTheme,
+    /// Inserta un carimbo/sello prestablecido en la página actual (`idx`: 0=Aprobado,
+    /// 1=Rechazado, 2=Revisado, 3=fecha de hoy).
+    ApplyStamp(usize),
+    /// Activa (pide crear) o desactiva (quita de una) el PIN de la app.
+    ToggleAppPin,
+    /// Traba/destraba el dibujo (ver `Screen::draw_locked`).
+    ToggleDrawLocked,
 }
 
 /// Acción dentro de la pastilla flotante de búsqueda de texto.
@@ -284,6 +424,19 @@ enum DragControl {
     Sv(u64),
     Hue(u64),
     SizeSlider(u64),
+    /// Dedo dibujando dentro del panel de firma (`Popover::Signature`).
+    SignaturePad(u64),
+}
+
+/// Paso actual del cuadro nativo de PIN.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PinFlow {
+    /// Desbloqueando la app (PIN ya existente).
+    Unlock,
+    /// Creando un PIN nuevo (primera vez que se pide).
+    New,
+    /// Confirmando el PIN recién introducido (se repite para evitar errores).
+    Confirm(String),
 }
 
 /// Colores predeterminados típicos del bolígrafo (5 ranuras editables con HEX).
@@ -322,7 +475,7 @@ pub(crate) const TEXT_MAX: f64 = 64.0;
 /// Identificador del lápiz cuando interactúa con la interfaz o la biblioteca.
 const PEN_ID: u64 = u64::MAX - 1;
 
-/// Un elemento de la biblioteca (carpeta o documento PDF).
+/// Un elemento de la biblioteca (carpeta o documento PDF/EPUB).
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub path: PathBuf,
@@ -331,6 +484,32 @@ pub struct Entry {
     pub item_count: usize,
     pub size: u64,
     pub modified: SystemTime,
+}
+
+/// Estado del lector de EPUB: capítulos ya separados en bloques con formato
+/// (títulos, negrita, cursiva, listas, citas, imágenes), capítulo actual,
+/// sumario y desplazamiento vertical (sin paginación todavía).
+struct EpubReaderState {
+    title: String,
+    chapters: Vec<Vec<crate::epub::Block>>,
+    /// (título, índice de capítulo) para saltar directo desde el sumario.
+    toc: Vec<(String, usize)>,
+    chapter: usize,
+    scroll: f64,
+    max_scroll: f64,
+    /// (índice de capítulo, ancho usado, renglones/imágenes ya maquetados) para no
+    /// recalcular ni redecodificar imágenes cada fotograma.
+    wrap_cache: Option<(usize, f32, Vec<EpubRenderItem>)>,
+}
+
+/// Una palabra ya ubicada dentro de un renglón: posición x relativa al margen
+/// izquierdo del bloque, texto, negrita y si se pinta «atenuada» (cursiva o cita).
+type EpubWord = (f32, String, bool, bool);
+
+/// Algo que pintar dentro del lector de EPUB, en orden de arriba a abajo.
+enum EpubRenderItem {
+    Line { words: Vec<EpubWord>, size: f32, x0: f32 },
+    Image { w: u32, h: u32, rgba: Vec<u8>, draw_w: f32, draw_h: f32 },
 }
 
 /// Estado del arrastre táctil del panel lateral de páginas.
@@ -382,6 +561,7 @@ struct TextDrag {
 /// igual en Android, en el escritorio y en las pruebas).
 pub struct Screen {
     viewer: Option<Viewer>,
+    epub: Option<EpubReaderState>,
     text: Option<Text>,
     bold: Option<Text>,
     gestures: Gestures,
@@ -399,16 +579,39 @@ pub struct Screen {
     library: Option<PathBuf>,
     /// Carpeta actualmente abierta dentro de la biblioteca (`None` = raíz).
     current_dir: Option<PathBuf>,
+    /// Caché de tamaño/fecha de archivos enlazados (symlink), para no tener que volver a
+    /// consultar el almacenamiento compartido (más lento, vía FUSE) cada vez que se
+    /// refresca una carpeta ya visitada. Clave: ruta del enlace; valor: `(fecha propia del
+    /// enlace vista la última vez, tamaño real, fecha real)`. Se invalida sola si el
+    /// enlace cambia (se reimporta ese archivo).
+    link_meta_cache: HashMap<PathBuf, (SystemTime, u64, SystemTime)>,
+    /// Caché de «cuántos ítems tiene esta subcarpeta» (para el badge «N itens» en la
+    /// biblioteca). Clave: ruta de la carpeta; valor: `(fecha de modificación de la
+    /// carpeta vista la última vez, cantidad)`. Se invalida sola si se añade/quita algo.
+    folder_count_cache: HashMap<PathBuf, (SystemTime, usize)>,
     /// Hay un cuadro nativo de nueva carpeta abierto esperando respuesta.
     folder_input_open: bool,
+    /// PDF esperando contraseña (se pidió abrirlo y el motor devolvió `Error::Password`).
+    pending_password_path: Option<PathBuf>,
+    /// Consulta activa de búsqueda en la biblioteca (filtra `entries` en todas las
+    /// subcarpetas por nombre de archivo). `None` = navegación normal por carpetas.
+    library_search_query: Option<String>,
+    /// Hay un cuadro nativo de búsqueda de biblioteca abierto esperando respuesta
+    /// (comparte el mismo diálogo nativo que la búsqueda dentro de un PDF).
+    library_search_input_open: bool,
     entries: Vec<Entry>,
     list_scroll: f64,
-    /// Filas de la lista (índice, caja de tarjeta, caja «Mover» opcional, caja «Quitar»).
-    rows: Vec<(usize, [f64; 4], Option<[f64; 4]>, [f64; 4])>,
+    /// Filas de la lista (índice, caja de tarjeta, caja «Mover» opcional, caja «Quitar»,
+    /// caja de la estrella de favorito opcional — solo para PDF/EPUB, no carpetas).
+    rows: Vec<(usize, [f64; 4], Option<[f64; 4]>, [f64; 4], Option<[f64; 4]>)>,
     /// Fila con «¿Quitar?» pendiente de confirmar.
     confirm: Option<usize>,
     /// Se está importando algo.
     importing: bool,
+    /// Progreso del import de carpeta en curso: `(copiados, total)`, si se sabe.
+    import_progress: Option<(u32, u32)>,
+    /// Acción que el menú del botón «+» pidió disparar (se recoge en `touch()`).
+    pending_action: Option<Action>,
     /// Dimensiones de la ventana.
     width: f64,
     height: f64,
@@ -433,8 +636,19 @@ pub struct Screen {
     eraser_width_idx: usize,
     text_size_idx: usize,
     stroke: Option<(Ink, Vec<(f64, f64)>)>,
-    /// Active single-finger touch ID when dragging a filled Cover rectangle without a stylus.
-    cover_finger: Option<u64>,
+    /// Active single-finger touch ID while finger-drawing (Pen, Highlighter, Eraser or Cover) without a stylus.
+    draw_finger: Option<u64>,
+    /// El dedo dibuja/borra con la herramienta activa (Lápiz, Marcador, Goma) en
+    /// vez de solo desplazar la página; Cover ya dibuja con el dedo sin este
+    /// interruptor. Apagado por omisión para no romper el desplazamiento normal.
+    finger_draw: bool,
+    /// Tipo de forma vacía que dibuja la herramienta `Ink::Shape` (se cicla
+    /// tocando otra vez el mismo botón de herramienta ya seleccionada).
+    shape_kind: visor_core::motor::annot::Shape,
+    /// Traba el dibujo: ni el dedo ni el lápiz/S Pen marcan nada (ambos solo
+    /// desplazan/hacen zoom), sin importar la herramienta activa. Útil para
+    /// pasar páginas con el lápiz sin riesgo de manchar el documento.
+    draw_locked: bool,
     /// Caja de texto pendiente de confirmar desde el teclado nativo.
     pending_text: Option<PendingText>,
     /// Arrastre activo de una caja de texto existente.
@@ -455,6 +669,24 @@ pub struct Screen {
     sv_rect: Option<[f64; 4]>,
     hue_rect: Option<[f64; 4]>,
     slider_rect: Option<[f64; 4]>,
+    /// Panel de dibujo de firma dentro de `Popover::Signature`.
+    sig_pad_rect: Option<[f64; 4]>,
+    /// Marcadores manuales de página por documento: `clave -> [página, ...]`.
+    bookmarks: HashMap<String, Vec<usize>>,
+    /// Hash SHA-256 (hex) del PIN de la app, si hay uno configurado.
+    pin_hash: Option<String>,
+    /// La app está bloqueada esperando el PIN correcto (solo si `pin_hash` está activo).
+    app_locked: bool,
+    /// Paso actual del cuadro nativo de PIN (desbloquear, crear o confirmar).
+    pin_flow: Option<PinFlow>,
+    /// Modo de selección múltiple en la biblioteca para fusionar PDFs.
+    merge_mode: bool,
+    /// Rutas de PDF seleccionadas (en orden de selección) mientras `merge_mode` está activo.
+    merge_selection: Vec<PathBuf>,
+    /// Hay un OCR en curso para la página actual (bloquea un segundo toque).
+    ocr_busy: bool,
+    /// Último texto reconocido por OCR (para mostrarlo o volver a usarlo).
+    last_ocr_text: Option<String>,
     drag_control: Option<DragControl>,
 
     // --- Panel lateral izquierdo de páginas (miniaturas) ---
@@ -485,6 +717,14 @@ pub struct Screen {
     // --- Persistencia automática (trazos, última página y preferencias) ---
     /// Última página abierta de cada fichero de la biblioteca.
     saved_pages: HashMap<String, usize>,
+    /// Rutas (relativas a la biblioteca) marcadas como favoritas; se listan primero.
+    favorites: std::collections::HashSet<String>,
+    /// Firma guardada (trazos normalizados 0..1), si el usuario ya guardó una.
+    saved_signature: Option<Vec<Vec<(f32, f32)>>>,
+    /// Trazos capturados en el panel de firma del popover (coordenadas locales
+    /// del panel, en píxeles), más el trazo en curso mientras se arrastra.
+    sig_capture: Vec<Vec<(f32, f32)>>,
+    sig_cur: Vec<(f32, f32)>,
     /// Página pendiente de restaurar al terminar el primer ajuste de tamaño.
     pending_page: Option<usize>,
     /// Última página ya persistida del documento actual.
@@ -564,6 +804,7 @@ impl Screen {
     pub fn new(scale: f64) -> Screen {
         Screen {
             viewer: None,
+            epub: None,
             text: Text::new(false),
             bold: Text::new(true),
             gestures: Gestures::new(scale),
@@ -577,11 +818,18 @@ impl Screen {
             library: None,
             current_dir: None,
             folder_input_open: false,
+            pending_password_path: None,
+            library_search_query: None,
+            library_search_input_open: false,
             entries: Vec::new(),
             list_scroll: 0.0,
             rows: Vec::new(),
             confirm: None,
             importing: false,
+            import_progress: None,
+            pending_action: None,
+            link_meta_cache: HashMap::new(),
+            folder_count_cache: HashMap::new(),
             width: 0.0,
             height: 0.0,
             top_inset: 0.0,
@@ -602,7 +850,10 @@ impl Screen {
             eraser_width_idx: 1,
             text_size_idx: 1,
             stroke: None,
-            cover_finger: None,
+            draw_finger: None,
+            finger_draw: false,
+            shape_kind: visor_core::motor::annot::Shape::Arrow,
+            draw_locked: false,
             pending_text: None,
             text_drag: None,
             text_tap: None,
@@ -636,6 +887,19 @@ impl Screen {
             page_btn_rect: None,
             page_toast_until: f64::MIN,
             saved_pages: HashMap::new(),
+            favorites: std::collections::HashSet::new(),
+            saved_signature: None,
+            sig_capture: Vec::new(),
+            sig_cur: Vec::new(),
+            sig_pad_rect: None,
+            bookmarks: HashMap::new(),
+            pin_hash: None,
+            app_locked: false,
+            pin_flow: None,
+            merge_mode: false,
+            merge_selection: Vec::new(),
+            ocr_busy: false,
+            last_ocr_text: None,
             pending_page: None,
             last_saved_page: None,
             autosave_at: None,
@@ -951,7 +1215,7 @@ impl Screen {
     /// Grosor/tamaño lógico actual y rango `(min, max)` de la herramienta activa.
     fn active_width_info(&self) -> (f64, f64, f64) {
         match self.ink {
-            Ink::Pen | Ink::Lasso | Ink::Cover => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
+            Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => (self.pen_widths[self.pen_width_idx], PEN_MIN, PEN_MAX),
             Ink::Highlighter => (self.hl_widths[self.hl_width_idx], HL_MIN, HL_MAX),
             Ink::Text => (self.text_sizes[self.text_size_idx], TEXT_MIN, TEXT_MAX),
             Ink::Eraser => (self.eraser_widths[self.eraser_width_idx], ERASER_MIN, ERASER_MAX),
@@ -964,13 +1228,13 @@ impl Screen {
             Ink::Highlighter => self.hl_widths[self.hl_width_idx] = w.clamp(HL_MIN, HL_MAX),
             Ink::Text => self.text_sizes[self.text_size_idx] = w.clamp(TEXT_MIN, TEXT_MAX),
             Ink::Eraser => self.eraser_widths[self.eraser_width_idx] = w.clamp(ERASER_MIN, ERASER_MAX),
-            Ink::Lasso | Ink::Cover => {}
+            Ink::Lasso | Ink::Cover | Ink::Shape => {}
         }
     }
 
     fn active_width_presets(&self) -> (&[f64; 3], usize) {
         match self.ink {
-            Ink::Pen | Ink::Lasso | Ink::Cover => (&self.pen_widths, self.pen_width_idx),
+            Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => (&self.pen_widths, self.pen_width_idx),
             Ink::Highlighter => (&self.hl_widths, self.hl_width_idx),
             Ink::Text => (&self.text_sizes, self.text_size_idx),
             Ink::Eraser => (&self.eraser_widths, self.eraser_width_idx),
@@ -1047,10 +1311,17 @@ impl Screen {
         self.straight_highlight = p.straight_highlight;
         self.horizontal_swipe = p.horizontal_swipe;
         self.dock = p.dock;
+        ui_tablet::set_light_theme(p.light_theme);
+        self.finger_draw = p.finger_draw;
         if let Some(lang) = p.lang {
             visor_core::i18n::set_in_memory(lang);
         }
         self.saved_pages = prefs::load_pages(&dir);
+        self.favorites = prefs::load_favorites(&dir);
+        self.saved_signature = prefs::load_signature(&dir);
+        self.bookmarks = prefs::load_bookmarks(&dir);
+        self.pin_hash = prefs::load_pin_hash(&dir);
+        self.app_locked = self.pin_hash.is_some();
         self.library = Some(dir);
         self.refresh_library();
     }
@@ -1077,6 +1348,8 @@ impl Screen {
             horizontal_swipe: self.horizontal_swipe,
             dock: self.dock,
             lang: Some(visor_core::i18n::current()),
+            light_theme: ui_tablet::is_light_theme(),
+            finger_draw: self.finger_draw,
         };
         prefs::save_prefs(dir, &p);
     }
@@ -1097,6 +1370,416 @@ impl Screen {
 
     fn doc_key(&self) -> Option<String> {
         self.doc_key_for(self.doc_path.as_ref()?)
+    }
+
+    /// Si `path` (un PDF o EPUB de la biblioteca) está marcado como favorito.
+    pub fn is_favorite(&self, path: &Path) -> bool {
+        self.doc_key_for(path).is_some_and(|k| self.favorites.contains(&k))
+    }
+
+    /// Marca/desmarca `path` en la selección de fusión (no se persiste; vive solo
+    /// mientras `merge_mode` está activo). El orden de selección se conserva.
+    pub fn toggle_merge_selection(&mut self, path: &Path) {
+        if let Some(pos) = self.merge_selection.iter().position(|p| p == path) {
+            self.merge_selection.remove(pos);
+        } else {
+            self.merge_selection.push(path.to_path_buf());
+        }
+        self.invalidate_frame();
+    }
+
+    /// Si `path` está en la selección actual de fusión.
+    pub fn is_in_merge_selection(&self, path: &Path) -> bool {
+        self.merge_selection.iter().any(|p| p == path)
+    }
+
+    /// Fusiona los PDF de `merge_selection` (en orden de selección) en un solo
+    /// PDF nuevo escrito en la raíz de la biblioteca. Sale del modo de selección
+    /// al terminar (con éxito o con error).
+    fn run_merge(&mut self) {
+        use visor_core::i18n::pick;
+        use visor_core::motor::document::Document;
+        use visor_core::motor::pages::{self, PageSpec, PageSrc};
+
+        let paths: Vec<PathBuf> = self
+            .merge_selection
+            .iter()
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf")))
+            .cloned()
+            .collect();
+        self.merge_mode = false;
+        self.merge_selection.clear();
+        let Some(dir) = self.library.clone() else { return };
+
+        if paths.len() < 2 {
+            self.message = Some(
+                pick(
+                    "Select at least 2 PDFs to merge",
+                    "Selecciona al menos 2 PDF para fusionar",
+                    "Wähle mindestens 2 PDFs zum Zusammenführen",
+                    "Sélectionnez au moins 2 PDF à fusionner",
+                    "Selecione ao menos 2 PDFs para fundir",
+                    "Seleziona almeno 2 PDF da unire",
+                )
+                .to_string(),
+            );
+            self.refresh_library();
+            return;
+        }
+
+        let merged = (|| -> Result<Vec<u8>, String> {
+            let bytes0 = std::fs::read(&paths[0]).map_err(|e| e.to_string())?;
+            let mut acc_bytes = bytes0;
+            for next_path in &paths[1..] {
+                let doc_a = Document::from_bytes(acc_bytes.clone()).map_err(|e| e.to_string())?;
+                let bytes_b = std::fs::read(next_path).map_err(|e| e.to_string())?;
+                let doc_b = Document::from_bytes(bytes_b).map_err(|e| e.to_string())?;
+                let mut specs = pages::all_pages(&doc_a);
+                specs.extend((0..doc_b.page_count()).map(|i| PageSpec { src: PageSrc::Other(i), rotate: 0 }));
+                acc_bytes = pages::rebuild(&doc_a, Some(&doc_b), &specs).map_err(|e| e.to_string())?;
+            }
+            Ok(acc_bytes)
+        })();
+
+        match merged {
+            Ok(bytes) => {
+                let mut out = dir.join("Fusionado.pdf");
+                let mut n = 1u32;
+                while out.exists() {
+                    n += 1;
+                    out = dir.join(format!("Fusionado ({n}).pdf"));
+                }
+                if let Err(e) = std::fs::write(&out, &bytes) {
+                    self.message = Some(e.to_string());
+                } else {
+                    self.message = Some(
+                        pick(
+                            "PDFs merged",
+                            "PDF fusionados",
+                            "PDFs zusammengeführt",
+                            "PDF fusionnés",
+                            "PDFs fundidos",
+                            "PDF uniti",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            Err(e) => self.message = Some(e),
+        }
+        self.refresh_library();
+    }
+
+    /// Extrae a un PDF nuevo las páginas que el usuario marcó manualmente en el
+    /// documento abierto (reaprovecha `self.bookmarks`, igual que el resto de
+    /// marcadores). El nuevo PDF se guarda junto al original con el sufijo
+    /// « (extraído)».
+    fn run_extract_bookmarks(&mut self) {
+        use visor_core::i18n::pick;
+        use visor_core::motor::document::Document;
+        use visor_core::motor::pages;
+
+        let Some(src_path) = self.doc_path.clone() else { return };
+        let Some(key) = self.doc_key() else { return };
+        let mut pages_list: Vec<usize> = self.bookmarks.get(&key).cloned().unwrap_or_default();
+        pages_list.sort_unstable();
+        pages_list.dedup();
+        if pages_list.is_empty() {
+            return;
+        }
+
+        let result = (|| -> Result<Vec<u8>, String> {
+            let bytes = std::fs::read(&src_path).map_err(|e| e.to_string())?;
+            let doc = Document::from_bytes(bytes).map_err(|e| e.to_string())?;
+            pages::extract(&doc, &pages_list).map_err(|e| e.to_string())
+        })();
+
+        match result {
+            Ok(bytes) => {
+                let stem = src_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "documento".into());
+                let dir = src_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                let suffix = pick("extracted", "extraído", "extrahiert", "extrait", "extraído", "estratto");
+                let mut out = dir.join(format!("{stem} ({suffix}).pdf"));
+                let mut n = 1u32;
+                while out.exists() {
+                    n += 1;
+                    out = dir.join(format!("{stem} ({suffix} {n}).pdf"));
+                }
+                if let Err(e) = std::fs::write(&out, &bytes) {
+                    self.message = Some(e.to_string());
+                } else {
+                    self.message = Some(
+                        pick(
+                            "Pages extracted",
+                            "Páginas extraídas",
+                            "Seiten extrahiert",
+                            "Pages extraites",
+                            "Páginas extraídas",
+                            "Pagine estratte",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            Err(e) => self.message = Some(e),
+        }
+    }
+
+    /// Arranca el OCR de la página actual: renderiza la página a RGBA y devuelve
+    /// la `Action` que pide a la plataforma reconocer su texto. `None` si no hay
+    /// documento abierto, ya hay un OCR en curso, o la página no se pudo renderizar.
+    pub fn start_ocr(&mut self) -> Option<Action> {
+        if self.ocr_busy {
+            return None;
+        }
+        let v = self.viewer.as_ref()?;
+        let page = v.current_page();
+        let (w, h, rgba) = v.render_page_rgba(page, 200.0)?;
+        self.ocr_busy = true;
+        Some(Action::RunOcr { w, h, rgba })
+    }
+
+    /// Hay un OCR en curso para la página actual.
+    pub fn is_ocr_busy(&self) -> bool {
+        self.ocr_busy
+    }
+
+    /// Aplica el resultado del OCR: con éxito, guarda el texto reconocido en un
+    /// `.txt` junto al PDF (`<nombre> (OCR).txt`) y avisa; con error, solo avisa.
+    pub fn finish_ocr(&mut self, res: OcrResult) {
+        use visor_core::i18n::pick;
+        self.ocr_busy = false;
+        match res {
+            OcrResult::Error(e) => self.message = Some(e),
+            OcrResult::Done(text) => {
+                if text.trim().is_empty() {
+                    self.message = Some(
+                        pick(
+                            "No text found on this page",
+                            "No se encontró texto en esta página",
+                            "Kein Text auf dieser Seite gefunden",
+                            "Aucun texte trouvé sur cette page",
+                            "Nenhum texto encontrado nesta página",
+                            "Nessun testo trovato in questa pagina",
+                        )
+                        .to_string(),
+                    );
+                    return;
+                }
+                let Some(src_path) = self.doc_path.clone() else { return };
+                let stem = src_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "documento".into());
+                let dir = src_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+                let page = self.viewer.as_ref().map(|v| v.current_page() + 1).unwrap_or(1);
+                let mut out = dir.join(format!("{stem} (OCR p{page}).txt"));
+                let mut n = 1u32;
+                while out.exists() {
+                    n += 1;
+                    out = dir.join(format!("{stem} (OCR p{page}) ({n}).txt"));
+                }
+                if let Err(e) = std::fs::write(&out, &text) {
+                    self.message = Some(e.to_string());
+                } else {
+                    self.last_ocr_text = Some(text);
+                    self.message = Some(pick("Text recognized", "Texto reconocido", "Text erkannt", "Texte reconnu", "Texto reconhecido", "Testo riconosciuto").to_string());
+                }
+            }
+        }
+    }
+
+    /// Marca/desmarca `path` como favorito y lo persiste; los favoritos se listan
+    /// antes que el resto (por fecha, como siempre, dentro de cada grupo).
+    pub fn toggle_favorite(&mut self, path: &Path) {
+        let Some(key) = self.doc_key_for(path) else { return };
+        if !self.favorites.remove(&key) {
+            self.favorites.insert(key);
+        }
+        if let Some(dir) = self.library.clone() {
+            prefs::save_favorites(&dir, &self.favorites);
+        }
+        self.refresh_library();
+        self.invalidate_frame();
+    }
+
+    /// Si la página `page` del documento actual tiene marcador manual.
+    pub fn is_page_bookmarked(&self, page: usize) -> bool {
+        let Some(key) = self.doc_key() else { return false };
+        self.bookmarks.get(&key).is_some_and(|v| v.contains(&page))
+    }
+
+    /// Marcadores manuales (ordenados) del documento actual.
+    pub fn current_bookmarks(&self) -> Vec<usize> {
+        self.doc_key().and_then(|k| self.bookmarks.get(&k)).cloned().unwrap_or_default()
+    }
+
+    /// Marca/desmarca la página actual del documento abierto y persiste.
+    pub fn toggle_current_page_bookmark(&mut self) {
+        let Some(key) = self.doc_key() else { return };
+        let Some(page) = self.viewer.as_ref().map(|v| v.current_page()) else { return };
+        let list = self.bookmarks.entry(key).or_default();
+        if let Some(pos) = list.iter().position(|&p| p == page) {
+            list.remove(pos);
+        } else {
+            list.push(page);
+            list.sort_unstable();
+        }
+        if list.is_empty() {
+            let key = self.doc_key().unwrap();
+            self.bookmarks.remove(&key);
+        }
+        if let Some(dir) = self.library.clone() {
+            prefs::save_bookmarks(&dir, &self.bookmarks);
+        }
+        self.invalidate_frame();
+    }
+
+    fn hash_pin(pin: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(pin.trim().as_bytes());
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Si la app tiene un PIN configurado.
+    pub fn has_app_pin(&self) -> bool {
+        self.pin_hash.is_some()
+    }
+
+    /// Si la app está esperando el PIN correcto para mostrar su contenido.
+    pub fn is_app_locked(&self) -> bool {
+        self.app_locked
+    }
+
+    /// Hay un cuadro nativo de PIN abierto esperando respuesta.
+    pub fn is_asking_pin(&self) -> bool {
+        self.pin_flow.is_some()
+    }
+
+    /// Cancela la espera del cuadro nativo de PIN (no desbloquea ni cambia nada).
+    pub fn cancel_pin_input(&mut self) {
+        self.pin_flow = None;
+    }
+
+    fn pin_title_unlock() -> String {
+        visor_core::i18n::pick(
+            "Enter your PIN",
+            "Ingresa tu PIN",
+            "PIN eingeben",
+            "Entrez votre code PIN",
+            "Digite seu PIN",
+            "Inserisci il PIN",
+        )
+        .to_string()
+    }
+
+    fn pin_title_create() -> String {
+        visor_core::i18n::pick(
+            "Create a PIN (4-8 digits)",
+            "Crea un PIN (4-8 dígitos)",
+            "PIN erstellen (4-8 Ziffern)",
+            "Créez un code PIN (4-8 chiffres)",
+            "Crie um PIN (4-8 dígitos)",
+            "Crea un PIN (4-8 cifre)",
+        )
+        .to_string()
+    }
+
+    fn pin_title_confirm() -> String {
+        visor_core::i18n::pick(
+            "Confirm the PIN",
+            "Confirma el PIN",
+            "PIN bestätigen",
+            "Confirmez le code PIN",
+            "Confirme o PIN",
+            "Confermare il PIN",
+        )
+        .to_string()
+    }
+
+    /// Arranca el flujo de desbloqueo (pide mostrar el cuadro de PIN).
+    pub fn start_unlock(&mut self) -> String {
+        self.pin_flow = Some(PinFlow::Unlock);
+        Self::pin_title_unlock()
+    }
+
+    /// Arranca el flujo de crear un PIN nuevo.
+    pub fn start_pin_setup(&mut self) -> String {
+        self.pin_flow = Some(PinFlow::New);
+        Self::pin_title_create()
+    }
+
+    /// Quita el PIN de la app por completo (sin pedir confirmación nativa).
+    pub fn clear_app_pin(&mut self) {
+        self.pin_hash = None;
+        self.app_locked = false;
+        if let Some(dir) = self.library.clone() {
+            prefs::save_pin_hash(&dir, None);
+        }
+        self.invalidate_frame();
+    }
+
+    /// Aplica el resultado del cuadro nativo de PIN. Si hace falta mostrar OTRO
+    /// cuadro a continuación (confirmar, o reintentar tras un error), devuelve
+    /// el título que debe mostrarse; si el flujo terminó (éxito, cancelado o
+    /// definitivamente fallido), devuelve `None`.
+    pub fn finish_pin_input(&mut self, res: PinResult) -> Option<String> {
+        use visor_core::i18n::pick;
+        let flow = self.pin_flow.take()?;
+        let PinResult::Submit(raw) = res else { return None };
+        let digits = raw.trim().to_string();
+        match flow {
+            PinFlow::Unlock => {
+                if self.pin_hash.as_deref() == Some(&Self::hash_pin(&digits)) {
+                    self.app_locked = false;
+                    self.invalidate_frame();
+                    None
+                } else {
+                    self.message = Some(pick("Wrong PIN", "PIN incorrecto", "Falscher PIN", "Code PIN incorrect", "PIN incorreto", "PIN sbagliato").to_string());
+                    Some(self.start_unlock())
+                }
+            }
+            PinFlow::New => {
+                if digits.len() < 4 || digits.len() > 8 || !digits.chars().all(|c| c.is_ascii_digit()) {
+                    self.message = Some(
+                        pick(
+                            "The PIN must be 4-8 digits",
+                            "El PIN debe tener 4-8 dígitos",
+                            "Der PIN muss 4-8 Ziffern haben",
+                            "Le code PIN doit comporter 4 à 8 chiffres",
+                            "O PIN deve ter 4-8 dígitos",
+                            "Il PIN deve avere 4-8 cifre",
+                        )
+                        .to_string(),
+                    );
+                    Some(self.start_pin_setup())
+                } else {
+                    self.pin_flow = Some(PinFlow::Confirm(digits));
+                    Some(Self::pin_title_confirm())
+                }
+            }
+            PinFlow::Confirm(first) => {
+                if digits == first {
+                    self.pin_hash = Some(Self::hash_pin(&first));
+                    if let Some(dir) = self.library.clone() {
+                        prefs::save_pin_hash(&dir, self.pin_hash.as_deref());
+                    }
+                    self.message = Some(pick("PIN set", "PIN creado", "PIN festgelegt", "Code PIN créé", "PIN criado", "PIN creato").to_string());
+                    None
+                } else {
+                    self.message = Some(
+                        pick(
+                            "The PINs don't match, try again",
+                            "Los PIN no coinciden, intenta de nuevo",
+                            "Die PINs stimmen nicht überein",
+                            "Les codes PIN ne correspondent pas",
+                            "Os PINs não coincidem, tente de novo",
+                            "I PIN non coincidono, riprova",
+                        )
+                        .to_string(),
+                    );
+                    Some(self.start_pin_setup())
+                }
+            }
+        }
     }
 
     fn persist_current_page(&mut self) {
@@ -1205,6 +1888,34 @@ impl Screen {
 
     pub fn is_creating_folder(&self) -> bool {
         self.folder_input_open
+    }
+
+    /// Hay un PDF esperando que se le dé su contraseña.
+    pub fn is_asking_password(&self) -> bool {
+        self.pending_password_path.is_some()
+    }
+
+    /// Cancela la espera de contraseña sin reintentar abrir nada (p. ej. si la
+    /// plataforma no pudo mostrar el cuadro nativo).
+    pub fn cancel_password_input(&mut self) {
+        self.pending_password_path = None;
+    }
+
+    /// Aplica el resultado del cuadro nativo de contraseña: si se canceló, deja de
+    /// pedirla (el PDF no se abre); si se envió una, reintenta abrir con ella
+    /// (puede volver a pedirla si la contraseña sigue sin servir).
+    pub fn finish_password_input(&mut self, res: PasswordResult, notify: Box<dyn Fn() + Send + Sync>) -> bool {
+        let Some(path) = self.pending_password_path.clone() else { return false };
+        match res {
+            PasswordResult::Cancel => {
+                self.pending_password_path = None;
+                true
+            }
+            PasswordResult::Submit(pw) => {
+                self.open_with_password(&path, &pw, notify);
+                true
+            }
+        }
     }
 
     pub fn cancel_folder_input(&mut self) {
@@ -1360,8 +2071,16 @@ impl Screen {
         Ok(dest)
     }
 
-    fn count_folder_items(dir: &Path) -> usize {
-        std::fs::read_dir(dir)
+    fn count_folder_items(&mut self, dir: &Path) -> usize {
+        // Mientras la propia carpeta no cambie de fecha (nada se añadió/quitó), no hace
+        // falta releer su contenido entero cada vez que se repinta la biblioteca.
+        let seen = std::fs::symlink_metadata(dir).ok().and_then(|m| m.modified().ok());
+        if let (Some(seen), Some((cached_seen, count))) = (seen, self.folder_count_cache.get(dir)) {
+            if seen == *cached_seen {
+                return *count;
+            }
+        }
+        let count = std::fs::read_dir(dir)
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
                     .filter(|e| {
@@ -1370,13 +2089,21 @@ impl Screen {
                             return false;
                         }
                         match e.metadata() {
-                            Ok(md) => md.is_dir() || name.to_lowercase().ends_with(".pdf"),
+                            Ok(md) => {
+                                md.is_dir()
+                                    || name.to_lowercase().ends_with(".pdf")
+                                    || name.to_lowercase().ends_with(".epub")
+                            }
                             Err(_) => false,
                         }
                     })
                     .count()
             })
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if let Some(seen) = seen {
+            self.folder_count_cache.insert(dir.to_path_buf(), (seen, count));
+        }
+        count
     }
 
     fn schedule_autosave(&mut self) {
@@ -1390,6 +2117,11 @@ impl Screen {
     /// Vuelve a leer la carpeta activa de la biblioteca (carpetas primero A-Z,
     /// luego PDFs más recientes primero).
     pub fn refresh_library(&mut self) {
+        if let Some(q) = self.library_search_query.clone() {
+            self.entries = self.search_library(&q);
+            self.confirm = None;
+            return;
+        }
         let Some(dir) = self.active_library_dir() else { return };
         if self.current_dir.as_ref().is_some_and(|d| !d.is_dir()) {
             self.current_dir = None;
@@ -1405,33 +2137,64 @@ impl Screen {
                 if file.starts_with('.') {
                     continue;
                 }
-                let Ok(md) = e.metadata() else { continue };
-                let modified = md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                if md.is_dir() {
-                    let item_count = Self::count_folder_items(&path);
+                // `symlink_metadata` (lstat) nunca sigue el enlace: es local y rápida
+                // incluso para archivos cuyo destino vive en almacenamiento compartido
+                // (FUSE), a diferencia de `metadata()` (stat), que si el archivo es un
+                // enlace simbólico tiene que resolver y consultar la ruta real.
+                let Ok(link_md) = std::fs::symlink_metadata(&path) else { continue };
+                if link_md.is_dir() {
+                    let item_count = self.count_folder_items(&path);
                     folders.push(Entry {
                         path,
                         name: file,
                         is_dir: true,
                         item_count,
                         size: 0,
-                        modified,
+                        modified: link_md.modified().unwrap_or(SystemTime::UNIX_EPOCH),
                     });
-                } else if file.to_lowercase().ends_with(".pdf") {
-                    let name = file[..file.len() - 4].to_string();
-                    pdfs.push(Entry {
-                        path,
-                        name,
-                        is_dir: false,
-                        item_count: 0,
-                        size: md.len(),
-                        modified,
-                    });
+                    continue;
                 }
+                if !(file.to_lowercase().ends_with(".pdf") || file.to_lowercase().ends_with(".epub")) {
+                    continue;
+                }
+                let name = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| file.clone());
+                let (size, modified) = if link_md.is_symlink() {
+                    let link_seen = link_md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    match self.link_meta_cache.get(&path) {
+                        Some((seen, size, modified)) if *seen == link_seen => (*size, *modified),
+                        _ => {
+                            // Primera vez que se ve esta carpeta (o el enlace cambió):
+                            // un único viaje al almacenamiento compartido, y se recuerda.
+                            let Ok(real_md) = std::fs::metadata(&path) else { continue };
+                            let size = real_md.len();
+                            let modified = real_md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            self.link_meta_cache.insert(path.clone(), (link_seen, size, modified));
+                            (size, modified)
+                        }
+                    }
+                } else {
+                    let Ok(md) = std::fs::metadata(&path) else { continue };
+                    (md.len(), md.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+                };
+                pdfs.push(Entry {
+                    path,
+                    name,
+                    is_dir: false,
+                    item_count: 0,
+                    size,
+                    modified,
+                });
             }
         }
         folders.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        pdfs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+        pdfs.sort_by(|a, b| {
+            let fa = self.is_favorite(&a.path);
+            let fb = self.is_favorite(&b.path);
+            fb.cmp(&fa).then_with(|| b.modified.cmp(&a.modified)).then_with(|| a.name.cmp(&b.name))
+        });
         folders.extend(pdfs);
         self.entries = folders;
         self.confirm = None;
@@ -1443,13 +2206,40 @@ impl Screen {
 
     pub fn set_importing(&mut self, busy: bool) {
         self.importing = busy;
+        if !busy {
+            self.import_progress = None;
+        }
+    }
+
+    /// Actualiza el progreso del import de carpeta en curso. Devuelve `true` si cambió
+    /// (para que el llamador sepa si hace falta repintar).
+    pub fn set_import_progress(&mut self, progress: Option<(u32, u32)>) -> bool {
+        if self.import_progress != progress {
+            self.import_progress = progress;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn open(&mut self, path: &Path, notify: Box<dyn Fn() + Send + Sync>) {
-        let opened = visor_core::motor::sync::guard(|| Viewer::open(path, notify))
+        self.open_with_password(path, "", notify);
+    }
+
+    /// Igual que `open`, pero probando la contraseña dada (vacía = sin contraseña).
+    /// Si el PDF está protegido y la contraseña no sirve (o no se dio ninguna),
+    /// se guarda en `pending_password_path` para que la plataforma pida una con
+    /// `is_asking_password()`/`finish_password_input()`, sin mostrarlo como error.
+    pub fn open_with_password(&mut self, path: &Path, password: &str, notify: Box<dyn Fn() + Send + Sync>) {
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("epub")) {
+            self.open_epub(path);
+            return;
+        }
+        let opened = visor_core::motor::sync::guard(|| Viewer::open_with_password(path, password.as_bytes(), notify))
             .unwrap_or_else(|| Err(visor_core::motor::Error::invalid("fallo interno")));
         match opened {
             Ok(v) => {
+                self.pending_password_path = None;
                 if let Some(e) = self.save() {
                     self.message = Some(e);
                 }
@@ -1497,7 +2287,255 @@ impl Screen {
                     }
                 }
             }
+            Err(visor_core::motor::Error::Password) => {
+                self.pending_password_path = Some(path.to_path_buf());
+                if !password.is_empty() {
+                    // Ya se había intentado una contraseña y no sirvió.
+                    self.message = Some(visor_core::i18n::pick(
+                        "Wrong password, try again",
+                        "Contraseña incorrecta, inténtalo de nuevo",
+                        "Falsches Passwort, versuch's noch mal",
+                        "Mot de passe incorrect, réessaie",
+                        "Senha incorreta, tente de novo",
+                        "Password sbagliata, riprova",
+                    ).to_string());
+                }
+            }
             Err(e) => self.message = Some(format!("No se pudo abrir el PDF: {e}")),
+        }
+    }
+
+    /// Abre un EPUB: lo descomprime, extrae los capítulos como texto plano
+    /// (sin CSS ni imágenes todavía) y cierra el visor de PDF si había uno.
+    fn open_epub(&mut self, path: &Path) {
+        match crate::epub::EpubBook::load(path) {
+            Ok(book) => {
+                if let Some(e) = self.save() {
+                    self.message = Some(e);
+                }
+                self.viewer = None;
+                self.epub = Some(EpubReaderState {
+                    title: book.title,
+                    chapters: book.chapters,
+                    toc: book.toc,
+                    chapter: 0,
+                    scroll: 0.0,
+                    max_scroll: 0.0,
+                    wrap_cache: None,
+                });
+                self.doc_path = Some(path.to_path_buf());
+                self.message = None;
+                self.fling = None;
+                self.popover = None;
+                self.sidebar_open = false;
+                self.gestures.cancel();
+                if self.library.as_ref().is_some_and(|d| path.starts_with(d)) {
+                    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+                        let _ = f.set_modified(SystemTime::now());
+                    }
+                }
+            }
+            Err(e) => self.message = Some(format!("No se pudo abrir el EPUB: {e}")),
+        }
+    }
+
+    fn epub_prev_chapter(&mut self) {
+        if let Some(epub) = self.epub.as_mut() {
+            if epub.chapter > 0 {
+                epub.chapter -= 1;
+                epub.scroll = 0.0;
+                epub.wrap_cache = None;
+                self.invalidate_frame();
+            }
+        }
+    }
+
+    fn epub_next_chapter(&mut self) {
+        if let Some(epub) = self.epub.as_mut() {
+            if epub.chapter + 1 < epub.chapters.len() {
+                epub.chapter += 1;
+                epub.scroll = 0.0;
+                epub.wrap_cache = None;
+                self.invalidate_frame();
+            }
+        }
+    }
+
+    /// Salta directo a `chapter` (desde el sumario).
+    fn epub_goto_chapter(&mut self, chapter: usize) {
+        if let Some(epub) = self.epub.as_mut() {
+            if chapter < epub.chapters.len() && chapter != epub.chapter {
+                epub.chapter = chapter;
+                epub.scroll = 0.0;
+                epub.wrap_cache = None;
+                self.invalidate_frame();
+            }
+        }
+        self.popover = None;
+    }
+
+    /// Reparte las palabras de `runs` en renglones que no superen `max_w`, devolviendo
+    /// para cada renglón la lista de palabras ya ubicadas (x relativa, texto, negrita, atenuada).
+    fn wrap_runs(
+        t: &mut Text,
+        bold: &mut Text,
+        runs: &[crate::epub::Run],
+        max_w: f32,
+        size: f32,
+        prefix: Option<&str>,
+        quote: bool,
+    ) -> Vec<Vec<EpubWord>> {
+        let mut lines: Vec<Vec<EpubWord>> = Vec::new();
+        let mut cur: Vec<EpubWord> = Vec::new();
+        let mut x = 0.0f32;
+        let space_w = t.width(" ", size).max(1.0);
+
+        let push_word = |word: &str, is_bold: bool, muted: bool, cur: &mut Vec<EpubWord>, x: &mut f32, lines: &mut Vec<Vec<EpubWord>>| {
+            if word.is_empty() {
+                return;
+            }
+            let w = if is_bold { bold.width(word, size) } else { t.width(word, size) };
+            if *x > 0.0 && *x + space_w + w > max_w {
+                lines.push(std::mem::take(cur));
+                *x = 0.0;
+            }
+            if *x > 0.0 {
+                *x += space_w;
+            }
+            cur.push((*x, word.to_string(), is_bold, muted));
+            *x += w;
+        };
+        if let Some(p) = prefix {
+            push_word(p, false, quote, &mut cur, &mut x, &mut lines);
+        }
+        for run in runs {
+            for word in run.text.split_whitespace() {
+                push_word(word, run.bold, quote || run.italic, &mut cur, &mut x, &mut lines);
+            }
+        }
+        if !cur.is_empty() {
+            lines.push(cur);
+        }
+        if lines.is_empty() {
+            lines.push(Vec::new());
+        }
+        lines
+    }
+
+    /// Convierte los bloques del capítulo actual en renglones e imágenes ya
+    /// maquetados (tamaño de letra por título, sangría en listas/citas,
+    /// viñeta en los puntos de lista, imágenes decodificadas y escaladas al
+    /// ancho de lectura).
+    fn build_epub_layout(&mut self, chapter_idx: usize, text_w: f32, s: f32) -> (Vec<EpubRenderItem>, f32) {
+        let blocks = match self.epub.as_ref() {
+            Some(e) => e.chapters.get(chapter_idx).cloned().unwrap_or_default(),
+            None => return (Vec::new(), 0.0),
+        };
+        let base_sz = 16.5 * s;
+        let mut items = Vec::new();
+        let mut y = 16.0 * s;
+        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return (items, y) };
+        for block in &blocks {
+            use crate::epub::Block;
+            match block {
+                Block::Image(data) => {
+                    if let Ok(img) = visor_core::motor::annot::decode_image(data) {
+                        if img.width > 0 && img.height > 0 {
+                            let scale = (text_w / img.width as f32).min(1.0);
+                            let draw_w = img.width as f32 * scale;
+                            let draw_h = img.height as f32 * scale;
+                            items.push(EpubRenderItem::Image { w: img.width, h: img.height, rgba: img.rgba, draw_w, draw_h });
+                            y += draw_h + 18.0 * s;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let (runs, size, indent, prefix, quote): (&[crate::epub::Run], f32, f32, Option<&str>, bool) = match block {
+                Block::Heading(lv, runs) => {
+                    let sz = match lv {
+                        1 => base_sz * 1.55,
+                        2 => base_sz * 1.35,
+                        3 => base_sz * 1.2,
+                        _ => base_sz * 1.08,
+                    };
+                    (runs, sz, 0.0, None, false)
+                }
+                Block::Paragraph(runs) => (runs, base_sz, 0.0, None, false),
+                Block::ListItem(runs) => (runs, base_sz, 22.0 * s, Some("•"), false),
+                Block::Blockquote(runs) => (runs, base_sz, 22.0 * s, None, true),
+                Block::Image(_) => unreachable!(),
+            };
+            let lines = Self::wrap_runs(t, bold, runs, (text_w - indent).max(20.0), size, prefix, quote);
+            let line_h = size * 1.5;
+            for words in lines {
+                items.push(EpubRenderItem::Line { words, size, x0: indent });
+                y += line_h;
+            }
+            y += base_sz * 0.55;
+        }
+        (items, y)
+    }
+
+    /// Pinta el capítulo actual con formato real (títulos, negrita, cursiva
+    /// atenuada, listas, citas e imágenes), con desplazamiento vertical
+    /// continuo (sin paginación todavía).
+    fn paint_epub(&mut self, buf: &mut [u32], w: usize, h: usize, bar: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        cv.fill(0, bar as i32, w as i32, h as i32, CANVAS_BG());
+        let pad_x = (28.0 * s).min(w as f32 * 0.12);
+        let text_w = (w as f32 - pad_x * 2.0).max(40.0);
+
+        let chapter_idx = match self.epub.as_ref() {
+            Some(e) => e.chapter,
+            None => return,
+        };
+        let cache_ok = self
+            .epub
+            .as_ref()
+            .and_then(|e| e.wrap_cache.as_ref())
+            .is_some_and(|c| c.0 == chapter_idx && (c.1 - text_w).abs() < 0.5);
+        if !cache_ok {
+            let (items, content_h) = self.build_epub_layout(chapter_idx, text_w, s);
+            if let Some(e) = self.epub.as_mut() {
+                let view_h = (h - bar) as f32;
+                e.max_scroll = (content_h - view_h).max(0.0) as f64;
+                e.scroll = e.scroll.clamp(0.0, e.max_scroll);
+                e.wrap_cache = Some((chapter_idx, text_w, items));
+            }
+        }
+
+        let scroll = self.epub.as_ref().map(|e| e.scroll).unwrap_or(0.0) as f32;
+        let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
+        let Some(items) = self.epub.as_ref().and_then(|e| e.wrap_cache.as_ref()).map(|c| &c.2) else { return };
+        let top = bar as f32 + 16.0 * s - scroll;
+        let mut y = top;
+        for item in items {
+            match item {
+                EpubRenderItem::Line { words, size, x0 } => {
+                    let line_h = size * 1.5;
+                    let draw_y = y + line_h;
+                    if draw_y >= bar as f32 - line_h && draw_y <= h as f32 + line_h {
+                        for (wx, text, is_bold, muted) in words {
+                            let color = if *muted { TEXT_SECONDARY() } else { TEXT_PRIMARY() };
+                            if *is_bold {
+                                bold.draw(&mut cv, pad_x + x0 + wx, draw_y, text, *size, color);
+                            } else {
+                                t.draw(&mut cv, pad_x + x0 + wx, draw_y, text, *size, color);
+                            }
+                        }
+                    }
+                    y += line_h;
+                }
+                EpubRenderItem::Image { w: iw, h: ih, rgba, draw_w, draw_h } => {
+                    if y + *draw_h >= bar as f32 && y <= h as f32 {
+                        blit_rgba(&mut cv, pad_x + (text_w - draw_w) * 0.5, y, *draw_w, *draw_h, *iw, *ih, rgba);
+                    }
+                    y += draw_h + 18.0 * s;
+                }
+            }
         }
     }
 
@@ -1634,7 +2672,8 @@ impl Screen {
         self.autosave_at = None;
         self.state_save_at = None;
         self.doc_path = None;
-        if self.viewer.take().is_none() {
+        let had_doc = self.viewer.take().is_some() || self.epub.take().is_some();
+        if !had_doc {
             return false;
         }
         self.fling = None;
@@ -1649,7 +2688,7 @@ impl Screen {
     }
 
     pub fn has_document(&self) -> bool {
-        self.viewer.is_some()
+        self.viewer.is_some() || self.epub.is_some()
     }
 
     /// Hay un cuadro de texto nativo abierto pendiente de confirmación.
@@ -1711,6 +2750,95 @@ impl Screen {
                 self.start_search(&q);
                 true
             }
+        }
+    }
+
+    /// Hay un cuadro nativo de búsqueda de biblioteca abierto esperando respuesta.
+    pub fn is_searching_library_input(&self) -> bool {
+        self.library_search_input_open
+    }
+
+    /// Cancela la espera del cuadro nativo de búsqueda de biblioteca.
+    pub fn cancel_library_search_input(&mut self) {
+        self.library_search_input_open = false;
+    }
+
+    /// Consulta activa de búsqueda en la biblioteca, si hay una.
+    pub fn library_search_query(&self) -> Option<&str> {
+        self.library_search_query.as_deref()
+    }
+
+    /// Aplica el resultado devuelto por el cuadro nativo de búsqueda de biblioteca:
+    /// filtra `entries` por nombre en TODAS las subcarpetas (no solo la actual).
+    pub fn finish_library_search_input(&mut self, res: SearchResult) -> bool {
+        self.library_search_input_open = false;
+        match res {
+            SearchResult::Cancel => false,
+            SearchResult::Clear => {
+                self.library_search_query = None;
+                self.refresh_library();
+                true
+            }
+            SearchResult::Query(q) => {
+                let q = q.trim().to_string();
+                self.library_search_query = if q.is_empty() { None } else { Some(q) };
+                self.refresh_library();
+                true
+            }
+        }
+    }
+
+    /// Quita el filtro de búsqueda de biblioteca y vuelve a la navegación normal.
+    pub fn clear_library_search(&mut self) {
+        self.library_search_query = None;
+        self.refresh_library();
+        self.invalidate_frame();
+    }
+
+    /// Recorre toda la biblioteca (recursivo, todas las subcarpetas) buscando PDF/EPUB
+    /// cuyo nombre contenga `query` (sin distinguir mayúsculas/acentos simples).
+    fn search_library(&self, query: &str) -> Vec<Entry> {
+        let Some(root) = self.library.clone() else { return Vec::new() };
+        let q = query.to_lowercase();
+        let mut out = Vec::new();
+        Self::walk_search(&root, &q, &mut out);
+        out.sort_by(|a, b| {
+            let fa = self.is_favorite(&a.path);
+            let fb = self.is_favorite(&b.path);
+            fb.cmp(&fa).then_with(|| b.modified.cmp(&a.modified)).then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    fn walk_search(dir: &Path, query_lower: &str, out: &mut Vec<Entry>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            let Some(file) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else { continue };
+            if file.starts_with('.') {
+                continue;
+            }
+            let Ok(link_md) = std::fs::symlink_metadata(&path) else { continue };
+            if link_md.is_dir() {
+                Self::walk_search(&path, query_lower, out);
+                continue;
+            }
+            let lower = file.to_lowercase();
+            if !(lower.ends_with(".pdf") || lower.ends_with(".epub")) {
+                continue;
+            }
+            if !lower.contains(query_lower) {
+                continue;
+            }
+            let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| file.clone());
+            let (size, modified) = if link_md.is_symlink() {
+                std::fs::metadata(&path)
+                    .map(|m| (m.len(), m.modified().unwrap_or(SystemTime::UNIX_EPOCH)))
+                    .unwrap_or((0, SystemTime::UNIX_EPOCH))
+            } else {
+                (link_md.len(), link_md.modified().unwrap_or(SystemTime::UNIX_EPOCH))
+            };
+            out.push(Entry { path, name, is_dir: false, item_count: 0, size, modified });
         }
     }
 
@@ -1805,6 +2933,37 @@ impl Screen {
         }
     }
 
+    /// Pintura la pantalla completa mientras la app está bloqueada: solo el botón «Desbloquear».
+    fn paint_lock_screen(&mut self, buf: &mut [u32], w: usize, h: usize) {
+        let s = self.scale as f32;
+        let mut cv = Canvas { px: buf, w, h };
+        cv.fill(0, 0, w as i32, h as i32, CANVAS_BG());
+        let (wf, hf) = (w as f32, h as f32);
+
+        let icon_r = 34.0 * s;
+        let icon_cy = hf * 0.42;
+        fill_circle(&mut cv, wf * 0.5, icon_cy, icon_r, SURFACE_ALT(), 255);
+        stroke_circle(&mut cv, wf * 0.5, icon_cy, icon_r, (1.4 * s).max(1.0), BORDER(), 255);
+        icon_bookmark(&mut cv, wf * 0.5, icon_cy, s * 1.1, true, ACCENT);
+
+        let Some(bold) = self.bold.as_mut() else { return };
+        let title = visor_core::i18n::pick("App locked", "App bloqueada", "App gesperrt", "App verrouillée", "App bloqueado", "App bloccata");
+        let sz = 18.0 * s;
+        let tw = bold.width(title, sz);
+        bold.draw(&mut cv, (wf - tw) * 0.5, icon_cy + icon_r + 40.0 * s, title, sz, TEXT_PRIMARY());
+
+        let bw = (240.0 * s).min(wf - 48.0 * s);
+        let bh = 48.0 * s;
+        let bx = (wf - bw) * 0.5;
+        let by = icon_cy + icon_r + 70.0 * s;
+        fill_rrect(&mut cv, bx, by, bw, bh, bh * 0.5, ACCENT, 255);
+        let lbl = visor_core::i18n::pick("Unlock", "Desbloquear", "Entsperren", "Déverrouiller", "Desbloquear", "Sblocca");
+        let lsz = 15.5 * s;
+        let lw = bold.width(lbl, lsz);
+        bold.draw(&mut cv, bx + (bw - lw) * 0.5, by + bh * 0.5 + lsz * 0.36, lbl, lsz, 0xFFFFFF);
+        self.buttons.push((Button::Unlock, [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
+    }
+
     /// Pinta la pantalla entera en `buf` (w×h). Devuelve cuándo volver a pintar.
     ///
     /// Durante el dibujo en vivo con bolígrafo o subrayador (sin scroll, zoom ni
@@ -1816,9 +2975,21 @@ impl Screen {
         self.width = w as f64;
         self.height = h as f64;
 
+        if self.app_locked {
+            self.buttons.clear();
+            self.paint_lock_screen(buf, w, h);
+            return None;
+        }
+
         if self.try_paint_live_stroke(buf, w, h, bar) {
             return self.next_wake(None);
         }
+
+        // Se limpia una sola vez por fotograma, ANTES de pintar nada: si se limpiara
+        // dentro de `paint_bar` (como antes), borraba los botones que `paint_library`
+        // ya había registrado (p. ej. el «+» flotante), dejándolos sin acción al tocar.
+        self.buttons.clear();
+        self.page_btn_rect = None;
 
         let mut wake = None;
         if let Some(v) = self.viewer.as_mut() {
@@ -1864,10 +3035,12 @@ impl Screen {
                     v.want_thumbnails(1, 0);
                 }
             }
+        } else if self.epub.is_some() {
+            self.paint_epub(buf, w, h, bar);
         } else if self.library.is_some() {
             self.paint_library(buf, w, h, bar);
         } else {
-            buf[bar * w..h * w].fill(CANVAS_BG);
+            buf[bar * w..h * w].fill(CANVAS_BG());
             self.paint_welcome(buf, w, h);
         }
         self.paint_bar(buf, w, h, bar);
@@ -2146,6 +3319,46 @@ impl Screen {
             }
             return;
         }
+        if *tool == Ink::Shape {
+            let a = pts[0];
+            let b = *pts.last().unwrap_or(&a);
+            let (ax, ay) = (a.0 as f32, (a.1 + bar as f64) as f32);
+            let (bx, by) = (b.0 as f32, (b.1 + bar as f64) as f32);
+            if (ax - bx).abs() < 1.0 && (ay - by).abs() < 1.0 {
+                return;
+            }
+            let (width, _) = self.stroke_style(Ink::Shape);
+            let col = self.pen_palette[self.pen_color];
+            let t = (width as f32).max(1.2);
+            let mut cv = Canvas { px: buf, w, h };
+            match self.shape_kind {
+                visor_core::motor::annot::Shape::Rect => {
+                    let (x0, x1) = (ax.min(bx), ax.max(bx));
+                    let (y0, y1) = (ay.min(by), ay.max(by));
+                    stroke_rrect(&mut cv, x0, y0, x1 - x0, y1 - y0, 1.5, t, col, 235);
+                }
+                visor_core::motor::annot::Shape::Ellipse => {
+                    let (cx, cy) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+                    let (rx, ry) = ((bx - ax).abs() * 0.5, (by - ay).abs() * 0.5);
+                    let segs = 48usize;
+                    for i in 0..segs {
+                        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
+                        let a1 = ((i + 1) as f32 / segs as f32) * std::f32::consts::TAU;
+                        draw_line(&mut cv, cx + rx * a0.cos(), cy + ry * a0.sin(), cx + rx * a1.cos(), cy + ry * a1.sin(), t, col, 235);
+                    }
+                }
+                visor_core::motor::annot::Shape::Line => {
+                    draw_line(&mut cv, ax, ay, bx, by, t, col, 235);
+                }
+                visor_core::motor::annot::Shape::Arrow => {
+                    draw_line(&mut cv, ax, ay, bx, by, t, col, 235);
+                    let [w1, w2] = visor_core::motor::annot::arrow_head((ax as f64, ay as f64), (bx as f64, by as f64), width);
+                    draw_line(&mut cv, w1.0 as f32, w1.1 as f32, bx, by, t, col, 235);
+                    draw_line(&mut cv, w2.0 as f32, w2.1 as f32, bx, by, t, col, 235);
+                }
+            }
+            return;
+        }
         let (width, _) = self.stroke_style(*tool);
         let color = match *tool {
             Ink::Highlighter => self.hl_palette[self.hl_color],
@@ -2268,8 +3481,8 @@ impl Screen {
         let Some(t) = self.text.as_mut() else { return };
         let sz = 13.0 * s;
         let items: [(LassoAction, &str, u32); 3] = [
-            (LassoAction::Copy, visor_core::i18n::pick("Copy", "Copiar", "Kopieren", "Copier", "Copiar", "Copia"), TEXT_PRIMARY),
-            (LassoAction::Duplicate, visor_core::i18n::pick("Duplicate", "Duplicar", "Duplizieren", "Dupliquer", "Duplicar", "Duplica"), TEXT_PRIMARY),
+            (LassoAction::Copy, visor_core::i18n::pick("Copy", "Copiar", "Kopieren", "Copier", "Copiar", "Copia"), TEXT_PRIMARY()),
+            (LassoAction::Duplicate, visor_core::i18n::pick("Duplicate", "Duplicar", "Duplizieren", "Dupliquer", "Duplicar", "Duplica"), TEXT_PRIMARY()),
             (LassoAction::Delete, visor_core::i18n::pick("Delete", "Borrar", "Löschen", "Supprimer", "Excluir", "Elimina"), 0xF87171),
         ];
         let pad_x = 12.0 * s;
@@ -2294,15 +3507,15 @@ impl Screen {
         };
 
         let mut cv = Canvas { px: buf, w, h };
-        fill_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, TOOL_BAR_BG, 252);
-        stroke_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, (1.1 * s).max(1.0), BORDER, 255);
+        fill_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, TOOL_BAR_BG(), 252);
+        stroke_rrect(&mut cv, mx, my, mw, mh, 11.0 * s, (1.1 * s).max(1.0), BORDER(), 255);
         self.lasso_menu_rect = Some([mx as f64, my as f64, (mx + mw) as f64, (my + mh) as f64]);
 
         let mut cx = mx + outer;
         for ((act, lbl, col), w_btn) in items.iter().zip(&widths) {
             let bx = cx;
             let by = my + outer;
-            fill_rrect(&mut cv, bx, by, *w_btn, btn_h, 8.0 * s, SURFACE_ALT, 210);
+            fill_rrect(&mut cv, bx, by, *w_btn, btn_h, 8.0 * s, SURFACE_ALT(), 210);
             let tw = t.width(lbl, sz);
             t.draw(&mut cv, bx + (*w_btn - tw) * 0.5, by + btn_h * 0.5 + sz * 0.36, lbl, sz, *col);
             self.lasso_menu_hits
@@ -2351,8 +3564,8 @@ impl Screen {
         }
         let mut cv = Canvas { px: buf, w, h };
         fill_rrect(&mut cv, x, y, pw, ph, ph * 0.5, 0x181A20, 225);
-        stroke_rrect(&mut cv, x, y, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 200);
-        t.draw(&mut cv, x + 13.0 * s, y + ph * 0.5 + sz * 0.35, &label, sz, TEXT_PRIMARY);
+        stroke_rrect(&mut cv, x, y, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER(), 200);
+        t.draw(&mut cv, x + 13.0 * s, y + ph * 0.5 + sz * 0.35, &label, sz, TEXT_PRIMARY());
     }
 
     // ------------------------------------------------------------------
@@ -2375,8 +3588,8 @@ impl Screen {
 
         let mut cv = Canvas { px: buf, w, h };
         // Fondo del panel lateral.
-        cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG);
-        cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER);
+        cv.fill(0, bar as i32, sw as i32, h as i32, SIDEBAR_BG());
+        cv.fill((sw - (1.0 * s).max(1.0)) as i32, bar as i32, sw as i32, h as i32, BORDER());
 
         // Cabecera + 2 filas de acciones (+ Blanca / Duplicar y ↑ / ↓ / ↻ / 🗑).
         let hh = 42.0 * s;
@@ -2480,9 +3693,18 @@ impl Screen {
                             pth + border_w,
                             card_r,
                             border_w,
-                            if is_cur { ACCENT } else { BORDER },
+                            if is_cur { ACCENT } else { BORDER() },
                             255,
                         );
+                    }
+                    // Insignia de marcador manual (bandera) en la esquina superior derecha.
+                    if self.is_page_bookmarked(i) {
+                        let bw2 = 16.0 * s;
+                        let bx = (x0 + tw - bw2 - 4.0 * s).max(x0);
+                        let by = y.max(list_y) + 4.0 * s;
+                        if by + bw2 <= h as f32 {
+                            icon_bookmark(&mut cv, bx + bw2 * 0.5, by + bw2 * 0.5, s * 0.46, true, ACCENT);
+                        }
                     }
                 }
                 // Pastilla con el número de página debajo de cada miniatura.
@@ -2499,7 +3721,7 @@ impl Screen {
                             fill_rrect(&mut cv, px, ly, pw, ph, ph * 0.5, ACCENT, 255);
                             t.draw(&mut cv, px + (pw - lw) * 0.5, ly + ph * 0.5 + sz * 0.35, &num, sz, 0xFFFFFF);
                         } else {
-                            t.draw(&mut cv, x0 + (tw - lw) * 0.5, ly + 13.0 * s, &num, sz, TEXT_SECONDARY);
+                            t.draw(&mut cv, x0 + (tw - lw) * 0.5, ly + 13.0 * s, &num, sz, TEXT_SECONDARY());
                         }
                     }
                 }
@@ -2508,20 +3730,20 @@ impl Screen {
         }
 
         // Cabecera + botones rápidos (+ Blanca / Duplicar) pintados encima para recortar el scroll.
-        cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, list_y as i32, SIDEBAR_BG);
-        cv.fill(0, (list_y - (1.0 * s).max(1.0)) as i32, sw as i32, list_y as i32, DIVIDER);
+        cv.fill(0, header_y as i32, (sw - (1.0 * s).max(1.0)) as i32, list_y as i32, SIDEBAR_BG());
+        cv.fill(0, (list_y - (1.0 * s).max(1.0)) as i32, sw as i32, list_y as i32, DIVIDER());
         if let Some(b) = self.bold.as_mut() {
             let pages_lbl = visor_core::i18n::pick("Pages", "Páginas", "Seiten", "Pages", "Páginas", "Pagine");
             let title = format!("{pages_lbl} ({n})");
             let sz = 13.5 * s;
-            b.draw(&mut cv, 14.0 * s, header_y + hh * 0.5 + sz * 0.35, &title, sz, TEXT_PRIMARY);
+            b.draw(&mut cv, 14.0 * s, header_y + hh * 0.5 + sz * 0.35, &title, sz, TEXT_PRIMARY());
         }
         // Botón cerrar `×` en la cabecera del panel.
         let cs = 28.0 * s;
         let cx0 = sw - cs - 8.0 * s;
         let cy0 = header_y + (hh - cs) * 0.5;
-        fill_rrect(&mut cv, cx0, cy0, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-        icon_close(&mut cv, cx0 + cs * 0.5, cy0 + cs * 0.5, s * 0.85, TEXT_SECONDARY);
+        fill_rrect(&mut cv, cx0, cy0, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+        icon_close(&mut cv, cx0 + cs * 0.5, cy0 + cs * 0.5, s * 0.85, TEXT_SECONDARY());
         self.sidebar_close_rect = Some([cx0 as f64, cy0 as f64, (cx0 + cs) as f64, (cy0 + cs) as f64]);
 
         // Fila 1 de accesos rápidos: [+ Blanca] y [Duplicar].
@@ -2534,18 +3756,18 @@ impl Screen {
         let ax1 = apad + abw + agap;
         fill_rrect(&mut cv, ax0, aby, abw, abh, 8.0 * s, ACCENT_SOFT, 255);
         stroke_rrect(&mut cv, ax0, aby, abw, abh, 8.0 * s, (1.1 * s).max(1.0), ACCENT, 210);
-        fill_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, SURFACE_ALT, 255);
-        stroke_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, 200);
+        fill_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, SURFACE_ALT(), 255);
+        stroke_rrect(&mut cv, ax1, aby, abw, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER(), 200);
         if let Some(t) = self.text.as_mut() {
             let asz = 11.5 * s;
             let blank_lbl = visor_core::i18n::pick("+ Blank", "+ Blanca", "+ Leer", "+ Vierge", "+ Em branco", "+ Vuota");
             let dup_lbl = visor_core::i18n::pick("Duplicate", "Duplicar", "Duplizieren", "Dupliquer", "Duplicar", "Duplica");
             let l1 = t.fit(blank_lbl, asz, abw - 8.0 * s);
             let w1 = t.width(&l1, asz);
-            t.draw(&mut cv, ax0 + (abw - w1) * 0.5, aby + abh * 0.5 + asz * 0.35, &l1, asz, TEXT_PRIMARY);
+            t.draw(&mut cv, ax0 + (abw - w1) * 0.5, aby + abh * 0.5 + asz * 0.35, &l1, asz, TEXT_PRIMARY());
             let l2 = t.fit(dup_lbl, asz, abw - 8.0 * s);
             let w2 = t.width(&l2, asz);
-            t.draw(&mut cv, ax1 + (abw - w2) * 0.5, aby + abh * 0.5 + asz * 0.35, &l2, asz, TEXT_PRIMARY);
+            t.draw(&mut cv, ax1 + (abw - w2) * 0.5, aby + abh * 0.5 + asz * 0.35, &l2, asz, TEXT_PRIMARY());
         }
         self.sidebar_add_blank_rect = Some([ax0 as f64, aby as f64, (ax0 + abw) as f64, (aby + abh) as f64]);
         self.sidebar_dup_rect = Some([ax1 as f64, aby as f64, (ax1 + abw) as f64, (aby + abh) as f64]);
@@ -2561,23 +3783,23 @@ impl Screen {
         let cy2 = r2y + abh * 0.5;
 
         // Subir página (↑)
-        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, if can_up { 255 } else { 120 });
-        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, if can_up { 190 } else { 90 });
-        icon_arrow_up(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_up { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT(), if can_up { 255 } else { 120 });
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER(), if can_up { 190 } else { 90 });
+        icon_arrow_up(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_up { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.sidebar_move_up_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
         rx += r2w + agap;
 
         // Bajar página (↓)
-        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, if can_down { 255 } else { 120 });
-        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, if can_down { 190 } else { 90 });
-        icon_arrow_down(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_down { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT(), if can_down { 255 } else { 120 });
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER(), if can_down { 190 } else { 90 });
+        icon_arrow_down(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, if can_down { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.sidebar_move_down_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
         rx += r2w + agap;
 
         // Girar 90° (↻)
-        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT, 255);
-        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER, 190);
-        icon_rotate_cw(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, TEXT_PRIMARY);
+        fill_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, SURFACE_ALT(), 255);
+        stroke_rrect(&mut cv, rx, r2y, r2w, abh, 8.0 * s, (1.0 * s).max(1.0), BORDER(), 190);
+        icon_rotate_cw(&mut cv, rx + r2w * 0.5, cy2, s * 0.85, TEXT_PRIMARY());
         self.sidebar_rotate_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
         rx += r2w + agap;
 
@@ -2589,7 +3811,7 @@ impl Screen {
             r2w,
             abh,
             8.0 * s,
-            if confirm_del { DANGER } else { SURFACE_ALT },
+            if confirm_del { DANGER } else { SURFACE_ALT() },
             if can_del { 255 } else { 120 },
         );
         stroke_rrect(
@@ -2600,7 +3822,7 @@ impl Screen {
             abh,
             8.0 * s,
             (1.0 * s).max(1.0),
-            if confirm_del { DANGER } else { BORDER },
+            if confirm_del { DANGER } else { BORDER() },
             if can_del { 200 } else { 90 },
         );
         icon_trash(
@@ -2613,7 +3835,7 @@ impl Screen {
             } else if can_del {
                 DANGER
             } else {
-                TEXT_DISABLED
+                TEXT_DISABLED()
             },
         );
         self.sidebar_delete_rect = Some([rx as f64, r2y as f64, (rx + r2w) as f64, (r2y + abh) as f64]);
@@ -2640,9 +3862,12 @@ impl Screen {
         let s = self.scale as f32;
         let in_sub = self.is_in_subfolder();
         let mut cv = Canvas { px: buf, w, h };
-        cv.fill(0, bar as i32, w as i32, h as i32, CANVAS_BG);
+        cv.fill(0, bar as i32, w as i32, h as i32, CANVAS_BG());
         self.rows.clear();
         let rh = self.row_height() as f32;
+        let fav_lib = self.library.clone();
+        let fav_set = self.favorites.clone();
+
         let (Some(t), Some(b)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
         if self.entries.is_empty() {
             use visor_core::i18n::pick;
@@ -2654,23 +3879,24 @@ impl Screen {
                 pick("Your library is empty", "Tu biblioteca está vacía", "Deine Bibliothek ist leer", "Votre bibliothèque est vide", "Sua biblioteca está vazia", "La tua libreria è vuota")
             };
             let tw = b.width(title, 22.0 * s);
-            b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT_PRIMARY);
+            b.draw(&mut cv, cx - tw / 2.0, y, title, 22.0 * s, TEXT_PRIMARY());
             let lines = if in_sub {
                 [
-                    pick("Tap \"+ Import\" to add PDFs directly into this folder.", "Pulsa «+ Importar» para traer PDFs directamente a esta carpeta.", "Tippe auf „+ Importieren“, um PDFs direkt in diesen Ordner zu laden.", "Appuyez sur « + Importer » pour ajouter des PDF dans ce dossier.", "Toque em \"+ Importar\" para adicionar PDFs diretamente nesta pasta.", "Tocca \"+ Importa\" per aggiungere PDF in questa cartella."),
+                    pick("Tap the \"+\" button to add PDFs directly into this folder.", "Pulsa el botón «+» para traer PDFs directamente a esta carpeta.", "Tippe auf „+“, um PDFs direkt in diesen Ordner zu laden.", "Appuyez sur « + » pour ajouter des PDF dans ce dossier.", "Toque no botão \"+\" para adicionar PDFs diretamente nesta pasta.", "Tocca \"+\" per aggiungere PDF in questa cartella."),
                     pick("You can also create subfolders or move PDFs here from the library.", "También puedes crear subcarpetas o mover PDFs aquí desde la biblioteca.", "Du kannst auch Unterordner erstellen oder PDFs hierher verschieben.", "Vous pouvez aussi créer des sous-dossiers ou déplacer des PDF ici.", "Você também pode criar subpastas ou mover PDFs da biblioteca para cá.", "Puoi anche creare sottocartelle o spostare PDF qui dalla libreria."),
                 ]
             } else {
                 [
-                    pick("Tap \"+ Import\" to add PDFs or \"+ Folder\" to organize them.", "Pulsa «+ Importar» para traer PDFs o «+ Carpeta» para organizarlos.", "Tippe auf „+ Importieren“ für PDFs oder „+ Ordner“ zum Sortieren.", "Appuyez sur « + Importer » ou « + Dossier » pour organiser vos PDF.", "Toque em \"+ Importar\" para trazer PDFs ou \"+ Pasta\" para organizá-los.", "Tocca \"+ Importa\" per aggiungere PDF o \"+ Cartella\" per organizzarli."),
+                    pick("Tap the \"+\" button to import PDFs or create a folder.", "Pulsa el botón «+» para traer PDFs o crear una carpeta.", "Tippe auf „+“, um PDFs zu importieren oder einen Ordner anzulegen.", "Appuyez sur « + » pour importer des PDF ou créer un dossier.", "Toque no botão \"+\" para trazer PDFs ou criar uma pasta.", "Tocca \"+\" per importare PDF o creare una cartella."),
                     pick("You can also open any PDF from another app via \"Open with\" or \"Share\".", "También puedes abrir un PDF desde otra app con «Abrir con» o «Compartir».", "Du kannst PDFs auch aus anderen Apps über „Öffnen mit“ oder „Teilen“ öffnen.", "Vous pouvez aussi ouvrir un PDF depuis une autre app via « Ouvrir avec ».", "Você também pode abrir um PDF de outro app com \"Abrir com\" ou \"Compartilhar\".", "Puoi anche aprire un PDF da un'altra app con \"Apri con\" o \"Condividi\"."),
                 ]
             };
             for (k, l) in lines.iter().enumerate() {
                 let l = t.fit(l, 15.0 * s, w as f32 - 48.0 * s);
                 let lw = t.width(&l, 15.0 * s);
-                t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, cx - lw / 2.0, y + (36.0 + 26.0 * k as f32) * s, &l, 15.0 * s, TEXT_SECONDARY());
             }
+            self.paint_fab(&mut cv, w, h);
             return;
         }
         // En tablets anchas centramos la columna de tarjetas para una lectura más limpia.
@@ -2685,23 +3911,65 @@ impl Screen {
             if y0 + card_h < bar as f32 || y0 > h as f32 {
                 continue;
             }
-            // Tarjeta redondeada.
-            fill_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, CARD_BG, 255);
-            stroke_rrect(&mut cv, col_x, y0, max_col, card_h, 12.0 * s, (1.0 * s).max(1.0), BORDER, 160);
+            // Tarjeta redondeada (radio generoso, look más amigable tipo fintech).
+            fill_rrect(&mut cv, col_x, y0, max_col, card_h, 18.0 * s, CARD_BG(), 255);
+            stroke_rrect(&mut cv, col_x, y0, max_col, card_h, 18.0 * s, (1.0 * s).max(1.0), BORDER(), 160);
 
             let (ix, iy, iw, ih) = (col_x + 14.0 * s, y0 + 13.0 * s, 34.0 * s, card_h - 26.0 * s);
+            let mut fav_rect: Option<[f64; 4]> = None;
             if e.is_dir {
                 // Icono de carpeta cálido.
                 fill_rrect(&mut cv, ix - 2.0 * s, iy + 2.0 * s, iw + 4.0 * s, ih - 4.0 * s, 9.0 * s, 0x2F2920, 255);
                 icon_folder(&mut cv, ix + iw * 0.5, iy + ih * 0.5 + 1.0 * s, s * 1.08, 0xE8A93C);
             } else {
-                // Icono de documento PDF.
+                // Icono de documento (PDF o EPUB).
+                let is_epub = e.path.extension().map(|x| x.eq_ignore_ascii_case("epub")).unwrap_or(false);
                 fill_rrect(&mut cv, ix, iy, iw, ih, 4.0 * s, 0xF4F5F7, 255);
                 let f = 9.0 * s;
-                cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], CARD_BG);
+                cv.poly(&[(ix + iw - f, iy), (ix + iw, iy), (ix + iw, iy + f)], CARD_BG());
                 cv.poly(&[(ix + iw - f, iy), (ix + iw - f, iy + f), (ix + iw, iy + f)], 0xCBD5E1);
                 let ly = iy + ih * 0.66;
-                fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, ORANGE, 255);
+                fill_rrect(&mut cv, ix + 5.0 * s, ly, iw - 10.0 * s, 3.0 * s, 1.5 * s, if is_epub { 0x3B82F6 } else { ORANGE }, 255);
+
+                // Insignia de favorito (estrella), o casilla de selección si `merge_mode`
+                // está activo, en la esquina superior izquierda.
+                let is_pdf = e.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("pdf"));
+                let fav = fav_lib
+                    .as_ref()
+                    .and_then(|lib| e.path.strip_prefix(lib).ok())
+                    .map(|rel| {
+                        rel.components()
+                            .filter_map(|c| match c {
+                                std::path::Component::Normal(p) => Some(p.to_string_lossy().into_owned()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .is_some_and(|k| fav_set.contains(&k));
+                let (fcx, fcy) = (ix - 1.0 * s, iy - 1.0 * s);
+                let br = 11.0 * s;
+                fill_rrect(&mut cv, fcx - br, fcy - br, br * 2.0, br * 2.0, br, CARD_BG(), 255);
+                stroke_rrect(&mut cv, fcx - br, fcy - br, br * 2.0, br * 2.0, br, (1.0 * s).max(1.0), BORDER(), 200);
+                if self.merge_mode && is_pdf {
+                    let selected = self.merge_selection.iter().any(|p| p == &e.path);
+                    if selected {
+                        fill_circle(&mut cv, fcx, fcy, br * 0.78, ACCENT, 255);
+                        draw_line(&mut cv, fcx - 3.6 * s, fcy, fcx - 1.0 * s, fcy + 2.6 * s, (1.8 * s).max(1.0), 0xFFFFFF, 255);
+                        draw_line(&mut cv, fcx - 1.0 * s, fcy + 2.6 * s, fcx + 3.8 * s, fcy - 3.2 * s, (1.8 * s).max(1.0), 0xFFFFFF, 255);
+                    } else {
+                        stroke_circle(&mut cv, fcx, fcy, br * 0.78, (1.4 * s).max(1.0), TEXT_SECONDARY(), 255);
+                    }
+                } else {
+                    icon_star(&mut cv, fcx, fcy, s * 0.52, fav, if fav { ORANGE } else { TEXT_SECONDARY() });
+                }
+                let ht = 16.0 * s;
+                fav_rect = Some([
+                    (fcx - ht) as f64,
+                    (fcy - ht) as f64,
+                    (fcx + ht) as f64,
+                    (fcy + ht) as f64,
+                ]);
             }
 
             // Rounded Remove / Delete button on the right.
@@ -2722,14 +3990,14 @@ impl Screen {
             let qx1 = col_x + max_col - 14.0 * s;
             let qy0 = y0 + (card_h - qh) * 0.5;
             let qx0 = qx1 - qw;
-            fill_rrect(&mut cv, qx0, qy0, qw, qh, qh * 0.5, if confirming { DANGER } else { SURFACE_ALT }, 255);
+            fill_rrect(&mut cv, qx0, qy0, qw, qh, qh * 0.5, if confirming { DANGER } else { SURFACE_ALT() }, 255);
             t.draw(
                 &mut cv,
                 qx0 + 12.0 * s,
                 qy0 + qh * 0.5 + size * 0.35,
                 label,
                 size,
-                if confirming { 0xFFFFFF } else { TEXT_SECONDARY },
+                if confirming { 0xFFFFFF } else { TEXT_SECONDARY() },
             );
 
             // "Move" button on PDF cards (left of Remove).
@@ -2739,8 +4007,8 @@ impl Screen {
                 let mw = t.width(ml, size) + 24.0 * s;
                 let mx1 = qx0 - 8.0 * s;
                 let mx0 = mx1 - mw;
-                fill_rrect(&mut cv, mx0, qy0, mw, qh, qh * 0.5, SURFACE_ALT, 255);
-                t.draw(&mut cv, mx0 + 12.0 * s, qy0 + qh * 0.5 + size * 0.35, ml, size, TEXT_PRIMARY);
+                fill_rrect(&mut cv, mx0, qy0, mw, qh, qh * 0.5, SURFACE_ALT(), 255);
+                t.draw(&mut cv, mx0 + 12.0 * s, qy0 + qh * 0.5 + size * 0.35, ml, size, TEXT_PRIMARY());
                 left_edge = mx0;
                 Some([mx0 as f64, qy0 as f64, mx1 as f64, (qy0 + qh) as f64])
             } else {
@@ -2751,7 +4019,7 @@ impl Screen {
             let tx = ix + iw + 16.0 * s;
             let max_tw = (left_edge - tx - 14.0 * s).max(40.0 * s);
             let name = b.fit(&e.name, 16.5 * s, max_tw);
-            b.draw(&mut cv, tx, y0 + card_h * 0.43, &name, 16.5 * s, TEXT_PRIMARY);
+            b.draw(&mut cv, tx, y0 + card_h * 0.43, &name, 16.5 * s, TEXT_PRIMARY());
             let info = if e.is_dir {
                 match (cur_lang(), e.item_count) {
                     (_, 0) => pick("Empty folder", "Carpeta vacía", "Leerer Ordner", "Dossier vide", "Pasta vazia", "Cartella vuota").to_string(),
@@ -2775,15 +4043,50 @@ impl Screen {
                 };
                 format!("{} · {}", size_text(e.size), when)
             };
-            t.draw(&mut cv, tx, y0 + card_h * 0.74, &info, 13.0 * s, TEXT_SECONDARY);
+            t.draw(&mut cv, tx, y0 + card_h * 0.74, &info, 13.0 * s, TEXT_SECONDARY());
 
             self.rows.push((
                 i,
                 [col_x as f64, y0 as f64, (col_x + max_col) as f64, (y0 + card_h) as f64],
                 move_rect,
                 [qx0 as f64, qy0 as f64, qx1 as f64, (qy0 + qh) as f64],
+                fav_rect,
             ));
         }
+        self.paint_fab(&mut cv, w, h);
+        if self.merge_mode && self.merge_selection.len() >= 2 {
+            let n = self.merge_selection.len();
+            if let Some(bold) = self.bold.as_mut() {
+                use visor_core::i18n::pick;
+                let label = format!("{} ({n})", pick("Merge", "Fusionar", "Zusammenführen", "Fusionner", "Fundir", "Unisci"));
+                let lsz = 14.5 * s;
+                let lw = bold.width(&label, lsz);
+                let pad_x = 20.0 * s;
+                let pw = lw + pad_x * 2.0;
+                let ph = 46.0 * s;
+                let px = (w as f32 - pw) * 0.5;
+                let py = h as f32 - self.bottom_inset as f32 - 18.0 * s - ph;
+                fill_rrect(&mut cv, px, py, pw, ph, ph * 0.5, ACCENT, 255);
+                bold.draw(&mut cv, px + pad_x, py + ph * 0.5 + lsz * 0.36, &label, lsz, 0xFFFFFF);
+                self.buttons.push((Button::MergeGo, [px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]));
+            }
+        }
+    }
+
+    /// Botón flotante «+»: abre el menú de importar archivo/carpeta o nueva carpeta.
+    /// Se pinta siempre al final (encima de las tarjetas), para que nunca quede
+    /// tapado por la lista al tener muchos documentos.
+    fn paint_fab(&mut self, cv: &mut Canvas, w: usize, h: usize) {
+        let s = self.scale as f32;
+        let fab_sz = 56.0 * s;
+        let margin = 18.0 * s;
+        let toast_clear = if self.message.is_some() || self.importing { 54.0 * s } else { 0.0 };
+        let fx = w as f32 - margin - fab_sz;
+        let fy = h as f32 - self.bottom_inset as f32 - margin - fab_sz - toast_clear;
+        fill_circle(cv, fx + fab_sz * 0.5, fy + fab_sz * 0.5, fab_sz * 0.5 + 1.0 * s, 0x000000, 70);
+        fill_circle(cv, fx + fab_sz * 0.5, fy + fab_sz * 0.5, fab_sz * 0.5, ACCENT, 255);
+        icon_plus(cv, fx + fab_sz * 0.5, fy + fab_sz * 0.5, s, 0xFFFFFF);
+        self.buttons.push((Button::Add, [fx as f64, fy as f64, (fx + fab_sz) as f64, (fy + fab_sz) as f64]));
     }
 
     fn paint_welcome(&mut self, buf: &mut [u32], w: usize, h: usize) {
@@ -2793,13 +4096,13 @@ impl Screen {
         let mut y = h as f32 * 0.42;
         if let Some(b) = self.bold.as_mut() {
             let tw = b.width("Cota PDF", 28.0 * s);
-            b.draw(&mut cv, cx - tw / 2.0, y, "Cota PDF", 28.0 * s, TEXT_PRIMARY);
+            b.draw(&mut cv, cx - tw / 2.0, y, "Cota PDF", 28.0 * s, TEXT_PRIMARY());
         }
         y += 42.0 * s;
         if let Some(t) = self.text.as_mut() {
             let l = "Abre un plano con «Abrir con» → Cota PDF";
             let lw = t.width(l, 16.0 * s);
-            t.draw(&mut cv, cx - lw / 2.0, y, l, 16.0 * s, TEXT_SECONDARY);
+            t.draw(&mut cv, cx - lw / 2.0, y, l, 16.0 * s, TEXT_SECONDARY());
         }
     }
 
@@ -2864,7 +4167,7 @@ impl Screen {
         }
 
         let mut cv = Canvas { px: buf, w, h };
-        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, POPOVER_BG, 255);
+        fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, POPOVER_BG(), 255);
         stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.2 * s).max(1.0), ACCENT, 220);
         self.search_bar_rect = Some([x0 as f64, y0 as f64, (x0 + pw) as f64, (y0 + ph) as f64]);
 
@@ -2874,40 +4177,41 @@ impl Screen {
 
         // Botón cerrar [×]
         rx -= bw;
-        fill_rrect(&mut cv, rx, by, bw, bh, bh * 0.5, SURFACE_ALT, 255);
-        icon_close(&mut cv, rx + bw * 0.5, cy, s * 0.78, TEXT_SECONDARY);
+        fill_rrect(&mut cv, rx, by, bw, bh, bh * 0.5, SURFACE_ALT(), 255);
+        icon_close(&mut cv, rx + bw * 0.5, cy, s * 0.78, TEXT_SECONDARY());
         self.search_hits.push((SearchHit::Close, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
         rx -= gap;
 
         // Botón siguiente [›]
         rx -= bw;
-        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT, if count > 0 { 255 } else { 110 });
-        icon_next(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT(), if count > 0 { 255 } else { 110 });
+        icon_next(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.search_hits.push((SearchHit::Next, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
         rx -= gap;
 
         // Botón anterior [‹]
         rx -= bw;
-        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT, if count > 0 { 255 } else { 110 });
-        icon_back(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, rx, by, bw, bh, 8.0 * s, SURFACE_ALT(), if count > 0 { 255 } else { 110 });
+        icon_back(&mut cv, rx + bw * 0.5, cy, s * 0.82, if count > 0 { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.search_hits.push((SearchHit::Prev, [rx as f64, by as f64, (rx + bw) as f64, (by + bh) as f64]));
 
         // Contador de coincidencias
         let cx = rx - 8.0 * s - counter_w;
-        let cnt_col = if done && count == 0 { DANGER } else { TEXT_SECONDARY };
+        let cnt_col = if done && count == 0 { DANGER } else { TEXT_SECONDARY() };
         t.draw(&mut cv, cx, cy + csz * 0.35, &counter, csz, cnt_col);
 
         // Zona clicable izquierda: icono lupa + texto de la consulta (tocar para editar)
         icon_search(&mut cv, x0 + pad_x + 9.0 * s, cy, s * 0.82, ACCENT);
-        t.draw(&mut cv, x0 + pad_x + 22.0 * s, cy + qsz * 0.35, &q_fit, qsz, TEXT_PRIMARY);
+        t.draw(&mut cv, x0 + pad_x + 22.0 * s, cy + qsz * 0.35, &q_fit, qsz, TEXT_PRIMARY());
         self.search_hits.push((SearchHit::Edit, [x0 as f64, y0 as f64, rx as f64, (y0 + ph) as f64]));
     }
 
     fn paint_message(&mut self, buf: &mut [u32], w: usize, h: usize) {
         let s = self.scale as f32;
-        let msg = match (&self.message, self.importing) {
-            (Some(m), _) => m.clone(),
-            (None, true) => "Importando…".to_string(),
+        let msg = match (&self.message, self.importing, self.import_progress) {
+            (Some(m), _, _) => m.clone(),
+            (None, true, Some((done, total))) if total > 0 => format!("Importando {done}/{total}…"),
+            (None, true, _) => "Importando…".to_string(),
             _ => return,
         };
         let Some(t) = self.text.as_mut() else { return };
@@ -2920,8 +4224,8 @@ impl Screen {
         let x0 = (w as f32 - pw) * 0.5;
         let y0 = h as f32 - self.bottom_inset as f32 - ph - 22.0 * s;
         fill_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, 0x181A20, 235);
-        stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER, 220);
-        t.draw(&mut cv, x0 + 15.0 * s, y0 + ph * 0.5 + size * 0.35, &m, size, TEXT_PRIMARY);
+        stroke_rrect(&mut cv, x0, y0, pw, ph, ph * 0.5, (1.0 * s).max(1.0), BORDER(), 220);
+        t.draw(&mut cv, x0 + 15.0 * s, y0 + ph * 0.5 + size * 0.35, &m, size, TEXT_PRIMARY());
     }
 
     // ------------------------------------------------------------------
@@ -2944,15 +4248,43 @@ impl Screen {
         let crumb = if in_sub { self.folder_breadcrumb() } else { String::new() };
 
         let mut cv = Canvas { px: buf, w, h };
-        self.buttons.clear();
-        self.page_btn_rect = None;
 
         // Fondo de la barra de estado + cabecera limpia de 1 fila.
-        cv.fill(0, 0, w as i32, top_end as i32, TOP_BAR_BG);
-        cv.fill(0, (top_end - (1.0 * s).max(1.0)) as i32, w as i32, top_end as i32, DIVIDER);
+        cv.fill(0, 0, w as i32, top_end as i32, TOP_BAR_BG());
+        cv.fill(0, (top_end - (1.0 * s).max(1.0)) as i32, w as i32, top_end as i32, DIVIDER());
+        let current_doc_key = self.doc_key();
 
         let (Some(t), Some(bold)) = (self.text.as_mut(), self.bold.as_mut()) else { return };
         let pad = 12.0 * s;
+
+        if let Some(epub) = self.epub.as_ref() {
+            let title = epub.title.clone();
+            let (chapter, total) = (epub.chapter + 1, epub.chapters.len());
+            let bh = 34.0 * s;
+            let y0 = top_off + (top_h - bh) * 0.5;
+            let cy = top_off + top_h * 0.5;
+            let mut lx = pad;
+            let bw = 36.0 * s;
+            fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+            icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY());
+            self.buttons.push((Button::Back, [lx as f64, y0 as f64, (lx + bw) as f64, (y0 + bh) as f64]));
+            lx += bw + 10.0 * s;
+            let toc_w = 36.0 * s;
+            let rx_toc = wf - pad - toc_w;
+            fill_rrect(&mut cv, rx_toc, y0, toc_w, bh, 9.0 * s, SURFACE_ALT(), 255);
+            icon_menu(&mut cv, rx_toc + toc_w * 0.5, cy, s * 0.82, TEXT_PRIMARY());
+            self.buttons.push((Button::EpubToc, [rx_toc as f64, y0 as f64, (rx_toc + toc_w) as f64, (y0 + bh) as f64]));
+            let cap_word = visor_core::i18n::pick("Chapter", "Capítulo", "Kapitel", "Chapitre", "Capítulo", "Capitolo");
+            let cap_label = format!("{cap_word} {chapter}/{total}");
+            let cw = t.width(&cap_label, 11.5 * s);
+            let rx = rx_toc - 10.0 * s - cw;
+            let title_sz = 15.5 * s;
+            let max_title_w = (rx - 10.0 * s - lx).max(10.0 * s);
+            let shown_title = t.fit(&title, title_sz, max_title_w);
+            bold.draw(&mut cv, lx, cy + title_sz * 0.36, &shown_title, title_sz, TEXT_PRIMARY());
+            t.draw(&mut cv, rx, cy + 11.5 * s * 0.36, &cap_label, 11.5 * s, TEXT_SECONDARY());
+            return;
+        }
 
         match info {
             Some((page, pages, title)) => {
@@ -2966,8 +4298,8 @@ impl Screen {
                 let mut lx = pad;
                 if has_library {
                     let bw = 36.0 * s;
-                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::Back, [lx as f64, y0 as f64, (lx + bw) as f64, (y0 + bh) as f64]));
                     lx += bw + 8.0 * s;
                 }
@@ -2980,7 +4312,7 @@ impl Screen {
                     sb_w,
                     bh,
                     9.0 * s,
-                    if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT() },
                     255,
                 );
                 if sidebar_open {
@@ -2991,7 +4323,7 @@ impl Screen {
                     lx + sb_w * 0.5,
                     cy,
                     s,
-                    if sidebar_open { ACCENT } else { TEXT_PRIMARY },
+                    if sidebar_open { ACCENT } else { TEXT_PRIMARY() },
                 );
                 self.buttons.push((Button::Sidebar, [lx as f64, y0 as f64, (lx + sb_w) as f64, (y0 + bh) as f64]));
                 lx += sb_w + 8.0 * s;
@@ -3005,7 +4337,7 @@ impl Screen {
                     pg_w,
                     bh,
                     9.0 * s,
-                    if page_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    if page_open { ACCENT_SOFT } else { SURFACE_ALT() },
                     255,
                 );
                 if page_open {
@@ -3016,7 +4348,7 @@ impl Screen {
                     lx + pg_w * 0.5,
                     cy,
                     s,
-                    if page_open { ACCENT } else { TEXT_PRIMARY },
+                    if page_open { ACCENT } else { TEXT_PRIMARY() },
                 );
                 let pgr = [lx as f64, y0 as f64, (lx + pg_w) as f64, (y0 + bh) as f64];
                 self.page_btn_rect = Some(pgr);
@@ -3026,14 +4358,14 @@ impl Screen {
                 // Save back to original file + Share / export buttons.
                 if can_share {
                     let sv_w = 36.0 * s;
-                    fill_rrect(&mut cv, lx, y0, sv_w, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_save(&mut cv, lx + sv_w * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, lx, y0, sv_w, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_save(&mut cv, lx + sv_w * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::Save, [lx as f64, y0 as f64, (lx + sv_w) as f64, (y0 + bh) as f64]));
                     lx += sv_w + 6.0 * s;
 
                     let sh_w = 36.0 * s;
-                    fill_rrect(&mut cv, lx, y0, sh_w, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_share(&mut cv, lx + sh_w * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, lx, y0, sh_w, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_share(&mut cv, lx + sh_w * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::Share, [lx as f64, y0 as f64, (lx + sh_w) as f64, (y0 + bh) as f64]));
                     lx += sh_w + 8.0 * s;
                 }
@@ -3047,7 +4379,7 @@ impl Screen {
                     sr_w,
                     bh,
                     9.0 * s,
-                    if search_open { ACCENT_SOFT } else { SURFACE_ALT },
+                    if search_open { ACCENT_SOFT } else { SURFACE_ALT() },
                     255,
                 );
                 if search_open {
@@ -3058,7 +4390,7 @@ impl Screen {
                     lx + sr_w * 0.5,
                     cy,
                     s,
-                    if search_open { ACCENT } else { TEXT_PRIMARY },
+                    if search_open { ACCENT } else { TEXT_PRIMARY() },
                 );
                 self.buttons.push((Button::Search, [lx as f64, y0 as f64, (lx + sr_w) as f64, (y0 + bh) as f64]));
                 lx += sr_w + 10.0 * s;
@@ -3070,14 +4402,14 @@ impl Screen {
 
                 if !compact {
                     rx -= icon_bw;
-                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_fit_width(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_fit_width(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::FitWidth, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
                     rx -= 6.0 * s;
 
                     rx -= icon_bw;
-                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_fit_page(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_fit_page(&mut cv, rx + icon_bw * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::FitPage, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
                     rx -= 6.0 * s;
                 }
@@ -3092,7 +4424,7 @@ impl Screen {
                     icon_bw,
                     bh,
                     9.0 * s,
-                    if h_swipe { ACCENT_SOFT } else { SURFACE_ALT },
+                    if h_swipe { ACCENT_SOFT } else { SURFACE_ALT() },
                     255,
                 );
                 if h_swipe {
@@ -3103,10 +4435,85 @@ impl Screen {
                     rx + icon_bw * 0.5,
                     cy,
                     s,
-                    if h_swipe { ACCENT } else { TEXT_PRIMARY },
+                    if h_swipe { ACCENT } else { TEXT_PRIMARY() },
                 );
                 self.buttons.push((Button::SwipeMode, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
                 rx -= 10.0 * s;
+
+                // Sumario (solo si el PDF trae marcadores /Outlines).
+                if !compact && self.viewer.as_ref().is_some_and(|v| v.has_outlines()) {
+                    rx -= icon_bw;
+                    let toc_active = matches!(self.popover, Some(Popover::PdfToc));
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, if toc_active { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if toc_active {
+                        stroke_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    icon_menu(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, if toc_active { ACCENT } else { TEXT_PRIMARY() });
+                    self.buttons.push((Button::PdfToc, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Firma reutilizable: dibujarla/guardarla y colocarla en la página.
+                if !compact {
+                    rx -= icon_bw;
+                    let sig_active = matches!(self.popover, Some(Popover::Signature));
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, if sig_active { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if sig_active {
+                        stroke_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    icon_signature(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, if sig_active { ACCENT } else { TEXT_PRIMARY() });
+                    self.buttons.push((Button::Signature, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Marcador manual de la página actual.
+                if !compact {
+                    rx -= icon_bw;
+                    let marked = self.viewer.as_ref().is_some_and(|v| {
+                        let page = v.current_page();
+                        current_doc_key.as_deref().is_some_and(|k| self.bookmarks.get(k).is_some_and(|m| m.contains(&page)))
+                    });
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, if marked { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if marked {
+                        stroke_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    icon_bookmark(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, marked, if marked { ACCENT } else { TEXT_PRIMARY() });
+                    self.buttons.push((Button::Bookmark, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Extraer a un PDF nuevo las páginas marcadas manualmente (reaproveita
+                // los marcadores de página; solo aparece si hay al menos una).
+                let bm_count = current_doc_key.as_deref().and_then(|k| self.bookmarks.get(k)).map(|v| v.len()).unwrap_or(0);
+                if !compact && bm_count > 0 {
+                    rx -= icon_bw;
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_share(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, TEXT_PRIMARY());
+                    self.buttons.push((Button::ExtractBookmarks, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Reconocer texto (OCR) de la página actual.
+                if !compact {
+                    rx -= icon_bw;
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, if self.ocr_busy { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    icon_text(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, TEXT_PRIMARY(), ACCENT);
+                    self.buttons.push((Button::Ocr, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
+
+                // Carimbos/sellos prestablecidos.
+                if !compact {
+                    rx -= icon_bw;
+                    let stamp_active = matches!(self.popover, Some(Popover::Stamps));
+                    fill_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, if stamp_active { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if stamp_active {
+                        stroke_rrect(&mut cv, rx, y0, icon_bw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    icon_stamp(&mut cv, rx + icon_bw * 0.5, cy, s * 0.82, if stamp_active { ACCENT } else { TEXT_PRIMARY() });
+                    self.buttons.push((Button::Stamp, [rx as f64, y0 as f64, (rx + icon_bw) as f64, (y0 + bh) as f64]));
+                    rx -= 10.0 * s;
+                }
 
                 // Selector de página: [‹] [ 3 / 12 ] [›] (tocar la pastilla abre el panel de páginas).
                 let nav_w = 28.0 * s;
@@ -3117,24 +4524,24 @@ impl Screen {
 
                 if pages > 1 {
                     rx -= nav_w;
-                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT, if page + 1 < pages { 255 } else { 110 });
-                    icon_next(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page + 1 < pages { TEXT_PRIMARY } else { TEXT_DISABLED });
+                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT(), if page + 1 < pages { 255 } else { 110 });
+                    icon_next(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page + 1 < pages { TEXT_PRIMARY() } else { TEXT_DISABLED() });
                     self.buttons.push((Button::Next, [rx as f64, y0 as f64, (rx + nav_w) as f64, (y0 + bh) as f64]));
                     rx -= 4.0 * s;
                 }
 
                 rx -= pill_w;
-                fill_rrect(&mut cv, rx, y0, pill_w, bh, bh * 0.5, if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                fill_rrect(&mut cv, rx, y0, pill_w, bh, bh * 0.5, if sidebar_open { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
                 if sidebar_open {
                     stroke_rrect(&mut cv, rx, y0, pill_w, bh, bh * 0.5, (1.2 * s).max(1.0), ACCENT, 255);
                 }
-                t.draw(&mut cv, rx + (pill_w - plw) * 0.5, cy + psz * 0.35, &p_label, psz, TEXT_PRIMARY);
+                t.draw(&mut cv, rx + (pill_w - plw) * 0.5, cy + psz * 0.35, &p_label, psz, TEXT_PRIMARY());
                 self.buttons.push((Button::Sidebar, [rx as f64, y0 as f64, (rx + pill_w) as f64, (y0 + bh) as f64]));
 
                 if pages > 1 {
                     rx -= 4.0 * s + nav_w;
-                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT, if page > 0 { 255 } else { 110 });
-                    icon_back(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page > 0 { TEXT_PRIMARY } else { TEXT_DISABLED });
+                    fill_rrect(&mut cv, rx, y0, nav_w, bh, 8.0 * s, SURFACE_ALT(), if page > 0 { 255 } else { 110 });
+                    icon_back(&mut cv, rx + nav_w * 0.5, cy, s * 0.85, if page > 0 { TEXT_PRIMARY() } else { TEXT_DISABLED() });
                     self.buttons.push((Button::Prev, [rx as f64, y0 as f64, (rx + nav_w) as f64, (y0 + bh) as f64]));
                 }
 
@@ -3143,62 +4550,73 @@ impl Screen {
                 if title_max > 48.0 * s {
                     let tsz = 15.0 * s;
                     let name = bold.fit(&title, tsz, title_max);
-                    bold.draw(&mut cv, lx, cy + tsz * 0.35, &name, tsz, TEXT_PRIMARY);
+                    bold.draw(&mut cv, lx, cy + tsz * 0.35, &name, tsz, TEXT_PRIMARY());
                 }
             }
             None => {
                 // === LIBRARY HEADER ===
+                // Sin pastillas a la derecha: solo el «+» flotante (ver `paint_library`)
+                // abre las acciones (importar archivo/carpeta, nueva carpeta), y el
+                // idioma vive en el menú ☰. Así el título nunca compite por espacio.
+                // A la derecha solo vive la lupa de buscar en toda la biblioteca.
                 use visor_core::i18n::pick;
                 let bh = 36.0 * s;
                 let y0 = top_off + (top_h - bh) * 0.5;
                 let cy = top_off + top_h * 0.5;
+                let searching = self.library_search_query.is_some();
                 let mut rx = wf - pad;
                 if has_library {
-                    let sz = 14.0 * s;
-                    let label = pick("+ Import", "+ Importar", "+ Importieren", "+ Importer", "+ Importar", "+ Importa");
-                    let lw = bold.width(label, sz);
-                    let bw = lw + 26.0 * s;
-                    rx -= bw;
-                    fill_rrect(&mut cv, rx, y0, bw, bh, bh * 0.5, ACCENT, 255);
-                    bold.draw(&mut cv, rx + 13.0 * s, cy + sz * 0.35, label, sz, 0xFFFFFF);
-                    self.buttons.push((Button::Import, [rx as f64, y0 as f64, (rx + bw) as f64, (y0 + bh) as f64]));
+                    let sw = 36.0 * s;
+                    rx -= sw;
+                    fill_rrect(&mut cv, rx, y0, sw, bh, 9.0 * s, if searching { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if searching {
+                        stroke_rrect(&mut cv, rx, y0, sw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                        icon_close(&mut cv, rx + sw * 0.5, cy, s * 0.8, ACCENT);
+                    } else {
+                        icon_search(&mut cv, rx + sw * 0.5, cy, s * 0.88, TEXT_PRIMARY());
+                    }
+                    self.buttons.push((Button::LibrarySearch, [rx as f64, y0 as f64, (rx + sw) as f64, (y0 + bh) as f64]));
                     rx -= 8.0 * s;
-
-                    let flabel = pick("+ Folder", "+ Carpeta", "+ Ordner", "+ Dossier", "+ Pasta", "+ Cartella");
-                    let flw = bold.width(flabel, sz);
-                    let fbw = flw + 24.0 * s;
-                    rx -= fbw;
-                    fill_rrect(&mut cv, rx, y0, fbw, bh, bh * 0.5, SURFACE_ALT, 255);
-                    stroke_rrect(&mut cv, rx, y0, fbw, bh, bh * 0.5, (1.0 * s).max(1.0), BORDER, 200);
-                    bold.draw(&mut cv, rx + 12.0 * s, cy + sz * 0.35, flabel, sz, TEXT_PRIMARY);
-                    self.buttons.push((Button::NewFolder, [rx as f64, y0 as f64, (rx + fbw) as f64, (y0 + bh) as f64]));
+                }
+                if has_library && !searching {
+                    let sw = 36.0 * s;
+                    rx -= sw;
+                    let on = self.merge_mode;
+                    fill_rrect(&mut cv, rx, y0, sw, bh, 9.0 * s, if on { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    if on {
+                        stroke_rrect(&mut cv, rx, y0, sw, bh, 9.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+                    }
+                    let (mcx, mcy) = (rx + sw * 0.5, cy);
+                    let col = if on { ACCENT } else { TEXT_PRIMARY() };
+                    fill_rrect(&mut cv, mcx - 6.0 * s, mcy - 5.0 * s, 9.0 * s, 7.0 * s, 1.5 * s, col, 255);
+                    fill_rrect(&mut cv, mcx - 2.5 * s, mcy - 1.5 * s, 9.0 * s, 7.0 * s, 1.5 * s, CARD_BG(), 255);
+                    stroke_rrect(&mut cv, mcx - 2.5 * s, mcy - 1.5 * s, 9.0 * s, 7.0 * s, 1.5 * s, (1.2 * s).max(1.0), col, 255);
+                    self.buttons.push((Button::MergeMode, [rx as f64, y0 as f64, (rx + sw) as f64, (y0 + bh) as f64]));
                     rx -= 8.0 * s;
-
-                    // Compact language pill (EN / ES / DE / FR / PT / IT).
-                    let lang_code = visor_core::i18n::current().code().to_ascii_uppercase();
-                    let lsz = 12.5 * s;
-                    let lcw = bold.width(&lang_code, lsz);
-                    let lbw = (lcw + 20.0 * s).max(40.0 * s);
-                    rx -= lbw;
-                    fill_rrect(&mut cv, rx, y0, lbw, bh, bh * 0.5, SURFACE_ALT, 255);
-                    stroke_rrect(&mut cv, rx, y0, lbw, bh, bh * 0.5, (1.0 * s).max(1.0), BORDER, 200);
-                    bold.draw(&mut cv, rx + (lbw - lcw) * 0.5, cy + lsz * 0.35, &lang_code, lsz, TEXT_SECONDARY);
-                    self.buttons.push((Button::Lang, [rx as f64, y0 as f64, (rx + lbw) as f64, (y0 + bh) as f64]));
-                    rx -= 12.0 * s;
                 }
                 let tsz = 17.5 * s;
                 let mut lx = pad;
-                if in_sub {
+                {
+                    let mbw = 36.0 * s;
+                    fill_rrect(&mut cv, lx, y0, mbw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_menu(&mut cv, lx + mbw * 0.5, cy, s, TEXT_PRIMARY());
+                    self.buttons.push((Button::Menu, [lx as f64, y0 as f64, (lx + mbw) as f64, (y0 + bh) as f64]));
+                    lx += mbw + 10.0 * s;
+                }
+                if in_sub && !searching {
                     let bw = 36.0 * s;
-                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT, 255);
-                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, lx, y0, bw, bh, 9.0 * s, SURFACE_ALT(), 255);
+                    icon_back(&mut cv, lx + bw * 0.5, cy, s, TEXT_PRIMARY());
                     self.buttons.push((Button::FolderUp, [lx as f64, y0 as f64, (lx + bw) as f64, (y0 + bh) as f64]));
                     lx += bw + 10.0 * s;
                 } else {
                     fill_rrect(&mut cv, lx, y0 + 7.0 * s, 4.0 * s, bh - 14.0 * s, 2.0 * s, ACCENT, 255);
                     lx += 14.0 * s;
                 }
-                let title_raw = if !has_library {
+                let title_raw = if let Some(q) = self.library_search_query.as_ref() {
+                    let lbl = pick("Search: ", "Buscar: ", "Suche: ", "Recherche : ", "Buscar: ", "Cerca: ");
+                    format!("{lbl}«{q}»")
+                } else if !has_library {
                     "Cota PDF".to_string()
                 } else if in_sub {
                     crumb.clone()
@@ -3207,7 +4625,7 @@ impl Screen {
                 };
                 let max_tw = (rx - lx).max(60.0 * s);
                 let title = bold.fit(&title_raw, tsz, max_tw);
-                bold.draw(&mut cv, lx, cy + tsz * 0.35, &title, tsz, TEXT_PRIMARY);
+                bold.draw(&mut cv, lx, cy + tsz * 0.35, &title, tsz, TEXT_PRIMARY());
             }
         }
     }
@@ -3236,7 +4654,7 @@ impl Screen {
         let undo_m = 34.0 * s;
         let undo_pair_m = undo_m * 2.0 + 4.0 * s;
 
-        let base_m = pad_m * 2.0 + handle_m + handle_gap + (6.0 * tool_m + 5.0 * tool_gap) + div_m + undo_pair_m;
+        let base_m = pad_m * 2.0 + handle_m + handle_gap + (7.0 * tool_m + 6.0 * tool_gap) + div_m + undo_pair_m + div_m + undo_m;
         if ink == Ink::Lasso {
             let extra = if paste_pill_main > 0.0 { div_m + paste_pill_main } else { 0.0 };
             let total_m = base_m + extra;
@@ -3438,8 +4856,8 @@ impl Screen {
         };
 
         let radius = 16.0 * s;
-        fill_rrect(&mut cv, px, py, pw, ph, radius, TOOL_BAR_BG, 255);
-        stroke_rrect(&mut cv, px, py, pw, ph, radius, (1.1 * s).max(1.0), BORDER, 255);
+        fill_rrect(&mut cv, px, py, pw, ph, radius, TOOL_BAR_BG(), 255);
+        stroke_rrect(&mut cv, px, py, pw, ph, radius, (1.1 * s).max(1.0), BORDER(), 255);
         self.palette_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
         // Colocación uniforme a lo largo del eje principal (horizontal o vertical).
@@ -3476,7 +4894,7 @@ impl Screen {
                     (cross_center - span * 0.5) as i32,
                     (x + line_t) as i32,
                     (cross_center + span * 0.5) as i32,
-                    BORDER,
+                    BORDER(),
                 );
             } else {
                 let y = pos + div_m * 0.5;
@@ -3485,14 +4903,14 @@ impl Screen {
                     y as i32,
                     (cross_center + span * 0.5) as i32,
                     (y + line_t) as i32,
-                    BORDER,
+                    BORDER(),
                 );
             }
         };
 
         // 0. Asa de arrastre (6 puntos discretos).
         let (hx, hy, hw, hh) = item_rect(cursor, handle_m, 36.0 * s);
-        icon_grip(&mut cv, hx + hw * 0.5, hy + hh * 0.5, s, TEXT_SECONDARY, horiz);
+        icon_grip(&mut cv, hx + hw * 0.5, hy + hh * 0.5, s, TEXT_SECONDARY(), horiz);
         self.palette_handle_rect = if horiz {
             Some([px as f64, py as f64, (cursor + handle_m + handle_gap * 0.5) as f64, (py + ph) as f64])
         } else {
@@ -3501,7 +4919,7 @@ impl Screen {
         cursor += handle_m + handle_gap;
 
         // 1. Tools: Pen, Highlighter, Text, Filled Cover Rectangle, Lasso, Eraser.
-        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Cover, Ink::Lasso, Ink::Eraser] {
+        for tool in [Ink::Pen, Ink::Highlighter, Ink::Text, Ink::Cover, Ink::Shape, Ink::Lasso, Ink::Eraser] {
             let active = ink == tool;
             let (bx, by, bw, bh) = item_rect(cursor, tool_m, 36.0 * s);
             fill_rrect(
@@ -3511,13 +4929,13 @@ impl Screen {
                 bw,
                 bh,
                 10.0 * s,
-                if active { ACCENT_SOFT } else { SURFACE_ALT },
+                if active { ACCENT_SOFT } else { SURFACE_ALT() },
                 if active { 255 } else { 170 },
             );
             if active {
                 stroke_rrect(&mut cv, bx, by, bw, bh, 10.0 * s, (1.5 * s).max(1.0), ACCENT, 255);
             }
-            let col = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
+            let col = if active { TEXT_PRIMARY() } else { TEXT_SECONDARY() };
             match tool {
                 Ink::Pen => icon_pen(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, pen_col),
                 Ink::Highlighter => icon_highlighter(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, hl_col),
@@ -3525,6 +4943,7 @@ impl Screen {
                 Ink::Cover => icon_cover(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, cover_col),
                 Ink::Lasso => icon_lasso(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
                 Ink::Eraser => icon_eraser(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col),
+                Ink::Shape => icon_shape(&mut cv, bx + bw * 0.5, by + bh * 0.5, s, col, self.shape_kind),
             }
             self.palette_buttons
                 .push((Button::Tool(tool), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
@@ -3542,7 +4961,7 @@ impl Screen {
                 stroke_rrect(&mut cv, px_b, py_b, pw_b, ph_b, pr, (1.3 * s).max(1.0), ACCENT, 255);
                 let lbl = if horiz { paste_label } else { "P" };
                 let lw = t.width(lbl, ssz);
-                t.draw(&mut cv, px_b + (pw_b - lw) * 0.5, py_b + ph_b * 0.5 + ssz * 0.35, lbl, ssz, TEXT_PRIMARY);
+                t.draw(&mut cv, px_b + (pw_b - lw) * 0.5, py_b + ph_b * 0.5 + ssz * 0.35, lbl, ssz, TEXT_PRIMARY());
                 self.palette_buttons
                     .push((Button::Paste, [px_b as f64, py_b as f64, (px_b + pw_b) as f64, (py_b + ph_b) as f64]));
                 cursor += paste_pill_main;
@@ -3597,7 +5016,7 @@ impl Screen {
                             bw,
                             bh,
                             9.0 * s,
-                            if active { ACCENT_SOFT } else { SURFACE_ALT },
+                            if active { ACCENT_SOFT } else { SURFACE_ALT() },
                             if active { 255 } else { 140 },
                         );
                         if active {
@@ -3608,9 +5027,9 @@ impl Screen {
                         let cx = bx + bw * 0.5;
                         let cy = by + bh * 0.5;
                         if ink == Ink::Eraser {
-                            stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                            stroke_circle(&mut cv, cx, cy, dot_r, (1.7 * s).max(1.2), if active { TEXT_PRIMARY() } else { TEXT_SECONDARY() }, 255);
                         } else {
-                            fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY } else { TEXT_SECONDARY }, 255);
+                            fill_circle(&mut cv, cx, cy, dot_r, if active { TEXT_PRIMARY() } else { TEXT_SECONDARY() }, 255);
                         }
                         self.palette_buttons
                             .push((Button::Width(k), [bx as f64, by as f64, (bx + bw) as f64, (by + bh) as f64]));
@@ -3621,11 +5040,11 @@ impl Screen {
 
                 let (sx, sy, sw_p, sh_p) = item_rect(cursor, size_pill_main, if horiz { 30.0 * s } else { 36.0 * s });
                 let pr = sw_p.min(sh_p) * 0.5;
-                fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                fill_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, if size_open { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
                 if size_open {
                     stroke_rrect(&mut cv, sx, sy, sw_p, sh_p, pr, (1.3 * s).max(1.0), ACCENT, 255);
                 }
-                t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY);
+                t.draw(&mut cv, sx + (sw_p - slw) * 0.5, sy + sh_p * 0.5 + ssz * 0.35, &size_label, ssz, TEXT_PRIMARY());
                 self.palette_buttons
                     .push((Button::WidthPicker, [sx as f64, sy as f64, (sx + sw_p) as f64, (sy + sh_p) as f64]));
                 cursor += size_pill_main;
@@ -3637,17 +5056,39 @@ impl Screen {
         cursor += div_m;
 
         let (ux, uy, uw, uh) = item_rect(cursor, undo_m, 36.0 * s);
-        fill_rrect(&mut cv, ux, uy, uw, uh, 10.0 * s, SURFACE_ALT, if can_undo { 255 } else { 130 });
-        icon_undo(&mut cv, ux + uw * 0.5, uy + uh * 0.5, s, if can_undo { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, ux, uy, uw, uh, 10.0 * s, SURFACE_ALT(), if can_undo { 255 } else { 130 });
+        icon_undo(&mut cv, ux + uw * 0.5, uy + uh * 0.5, s, if can_undo { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.palette_buttons
             .push((Button::Undo, [ux as f64, uy as f64, (ux + uw) as f64, (uy + uh) as f64]));
         cursor += undo_m + 4.0 * s;
 
         let (rx, ry, rw, rh) = item_rect(cursor, undo_m, 36.0 * s);
-        fill_rrect(&mut cv, rx, ry, rw, rh, 10.0 * s, SURFACE_ALT, if can_redo { 255 } else { 130 });
-        icon_redo(&mut cv, rx + rw * 0.5, ry + rh * 0.5, s, if can_redo { TEXT_PRIMARY } else { TEXT_DISABLED });
+        fill_rrect(&mut cv, rx, ry, rw, rh, 10.0 * s, SURFACE_ALT(), if can_redo { 255 } else { 130 });
+        icon_redo(&mut cv, rx + rw * 0.5, ry + rh * 0.5, s, if can_redo { TEXT_PRIMARY() } else { TEXT_DISABLED() });
         self.palette_buttons
             .push((Button::Redo, [rx as f64, ry as f64, (rx + rw) as f64, (ry + rh) as f64]));
+        cursor += undo_m;
+
+        // 5. Interruptor «el dedo dibuja» (Lápiz/Marcador/Goma; Cover ya funciona
+        // así sin esto). Útil en teléfonos sin lápiz óptico.
+        draw_div(&mut cv, cursor);
+        cursor += div_m;
+        let (fx, fy, fw, fh) = item_rect(cursor, undo_m, 36.0 * s);
+        fill_rrect(&mut cv, fx, fy, fw, fh, 10.0 * s, if self.finger_draw { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+        if self.finger_draw {
+            stroke_rrect(&mut cv, fx, fy, fw, fh, 10.0 * s, (1.4 * s).max(1.0), ACCENT, 255);
+        }
+        let (fcx, fcy) = (fx + fw * 0.5, fy + fh * 0.5);
+        let fc = if self.finger_draw { ACCENT } else { TEXT_PRIMARY() };
+        if self.finger_draw {
+            fill_circle(&mut cv, fcx, fcy, 7.0 * s, fc, 255);
+            draw_line(&mut cv, fcx - 3.2 * s, fcy, fcx - 0.6 * s, fcy + 2.6 * s, (1.6 * s).max(1.0), 0xFFFFFF, 255);
+            draw_line(&mut cv, fcx - 0.6 * s, fcy + 2.6 * s, fcx + 3.6 * s, fcy - 3.0 * s, (1.6 * s).max(1.0), 0xFFFFFF, 255);
+        } else {
+            stroke_circle(&mut cv, fcx, fcy, 7.0 * s, (1.4 * s).max(1.0), fc, 255);
+        }
+        self.palette_buttons
+            .push((Button::ToggleFingerDraw, [fx as f64, fy as f64, (fx + fw) as f64, (fy + fh) as f64]));
     }
 
     // ------------------------------------------------------------------
@@ -3686,6 +5127,7 @@ impl Screen {
         self.sv_rect = None;
         self.hue_rect = None;
         self.slider_rect = None;
+        self.sig_pad_rect = None;
         let Some(pop) = self.popover.clone() else { return };
         let s = self.scale as f32;
         let wf = w as f32;
@@ -3745,8 +5187,8 @@ impl Screen {
                     + pad;
                 let (px, py) = color_origin;
 
-                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
-                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 // Título + botón cerrar.
@@ -3757,18 +5199,18 @@ impl Screen {
                     Ink::Cover => visor_core::i18n::pick("Fill color", "Color de relleno", "Füllfarbe", "Couleur de remplissage", "Cor de preenchimento", "Colore riempimento"),
                     _ => visor_core::i18n::pick("Pen color", "Color de bolígrafo", "Stiftfarbe", "Couleur du stylo", "Cor da caneta", "Colore penna"),
                 };
-                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY());
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
-                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 24.0 * s + 8.0 * s;
 
                 // Cuadrado SV (saturación × brillo).
                 let sx = px + pad;
                 draw_sv_square(&mut cv, sx, y, inner_w, sv_h, hue);
-                stroke_rrect(&mut cv, sx, y, inner_w, sv_h, 4.0 * s, (1.0 * s).max(1.0), BORDER, 220);
+                stroke_rrect(&mut cv, sx, y, inner_w, sv_h, 4.0 * s, (1.0 * s).max(1.0), BORDER(), 220);
                 let hx = sx + sat.clamp(0.0, 1.0) * inner_w;
                 let hy = y + (1.0 - val.clamp(0.0, 1.0)) * sv_h;
                 stroke_circle(&mut cv, hx, hy, 7.5 * s, (2.2 * s).max(1.5), 0xFFFFFF, 255);
@@ -3778,7 +5220,7 @@ impl Screen {
 
                 // Barra de tono (Hue).
                 draw_hue_bar(&mut cv, sx, y, inner_w, hue_h);
-                stroke_rrect(&mut cv, sx, y, inner_w, hue_h, 4.0 * s, (1.0 * s).max(1.0), BORDER, 200);
+                stroke_rrect(&mut cv, sx, y, inner_w, hue_h, 4.0 * s, (1.0 * s).max(1.0), BORDER(), 200);
                 let hkx = sx + (hue.rem_euclid(360.0) / 360.0) * inner_w;
                 fill_circle(&mut cv, hkx, y + hue_h * 0.5, 9.5 * s, hsv_to_u32(hue, 1.0, 1.0), 255);
                 stroke_circle(&mut cv, hkx, y + hue_h * 0.5, 9.5 * s, (2.4 * s).max(1.6), 0xFFFFFF, 255);
@@ -3813,7 +5255,7 @@ impl Screen {
                 let clr_w = 42.0 * s;
                 let fld_x = sx + 44.0 * s;
                 let fld_w = (inner_w - 44.0 * s - bk_w - clr_w - 12.0 * s).max(70.0 * s);
-                fill_rrect(&mut cv, fld_x, y, fld_w, hex_row_h, 8.0 * s, TOP_BAR_BG, 255);
+                fill_rrect(&mut cv, fld_x, y, fld_w, hex_row_h, 8.0 * s, TOP_BAR_BG(), 255);
                 let valid = parse_hex(&hex_buf).is_some();
                 stroke_rrect(
                     &mut cv,
@@ -3828,18 +5270,18 @@ impl Screen {
                 );
                 let hlabel = format!("#{hex_buf}");
                 let hsz = 15.0 * s;
-                bold.draw(&mut cv, fld_x + 12.0 * s, y + hex_row_h * 0.5 + hsz * 0.35, &hlabel, hsz, TEXT_PRIMARY);
+                bold.draw(&mut cv, fld_x + 12.0 * s, y + hex_row_h * 0.5 + hsz * 0.35, &hlabel, hsz, TEXT_PRIMARY());
 
                 let clr_x = fld_x + fld_w + 6.0 * s;
-                fill_rrect(&mut cv, clr_x, y, clr_w, hex_row_h, 8.0 * s, SURFACE_ALT, 255);
+                fill_rrect(&mut cv, clr_x, y, clr_w, hex_row_h, 8.0 * s, SURFACE_ALT(), 255);
                 let clw = t.width("C", 13.5 * s);
-                t.draw(&mut cv, clr_x + (clr_w - clw) * 0.5, y + hex_row_h * 0.5 + 13.5 * s * 0.35, "C", 13.5 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, clr_x + (clr_w - clw) * 0.5, y + hex_row_h * 0.5 + 13.5 * s * 0.35, "C", 13.5 * s, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::HexClear, [clr_x as f64, y as f64, (clr_x + clr_w) as f64, (y + hex_row_h) as f64]));
 
                 let bk_x = clr_x + clr_w + 6.0 * s;
-                fill_rrect(&mut cv, bk_x, y, bk_w, hex_row_h, 8.0 * s, SURFACE_ALT, 255);
+                fill_rrect(&mut cv, bk_x, y, bk_w, hex_row_h, 8.0 * s, SURFACE_ALT(), 255);
                 let blw = t.width("←", 15.0 * s);
-                t.draw(&mut cv, bk_x + (bk_w - blw) * 0.5, y + hex_row_h * 0.5 + 15.0 * s * 0.35, "←", 15.0 * s, TEXT_PRIMARY);
+                t.draw(&mut cv, bk_x + (bk_w - blw) * 0.5, y + hex_row_h * 0.5 + 15.0 * s * 0.35, "←", 15.0 * s, TEXT_PRIMARY());
                 self.popover_hits.push((PopHit::HexBackspace, [bk_x as f64, y as f64, (bk_x + bk_w) as f64, (y + hex_row_h) as f64]));
                 y += hex_row_h + 10.0 * s;
 
@@ -3855,11 +5297,11 @@ impl Screen {
                     let ky = y + ri as f32 * (key_h + key_gap);
                     for (ci, &ch) in row.iter().enumerate() {
                         let kx = sx + ci as f32 * (kw + key_gap);
-                        fill_rrect(&mut cv, kx, ky, kw, key_h, 7.0 * s, SURFACE_ALT, 255);
+                        fill_rrect(&mut cv, kx, ky, kw, key_h, 7.0 * s, SURFACE_ALT(), 255);
                         let mut tmp = [0u8; 4];
                         let s_ch = ch.encode_utf8(&mut tmp);
                         let lw = bold.width(s_ch, ksz);
-                        bold.draw(&mut cv, kx + (kw - lw) * 0.5, ky + key_h * 0.5 + ksz * 0.35, s_ch, ksz, TEXT_PRIMARY);
+                        bold.draw(&mut cv, kx + (kw - lw) * 0.5, ky + key_h * 0.5 + ksz * 0.35, s_ch, ksz, TEXT_PRIMARY());
                         self.popover_hits.push((
                             PopHit::HexDigit(ch),
                             [kx as f64, ky as f64, (kx + kw) as f64, (ky + key_h) as f64],
@@ -3877,18 +5319,18 @@ impl Screen {
                 let ph = pad + 24.0 * s + 10.0 * s + preview_h + 12.0 * s + slider_h + 12.0 * s + presets_h + size_extra + pad;
                 let (px, py) = size_origin;
 
-                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
-                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
                 let title = match ink {
-                    Ink::Pen | Ink::Lasso | Ink::Cover => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
+                    Ink::Pen | Ink::Lasso | Ink::Cover | Ink::Shape => visor_core::i18n::pick("Pen width", "Grosor del bolígrafo", "Stiftstärke", "Épaisseur du stylo", "Espessura da caneta", "Spessore penna"),
                     Ink::Highlighter => visor_core::i18n::pick("Highlighter width", "Grosor del subrayador", "Markerbreite", "Épaisseur du surligneur", "Espessura do marca-texto", "Spessore evidenziatore"),
                     Ink::Text => visor_core::i18n::pick("Text size", "Tamaño del texto", "Textgröße", "Taille du texte", "Tamanho do texto", "Dimensione testo"),
                     Ink::Eraser => visor_core::i18n::pick("Eraser size", "Grosor del borrador", "Radierergröße", "Taille de la gomme", "Tamanho da borracha", "Dimensione gomma"),
                 };
-                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, title, 14.5 * s, TEXT_PRIMARY());
                 let unit = if ink == Ink::Text { "pt" } else { "px" };
                 let val_txt = format!("{:.1} {unit}", cur_w);
                 let vsz = 13.5 * s;
@@ -3896,8 +5338,8 @@ impl Screen {
                 t.draw(&mut cv, px + pw - pad - 34.0 * s - vw, y + 16.0 * s, &val_txt, vsz, ACCENT);
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
-                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 24.0 * s + 10.0 * s;
 
@@ -3928,7 +5370,7 @@ impl Screen {
                 let track_h = 6.0 * s;
                 let ty = y + (slider_h - track_h) * 0.5;
                 let frac = ((cur_w - w_min) / (w_max - w_min).max(1.0)).clamp(0.0, 1.0) as f32;
-                fill_rrect(&mut cv, sx, ty, inner_w, track_h, track_h * 0.5, SURFACE_ALT, 255);
+                fill_rrect(&mut cv, sx, ty, inner_w, track_h, track_h * 0.5, SURFACE_ALT(), 255);
                 fill_rrect(&mut cv, sx, ty, (inner_w * frac).max(track_h), track_h, track_h * 0.5, ACCENT, 255);
                 let kx = sx + frac * inner_w;
                 fill_circle(&mut cv, kx, y + slider_h * 0.5, 11.0 * s, 0xFFFFFF, 255);
@@ -3955,23 +5397,23 @@ impl Screen {
                 for k in 0..3 {
                     let bx = sx + k as f32 * (bw + gap);
                     let active = k == sel_w;
-                    fill_rrect(&mut cv, bx, y, bw, presets_h, 9.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT }, 255);
+                    fill_rrect(&mut cv, bx, y, bw, presets_h, 9.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
                     if active {
                         stroke_rrect(&mut cv, bx, y, bw, presets_h, 9.0 * s, (1.3 * s).max(1.0), ACCENT, 255);
                     }
                     let txt = format!("{} ({:.0})", names[k], presets[k].round());
                     let sz = 12.0 * s;
                     let lw = t.width(&txt, sz);
-                    t.draw(&mut cv, bx + (bw - lw) * 0.5, y + presets_h * 0.5 + sz * 0.35, &txt, sz, TEXT_PRIMARY);
+                    t.draw(&mut cv, bx + (bw - lw) * 0.5, y + presets_h * 0.5 + sz * 0.35, &txt, sz, TEXT_PRIMARY());
                     self.popover_hits.push((PopHit::SizePreset(k), [bx as f64, y as f64, (bx + bw) as f64, (y + presets_h) as f64]));
                 }
                 if ink == Ink::Highlighter {
                     y += presets_h + 12.0 * s;
                     let row_h = 34.0 * s;
-                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 9.0 * s, SURFACE_ALT, 210);
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 9.0 * s, SURFACE_ALT(), 210);
                     let lsz = 13.0 * s;
                     let straight_lbl = visor_core::i18n::pick("Straight highlight", "Subrayado recto", "Gerades Markieren", "Surlignage droit", "Realce reto", "Evidenziazione dritta");
-                    t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + lsz * 0.35, straight_lbl, lsz, TEXT_PRIMARY);
+                    t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + lsz * 0.35, straight_lbl, lsz, TEXT_PRIMARY());
                     let pill_txt = if straight_hl {
                         visor_core::i18n::pick("On", "Activado", "Ein", "Activé", "Ativado", "Attivo")
                     } else {
@@ -3990,7 +5432,7 @@ impl Screen {
                         p_w,
                         p_h,
                         p_h * 0.5,
-                        if straight_hl { ACCENT } else { TOP_BAR_BG },
+                        if straight_hl { ACCENT } else { TOP_BAR_BG() },
                         255,
                     );
                     bold.draw(
@@ -3999,7 +5441,7 @@ impl Screen {
                         p_y + p_h * 0.5 + psz * 0.35,
                         pill_txt,
                         psz,
-                        if straight_hl { 0xFFFFFF } else { TEXT_SECONDARY },
+                        if straight_hl { 0xFFFFFF } else { TEXT_SECONDARY() },
                     );
                     self.popover_hits.push((
                         PopHit::ToggleStraight,
@@ -4019,17 +5461,17 @@ impl Screen {
                 let px = anchor_x.clamp(10.0 * s, (wf - pw - 10.0 * s).max(10.0 * s));
                 let py = (bar as f32 + 8.0 * s).min((hf - bottom_inset - ph - 10.0 * s).max(bar as f32 + 6.0 * s));
 
-                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
-                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
                 let page_hdr = visor_core::i18n::pick("Page", "Página", "Seite", "Page", "Página", "Pagina");
-                bold.draw(&mut cv, px + pad, y + 16.0 * s, page_hdr, 14.5 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 16.0 * s, page_hdr, 14.5 * s, TEXT_PRIMARY());
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
-                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 24.0 * s;
 
@@ -4041,21 +5483,21 @@ impl Screen {
                     visor_core::i18n::Lang::Pt => format!("Página {cur_page} de {total_pages}"),
                     visor_core::i18n::Lang::It => format!("Pagina {cur_page} di {total_pages}"),
                 };
-                t.draw(&mut cv, px + pad, y + 12.0 * s, &ctx, 11.8 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, px + pad, y + 12.0 * s, &ctx, 11.8 * s, TEXT_SECONDARY());
                 y += 18.0 * s + 10.0 * s;
 
                 // Option 1: Blank page.
                 let sx = px + pad;
-                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
-                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER(), 180);
                 let bs = 34.0 * s;
                 let bx = sx + 10.0 * s;
                 let by = y + (row_h - bs) * 0.5;
                 fill_rrect(&mut cv, bx, by, bs, bs, 9.0 * s, ACCENT_SOFT, 255);
                 icon_add_page(&mut cv, bx + bs * 0.5, by + bs * 0.5, s * 0.92, ACCENT);
                 let tx = bx + bs + 12.0 * s;
-                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Blank page", "Página en blanco", "Leere Seite", "Page vierge", "Página em branco", "Pagina vuota"), 13.8 * s, TEXT_PRIMARY);
-                t.draw(&mut cv, tx, y + 40.0 * s, visor_core::i18n::pick("Insert new sheet after current", "Hoja nueva después de la actual", "Neue Seite nach aktueller einfügen", "Nouvelle page après l'actuelle", "Nova folha após a atual", "Nuovo foglio dopo quello attuale"), 11.5 * s, TEXT_SECONDARY);
+                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Blank page", "Página en blanco", "Leere Seite", "Page vierge", "Página em branco", "Pagina vuota"), 13.8 * s, TEXT_PRIMARY());
+                t.draw(&mut cv, tx, y + 40.0 * s, visor_core::i18n::pick("Insert new sheet after current", "Hoja nueva después de la actual", "Neue Seite nach aktueller einfügen", "Nouvelle page après l'actuelle", "Nova folha após a atual", "Nuovo foglio dopo quello attuale"), 11.5 * s, TEXT_SECONDARY());
                 self.popover_hits.push((
                     PopHit::InsertBlankPage,
                     [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
@@ -4063,12 +5505,12 @@ impl Screen {
                 y += row_h + gap;
 
                 // Option 2: Duplicate current page.
-                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT, 255);
-                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 11.0 * s, (1.0 * s).max(1.0), BORDER(), 180);
                 let by2 = y + (row_h - bs) * 0.5;
-                fill_rrect(&mut cv, bx, by2, bs, bs, 9.0 * s, TOP_BAR_BG, 255);
-                icon_duplicate_page(&mut cv, bx + bs * 0.5, by2 + bs * 0.5, s * 0.95, TEXT_PRIMARY);
-                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Duplicate page", "Duplicar página", "Seite duplizieren", "Dupliquer la page", "Duplicar página", "Duplica pagina"), 13.8 * s, TEXT_PRIMARY);
+                fill_rrect(&mut cv, bx, by2, bs, bs, 9.0 * s, TOP_BAR_BG(), 255);
+                icon_duplicate_page(&mut cv, bx + bs * 0.5, by2 + bs * 0.5, s * 0.95, TEXT_PRIMARY());
+                bold.draw(&mut cv, tx, y + 22.0 * s, visor_core::i18n::pick("Duplicate page", "Duplicar página", "Seite duplizieren", "Dupliquer la page", "Duplicar página", "Duplica pagina"), 13.8 * s, TEXT_PRIMARY());
                 let dup_sub = match visor_core::i18n::current() {
                     visor_core::i18n::Lang::En => format!("Copies page {cur_page} as is"),
                     visor_core::i18n::Lang::Es => format!("Copia la página {cur_page} tal cual está"),
@@ -4077,7 +5519,7 @@ impl Screen {
                     visor_core::i18n::Lang::Pt => format!("Copia a página {cur_page} como está"),
                     visor_core::i18n::Lang::It => format!("Copia la pagina {cur_page} com'è"),
                 };
-                t.draw(&mut cv, tx, y + 40.0 * s, &dup_sub, 11.5 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, tx, y + 40.0 * s, &dup_sub, 11.5 * s, TEXT_SECONDARY());
                 self.popover_hits.push((
                     PopHit::DuplicatePage,
                     [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
@@ -4087,10 +5529,10 @@ impl Screen {
                 // Row 3: [↻ Rotate 90°] and [🗑 Delete / Delete?].
                 let half_w = (inner_w - gap) * 0.5;
                 let cy3 = y + row3_h * 0.5;
-                fill_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, SURFACE_ALT, 255);
-                stroke_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, (1.0 * s).max(1.0), BORDER, 180);
-                icon_rotate_cw(&mut cv, sx + 18.0 * s, cy3, s * 0.82, TEXT_PRIMARY);
-                t.draw(&mut cv, sx + 32.0 * s, cy3 + 4.5 * s, visor_core::i18n::pick("Rotate 90°", "Girar 90°", "Drehen 90°", "Pivoter 90°", "Girar 90°", "Ruota 90°"), 12.6 * s, TEXT_PRIMARY);
+                fill_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, half_w, row3_h, 10.0 * s, (1.0 * s).max(1.0), BORDER(), 180);
+                icon_rotate_cw(&mut cv, sx + 18.0 * s, cy3, s * 0.82, TEXT_PRIMARY());
+                t.draw(&mut cv, sx + 32.0 * s, cy3 + 4.5 * s, visor_core::i18n::pick("Rotate 90°", "Girar 90°", "Drehen 90°", "Pivoter 90°", "Girar 90°", "Ruota 90°"), 12.6 * s, TEXT_PRIMARY());
                 self.popover_hits.push((
                     PopHit::RotatePage,
                     [sx as f64, y as f64, (sx + half_w) as f64, (y + row3_h) as f64],
@@ -4105,7 +5547,7 @@ impl Screen {
                     half_w,
                     row3_h,
                     10.0 * s,
-                    if confirm_del_page { DANGER } else { SURFACE_ALT },
+                    if confirm_del_page { DANGER } else { SURFACE_ALT() },
                     if can_del { 255 } else { 120 },
                 );
                 stroke_rrect(
@@ -4116,7 +5558,7 @@ impl Screen {
                     row3_h,
                     10.0 * s,
                     (1.0 * s).max(1.0),
-                    if confirm_del_page { DANGER } else { BORDER },
+                    if confirm_del_page { DANGER } else { BORDER() },
                     if can_del { 190 } else { 90 },
                 );
                 let del_col = if confirm_del_page {
@@ -4124,7 +5566,7 @@ impl Screen {
                 } else if can_del {
                     DANGER
                 } else {
-                    TEXT_DISABLED
+                    TEXT_DISABLED()
                 };
                 icon_trash(&mut cv, dx + 18.0 * s, cy3, s * 0.8, del_col);
                 let del_lbl = if confirm_del_page {
@@ -4151,17 +5593,17 @@ impl Screen {
                 let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
                     .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
 
-                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
-                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
                 let mv_hdr = visor_core::i18n::pick("Move to folder", "Mover a carpeta", "In Ordner verschieben", "Déplacer vers un dossier", "Mover para pasta", "Sposta in cartella");
-                bold.draw(&mut cv, px + pad, y + 17.0 * s, mv_hdr, 15.0 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, mv_hdr, 15.0 * s, TEXT_PRIMARY());
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
-                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 26.0 * s;
 
@@ -4170,16 +5612,16 @@ impl Screen {
                     .map(|st| st.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "Documento".into());
                 let sub = t.fit(&doc_name, 12.0 * s, inner_w);
-                t.draw(&mut cv, px + pad, y + 12.0 * s, &sub, 12.0 * s, TEXT_SECONDARY);
+                t.draw(&mut cv, px + pad, y + 12.0 * s, &sub, 12.0 * s, TEXT_SECONDARY());
                 y += 18.0 * s + 12.0 * s;
 
                 let sx = px + pad;
                 for (idx, (label, _)) in targets.iter().take(shown).enumerate() {
-                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT, 255);
-                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.0 * s).max(1.0), BORDER, 180);
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.0 * s).max(1.0), BORDER(), 180);
                     icon_folder(&mut cv, sx + 22.0 * s, y + row_h * 0.5, s * 0.78, 0xE8A93C);
                     let lbl = t.fit(label, 13.8 * s, inner_w - 54.0 * s);
-                    t.draw(&mut cv, sx + 42.0 * s, y + row_h * 0.5 + 13.8 * s * 0.36, &lbl, 13.8 * s, TEXT_PRIMARY);
+                    t.draw(&mut cv, sx + 42.0 * s, y + row_h * 0.5 + 13.8 * s * 0.36, &lbl, 13.8 * s, TEXT_PRIMARY());
                     self.popover_hits.push((
                         PopHit::MoveTarget(idx),
                         [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
@@ -4199,17 +5641,17 @@ impl Screen {
                 let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
                     .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
 
-                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG, 255);
-                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER, 255);
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
                 self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
 
                 let mut y = py + pad;
                 let hdr = visor_core::i18n::pick("Language", "Idioma", "Sprache", "Langue", "Idioma", "Lingua");
-                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY);
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
                 let cs = 24.0 * s;
                 let cx0 = px + pw - pad - cs;
-                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT, 255);
-                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY);
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
                 self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
                 y += 26.0 * s + 10.0 * s;
 
@@ -4217,16 +5659,437 @@ impl Screen {
                 let sx = px + pad;
                 for &lang in &visor_core::i18n::Lang::ALL {
                     let active = lang == cur;
-                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT }, 255);
-                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), if active { ACCENT } else { BORDER }, 210);
-                    bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lang.native_name(), 14.0 * s, TEXT_PRIMARY);
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, if active { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), if active { ACCENT } else { BORDER() }, 210);
+                    bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lang.native_name(), 14.0 * s, TEXT_PRIMARY());
                     let code = lang.code().to_ascii_uppercase();
                     let cw = t.width(&code, 12.0 * s);
-                    t.draw(&mut cv, sx + inner_w - cw - 14.0 * s, y + row_h * 0.5 + 12.0 * s * 0.36, &code, 12.0 * s, if active { ACCENT } else { TEXT_SECONDARY });
+                    t.draw(&mut cv, sx + inner_w - cw - 14.0 * s, y + row_h * 0.5 + 12.0 * s * 0.36, &code, 12.0 * s, if active { ACCENT } else { TEXT_SECONDARY() });
                     self.popover_hits.push((
                         PopHit::SetLang(lang),
                         [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
                     ));
+                    y += row_h + gap;
+                }
+            }
+            Popover::Menu => {
+                let pw = (260.0 * s).min(wf - 24.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 46.0 * s;
+                let gap = 8.0 * s;
+                let ph = pad + 26.0 * s + 10.0 * s + 5.0 * row_h + 4.0 * gap + pad;
+                let px = 12.0 * s;
+                let py = bar as f32 + 8.0 * s;
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = visor_core::i18n::pick("Menu", "Menú", "Menü", "Menu", "Menu", "Menu");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 26.0 * s + 10.0 * s;
+
+                let sx = px + pad;
+                let lang_label = visor_core::i18n::pick(
+                    "Language",
+                    "Idioma",
+                    "Sprache",
+                    "Langue",
+                    "Idioma",
+                    "Lingua",
+                );
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lang_label, 14.0 * s, TEXT_PRIMARY());
+                let cur_code = visor_core::i18n::current().code().to_ascii_uppercase();
+                let cw = t.width(&cur_code, 12.0 * s);
+                t.draw(&mut cv, sx + inner_w - cw - 14.0 * s, y + row_h * 0.5 + 12.0 * s * 0.36, &cur_code, 12.0 * s, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::OpenLang, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let theme_label = visor_core::i18n::pick(
+                    "Light theme",
+                    "Tema claro",
+                    "Helles Design",
+                    "Thème clair",
+                    "Tema claro",
+                    "Tema chiaro",
+                );
+                let light_on = ui_tablet::is_light_theme();
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, theme_label, 14.0 * s, TEXT_PRIMARY());
+                let sw_w = 44.0 * s;
+                let sw_h = 24.0 * s;
+                let swx = sx + inner_w - sw_w - 12.0 * s;
+                let swy = y + (row_h - sw_h) * 0.5;
+                fill_rrect(&mut cv, swx, swy, sw_w, sw_h, sw_h * 0.5, if light_on { ACCENT } else { BORDER() }, 255);
+                let knob_r = sw_h * 0.5 - 2.5 * s;
+                let knob_cx = if light_on { swx + sw_w - sw_h * 0.5 } else { swx + sw_h * 0.5 };
+                fill_circle(&mut cv, knob_cx, swy + sw_h * 0.5, knob_r, 0xFFFFFF, 255);
+                self.popover_hits.push((PopHit::ToggleLightTheme, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let pin_label = visor_core::i18n::pick("App PIN", "PIN de la app", "App-PIN", "Code PIN de l'app", "PIN do app", "PIN dell'app");
+                let has_pin = self.pin_hash.is_some();
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, pin_label, 14.0 * s, TEXT_PRIMARY());
+                let pin_sw_w = 44.0 * s;
+                let pin_sw_h = 24.0 * s;
+                let pin_swx = sx + inner_w - pin_sw_w - 12.0 * s;
+                let pin_swy = y + (row_h - pin_sw_h) * 0.5;
+                fill_rrect(&mut cv, pin_swx, pin_swy, pin_sw_w, pin_sw_h, pin_sw_h * 0.5, if has_pin { ACCENT } else { BORDER() }, 255);
+                let pin_knob_r = pin_sw_h * 0.5 - 2.5 * s;
+                let pin_knob_cx = if has_pin { pin_swx + pin_sw_w - pin_sw_h * 0.5 } else { pin_swx + pin_sw_h * 0.5 };
+                fill_circle(&mut cv, pin_knob_cx, pin_swy + pin_sw_h * 0.5, pin_knob_r, 0xFFFFFF, 255);
+                self.popover_hits.push((PopHit::ToggleAppPin, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let lock_label = visor_core::i18n::pick(
+                    "Lock drawing",
+                    "Trabar el dibujo",
+                    "Zeichnen sperren",
+                    "Verrouiller le dessin",
+                    "Travar desenho",
+                    "Blocca il disegno",
+                );
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, lock_label, 14.0 * s, TEXT_PRIMARY());
+                let lock_sw_w = 44.0 * s;
+                let lock_sw_h = 24.0 * s;
+                let lock_swx = sx + inner_w - lock_sw_w - 12.0 * s;
+                let lock_swy = y + (row_h - lock_sw_h) * 0.5;
+                fill_rrect(&mut cv, lock_swx, lock_swy, lock_sw_w, lock_sw_h, lock_sw_h * 0.5, if self.draw_locked { ACCENT } else { BORDER() }, 255);
+                let lock_knob_r = lock_sw_h * 0.5 - 2.5 * s;
+                let lock_knob_cx = if self.draw_locked { lock_swx + lock_sw_w - lock_sw_h * 0.5 } else { lock_swx + lock_sw_h * 0.5 };
+                fill_circle(&mut cv, lock_knob_cx, lock_swy + lock_sw_h * 0.5, lock_knob_r, 0xFFFFFF, 255);
+                self.popover_hits.push((PopHit::ToggleDrawLocked, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let about_label = visor_core::i18n::pick("About", "Acerca de", "Über", "À propos", "Sobre", "Informazioni");
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                bold.draw(&mut cv, sx + 14.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, about_label, 14.0 * s, TEXT_PRIMARY());
+                self.popover_hits.push((PopHit::ShowAbout, [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+            }
+            Popover::Add => {
+                let fab = self.buttons.iter().find(|(b, _)| *b == Button::Add).map(|(_, r)| *r);
+                let pw = (260.0 * s).min(wf - 24.0 * s);
+                let pad = 14.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 50.0 * s;
+                let gap = 8.0 * s;
+                let rows = 3.0;
+                let ph = pad * 2.0 + rows * row_h + (rows - 1.0) * gap;
+                let px = fab.map(|r| (r[2] as f32 - pw).max(12.0 * s)).unwrap_or(wf - pw - 12.0 * s);
+                let py = fab.map(|r| r[1] as f32 - 10.0 * s - ph).unwrap_or(bar as f32 + 8.0 * s);
+
+                fill_rrect(&mut cv, px, py, pw, ph, 16.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 16.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let sx = px + pad;
+                let icon_x = sx + 17.0 * s;
+                let txt_x = sx + 40.0 * s;
+                let txt_sz = 14.5 * s;
+
+                let imp_label = visor_core::i18n::pick("Import file", "Importar archivo", "Datei importieren", "Importer fichier", "Importar arquivo", "Importa file");
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 12.0 * s, SURFACE_ALT(), 255);
+                icon_add_page(&mut cv, icon_x, y + row_h * 0.5, s * 0.78, ACCENT);
+                bold.draw(&mut cv, txt_x, y + row_h * 0.5 + txt_sz * 0.36, imp_label, txt_sz, TEXT_PRIMARY());
+                self.popover_hits.push((PopHit::QuickButton(Button::Import), [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let impf_label = visor_core::i18n::pick("Import folder", "Importar carpeta", "Ordner importieren", "Importer dossier", "Importar pasta", "Importa cartella");
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 12.0 * s, SURFACE_ALT(), 255);
+                icon_folder(&mut cv, icon_x, y + row_h * 0.5, s * 0.78, ACCENT);
+                bold.draw(&mut cv, txt_x, y + row_h * 0.5 + txt_sz * 0.36, impf_label, txt_sz, TEXT_PRIMARY());
+                self.popover_hits.push((PopHit::QuickButton(Button::ImportFolder), [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+                y += row_h + gap;
+
+                let nf_label = visor_core::i18n::pick("New folder", "Nueva carpeta", "Neuer Ordner", "Nouveau dossier", "Nova pasta", "Nuova cartella");
+                fill_rrect(&mut cv, sx, y, inner_w, row_h, 12.0 * s, SURFACE_ALT(), 255);
+                icon_folder(&mut cv, icon_x, y + row_h * 0.5, s * 0.78, TEXT_PRIMARY());
+                bold.draw(&mut cv, txt_x, y + row_h * 0.5 + txt_sz * 0.36, nf_label, txt_sz, TEXT_PRIMARY());
+                self.popover_hits.push((PopHit::QuickButton(Button::NewFolder), [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
+            }
+            Popover::EpubToc => {
+                let toc: Vec<(String, usize)> = self.epub.as_ref().map(|e| e.toc.clone()).unwrap_or_default();
+                let cur_chapter = self.epub.as_ref().map(|e| e.chapter).unwrap_or(0);
+                let pw = (340.0 * s).min(wf - 28.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 42.0 * s;
+                let gap = 6.0 * s;
+                let max_shown = (((hf - bar as f32 - bottom_inset - 110.0 * s) / (row_h + gap)).floor() as usize).clamp(3, 10);
+                let shown = toc.len().min(max_shown);
+                let ph = pad + 26.0 * s + shown.max(1) as f32 * row_h + shown.saturating_sub(1) as f32 * gap + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
+                    .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = visor_core::i18n::pick("Contents", "Sumario", "Inhalt", "Table des matières", "Sumário", "Indice");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 26.0 * s;
+
+                let sx = px + pad;
+                if toc.is_empty() {
+                    let empty = visor_core::i18n::pick(
+                        "This book has no table of contents.",
+                        "Este libro no tiene sumario.",
+                        "Dieses Buch hat kein Inhaltsverzeichnis.",
+                        "Ce livre n'a pas de table des matières.",
+                        "Este livro não tem sumário.",
+                        "Questo libro non ha un indice.",
+                    );
+                    let lbl = t.fit(empty, 13.0 * s, inner_w);
+                    t.draw(&mut cv, sx, y + row_h * 0.5 + 13.0 * s * 0.36, &lbl, 13.0 * s, TEXT_SECONDARY());
+                } else {
+                    for (title, chapter_idx) in toc.iter().take(shown) {
+                        let is_cur = *chapter_idx == cur_chapter;
+                        fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, if is_cur { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                        stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.0 * s).max(1.0), if is_cur { ACCENT } else { BORDER() }, 220);
+                        let lbl = t.fit(title, 13.6 * s, inner_w - 24.0 * s);
+                        let font_color = if is_cur { ACCENT } else { TEXT_PRIMARY() };
+                        if is_cur {
+                            bold.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + 13.6 * s * 0.36, &lbl, 13.6 * s, font_color);
+                        } else {
+                            t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + 13.6 * s * 0.36, &lbl, 13.6 * s, font_color);
+                        }
+                        self.popover_hits.push((
+                            PopHit::EpubGoto(*chapter_idx),
+                            [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                        ));
+                        y += row_h + gap;
+                    }
+                }
+            }
+            Popover::PdfToc => {
+                let mut flat: Vec<(String, Option<visor_core::motor::nav::NavTarget>)> = Vec::new();
+                if let Some(v) = self.viewer.as_ref() {
+                    flatten_outline(v.outlines(), 0, &mut flat);
+                }
+                let cur_page = self.viewer.as_ref().map(|v| v.current_page());
+                let pw = (340.0 * s).min(wf - 28.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 42.0 * s;
+                let gap = 6.0 * s;
+                let max_shown = (((hf - bar as f32 - bottom_inset - 110.0 * s) / (row_h + gap)).floor() as usize).clamp(3, 10);
+                let shown = flat.len().min(max_shown);
+                let ph = pad + 26.0 * s + shown.max(1) as f32 * row_h + shown.saturating_sub(1) as f32 * gap + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
+                    .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = visor_core::i18n::pick("Contents", "Sumario", "Inhalt", "Table des matières", "Sumário", "Indice");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 26.0 * s;
+
+                let sx = px + pad;
+                if flat.is_empty() {
+                    let empty = visor_core::i18n::pick(
+                        "This PDF has no bookmarks.",
+                        "Este PDF no tiene sumario.",
+                        "Diese PDF hat keine Lesezeichen.",
+                        "Ce PDF n'a pas de signets.",
+                        "Este PDF não tem sumário.",
+                        "Questo PDF non ha segnalibri.",
+                    );
+                    let lbl = t.fit(empty, 13.0 * s, inner_w);
+                    t.draw(&mut cv, sx, y + row_h * 0.5 + 13.0 * s * 0.36, &lbl, 13.0 * s, TEXT_SECONDARY());
+                } else {
+                    for (idx, (title, target)) in flat.iter().enumerate().take(shown) {
+                        let page = target.as_ref().and_then(|t| match t {
+                            visor_core::motor::nav::NavTarget::Page { page, .. } => Some(*page),
+                            _ => None,
+                        });
+                        let is_cur = page.is_some() && page == cur_page;
+                        fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, if is_cur { ACCENT_SOFT } else { SURFACE_ALT() }, 255);
+                        stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.0 * s).max(1.0), if is_cur { ACCENT } else { BORDER() }, 220);
+                        let lbl = t.fit(title, 13.6 * s, inner_w - 24.0 * s);
+                        let font_color = if is_cur { ACCENT } else { TEXT_PRIMARY() };
+                        if is_cur {
+                            bold.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + 13.6 * s * 0.36, &lbl, 13.6 * s, font_color);
+                        } else {
+                            t.draw(&mut cv, sx + 12.0 * s, y + row_h * 0.5 + 13.6 * s * 0.36, &lbl, 13.6 * s, font_color);
+                        }
+                        self.popover_hits.push((
+                            PopHit::PdfGoto(idx),
+                            [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64],
+                        ));
+                        y += row_h + gap;
+                    }
+                }
+            }
+            Popover::Signature => {
+                use visor_core::i18n::pick;
+                let pw = (320.0 * s).min(wf - 28.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let pad_h = 150.0 * s;
+                let has_saved = self.saved_signature.is_some();
+                let btn_h = 40.0 * s;
+                let ph = pad + 24.0 * s + pad_h + 10.0 * s + btn_h + 10.0 * s + (if has_saved { btn_h + 10.0 * s } else { 0.0 }) + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + ((hf - bar as f32 - bottom_inset - ph) * 0.5).max(12.0 * s))
+                    .min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = pick("Signature", "Firma", "Unterschrift", "Signature", "Assinatura", "Firma");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 24.0 * s;
+
+                let sx = px + pad;
+                fill_rrect(&mut cv, sx, y, inner_w, pad_h, 10.0 * s, 0xFFFFFF, 255);
+                stroke_rrect(&mut cv, sx, y, inner_w, pad_h, 10.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.sig_pad_rect = Some([sx as f64, y as f64, (sx + inner_w) as f64, (y + pad_h) as f64]);
+                if self.sig_capture.is_empty() && self.sig_cur.is_empty() {
+                    let hint = pick(
+                        "Draw your signature here",
+                        "Dibuja tu firma aquí",
+                        "Zeichne hier deine Unterschrift",
+                        "Dessine ta signature ici",
+                        "Desenhe sua assinatura aqui",
+                        "Disegna qui la tua firma",
+                    );
+                    let lbl = t.fit(hint, 13.0 * s, inner_w - 16.0 * s);
+                    let tw = t.width(&lbl, 13.0 * s);
+                    t.draw(&mut cv, sx + (inner_w - tw) * 0.5, y + pad_h * 0.5 + 4.0 * s, &lbl, 13.0 * s, TEXT_DISABLED());
+                } else {
+                    let draw_strokes = |cv: &mut Canvas, strokes: &[Vec<(f32, f32)>]| {
+                        for stroke in strokes {
+                            for pair in stroke.windows(2) {
+                                let (ax, ay) = pair[0];
+                                let (bx, by) = pair[1];
+                                draw_line(cv, sx + ax, y + ay, sx + bx, y + by, (2.2 * s).max(1.6), 0x18191D, 255);
+                            }
+                        }
+                    };
+                    draw_strokes(&mut cv, &self.sig_capture);
+                    if self.sig_cur.len() >= 2 {
+                        draw_strokes(&mut cv, std::slice::from_ref(&self.sig_cur));
+                    }
+                }
+                y += pad_h + 10.0 * s;
+
+                let gap = 10.0 * s;
+                let bw = (inner_w - gap) * 0.5;
+                let has_draft = !self.sig_capture.is_empty();
+                fill_rrect(&mut cv, sx, y, bw, btn_h, btn_h * 0.5, SURFACE_ALT(), 255);
+                let lbl_clear = pick("Clear", "Borrar", "Löschen", "Effacer", "Limpar", "Pulisci");
+                let tw = t.width(lbl_clear, 13.5 * s);
+                t.draw(&mut cv, sx + (bw - tw) * 0.5, y + btn_h * 0.5 + 13.5 * s * 0.36, lbl_clear, 13.5 * s, TEXT_PRIMARY());
+                self.popover_hits.push((PopHit::SigClear, [sx as f64, y as f64, (sx + bw) as f64, (y + btn_h) as f64]));
+
+                let sx2 = sx + bw + gap;
+                fill_rrect(&mut cv, sx2, y, bw, btn_h, btn_h * 0.5, if has_draft { ACCENT } else { SURFACE_ALT() }, 255);
+                let lbl_save = pick("Save", "Guardar", "Speichern", "Enregistrer", "Salvar", "Salva");
+                let tw2 = t.width(lbl_save, 13.5 * s);
+                bold.draw(&mut cv, sx2 + (bw - tw2) * 0.5, y + btn_h * 0.5 + 13.5 * s * 0.36, lbl_save, 13.5 * s, if has_draft { 0xFFFFFF } else { TEXT_DISABLED() });
+                if has_draft {
+                    self.popover_hits.push((PopHit::SigSave, [sx2 as f64, y as f64, (sx2 + bw) as f64, (y + btn_h) as f64]));
+                }
+                y += btn_h + 10.0 * s;
+
+                if has_saved {
+                    let bw2 = (inner_w - gap) * 0.5;
+                    fill_rrect(&mut cv, sx, y, bw2, btn_h, btn_h * 0.5, ACCENT, 255);
+                    let lbl_place = pick("Place on page", "Colocar en la página", "Auf Seite setzen", "Placer sur la page", "Colocar na página", "Metti nella pagina");
+                    let lbl_place = t.fit(lbl_place, 13.0 * s, bw2 - 12.0 * s);
+                    let tw3 = t.width(&lbl_place, 13.0 * s);
+                    bold.draw(&mut cv, sx + (bw2 - tw3) * 0.5, y + btn_h * 0.5 + 13.0 * s * 0.36, &lbl_place, 13.0 * s, 0xFFFFFF);
+                    self.popover_hits.push((PopHit::SigPlace, [sx as f64, y as f64, (sx + bw2) as f64, (y + btn_h) as f64]));
+
+                    let sx3 = sx + bw2 + gap;
+                    fill_rrect(&mut cv, sx3, y, bw2, btn_h, btn_h * 0.5, SURFACE_ALT(), 255);
+                    let lbl_del = pick("Delete", "Eliminar", "Entfernen", "Supprimer", "Excluir", "Elimina");
+                    let tw4 = t.width(lbl_del, 13.5 * s);
+                    t.draw(&mut cv, sx3 + (bw2 - tw4) * 0.5, y + btn_h * 0.5 + 13.5 * s * 0.36, lbl_del, 13.5 * s, DANGER);
+                    self.popover_hits.push((PopHit::SigDelete, [sx3 as f64, y as f64, (sx3 + bw2) as f64, (y + btn_h) as f64]));
+                }
+            }
+            Popover::Stamps => {
+                use visor_core::i18n::pick;
+                let pw = (280.0 * s).min(wf - 24.0 * s);
+                let pad = 16.0 * s;
+                let inner_w = pw - 2.0 * pad;
+                let row_h = 44.0 * s;
+                let gap = 8.0 * s;
+                let ph = pad + 24.0 * s + 10.0 * s + 4.0 * row_h + 3.0 * gap + pad;
+                let px = ((wf - pw) * 0.5).max(12.0 * s);
+                let py = (bar as f32 + 8.0 * s).min((hf - bottom_inset - ph - 12.0 * s).max(bar as f32 + 8.0 * s));
+
+                fill_rrect(&mut cv, px, py, pw, ph, 14.0 * s, POPOVER_BG(), 255);
+                stroke_rrect(&mut cv, px, py, pw, ph, 14.0 * s, (1.2 * s).max(1.0), BORDER(), 255);
+                self.popover_rect = Some([px as f64, py as f64, (px + pw) as f64, (py + ph) as f64]);
+
+                let mut y = py + pad;
+                let hdr = pick("Stamps", "Carimbos", "Stempel", "Tampons", "Carimbos", "Timbri");
+                bold.draw(&mut cv, px + pad, y + 17.0 * s, hdr, 15.0 * s, TEXT_PRIMARY());
+                let cs = 24.0 * s;
+                let cx0 = px + pw - pad - cs;
+                fill_rrect(&mut cv, cx0, y, cs, cs, cs * 0.5, SURFACE_ALT(), 255);
+                icon_close(&mut cv, cx0 + cs * 0.5, y + cs * 0.5, s * 0.78, TEXT_SECONDARY());
+                self.popover_hits.push((PopHit::Close, [cx0 as f64, y as f64, (cx0 + cs) as f64, (y + cs) as f64]));
+                y += 24.0 * s + 10.0 * s;
+
+                let sx = px + pad;
+                let today = civil(days(SystemTime::now()));
+                let date_lbl = format!("{:02}/{:02}/{}", today.2, today.1, today.0);
+                let items: [(&str, u32); 4] = [
+                    (pick("Approved", "Aprobado", "Genehmigt", "Approuvé", "Aprovado", "Approvato"), 0x168A47),
+                    (pick("Rejected", "Rechazado", "Abgelehnt", "Rejeté", "Rejeitado", "Respinto"), 0xE5484D),
+                    (pick("Reviewed", "Revisado", "Geprüft", "Vérifié", "Revisado", "Revisionato"), 0x1D5CE5),
+                    ("", 0x545961),
+                ];
+                for (idx, (label, col)) in items.iter().enumerate() {
+                    let label_owned = if idx == 3 { format!("{} ({date_lbl})", pick("Today's date", "Fecha de hoy", "Heutiges Datum", "Date d'aujourd'hui", "Data de hoje", "Data di oggi")) } else { label.to_string() };
+                    fill_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, SURFACE_ALT(), 255);
+                    stroke_rrect(&mut cv, sx, y, inner_w, row_h, 10.0 * s, (1.1 * s).max(1.0), BORDER(), 210);
+                    let dot_r = 7.0 * s;
+                    fill_circle(&mut cv, sx + 18.0 * s, y + row_h * 0.5, dot_r, *col, 255);
+                    bold.draw(&mut cv, sx + 34.0 * s, y + row_h * 0.5 + 14.0 * s * 0.36, &label_owned, 14.0 * s, TEXT_PRIMARY());
+                    self.popover_hits.push((PopHit::ApplyStamp(idx), [sx as f64, y as f64, (sx + inner_w) as f64, (y + row_h) as f64]));
                     y += row_h + gap;
                 }
             }
@@ -4273,6 +6136,9 @@ impl Screen {
                     self.set_active_width((w * 10.0).round() / 10.0);
                 }
             }
+            // El dibujo de la firma se captura directamente en `handle_popover`
+            // (necesita acumular puntos en `sig_cur`, no encaja en este helper).
+            DragControl::SignaturePad(_) => {}
         }
     }
 
@@ -4285,17 +6151,32 @@ impl Screen {
         // Si hay un deslizador arrastrándose, lo seguimos hasta soltar.
         if let Some(ctrl) = self.drag_control {
             let matches_id = match ctrl {
-                DragControl::Sv(i) | DragControl::Hue(i) | DragControl::SizeSlider(i) => i == id,
+                DragControl::Sv(i) | DragControl::Hue(i) | DragControl::SizeSlider(i) | DragControl::SignaturePad(i) => i == id,
             };
             if matches_id {
                 match phase {
                     TouchPhase::Moved => {
-                        self.update_popover_drag(ctrl, x, y);
+                        if let DragControl::SignaturePad(_) = ctrl {
+                            if let Some(r) = self.sig_pad_rect {
+                                self.sig_cur.push(((x - r[0]) as f32, (y - r[1]) as f32));
+                            }
+                        } else {
+                            self.update_popover_drag(ctrl, x, y);
+                        }
                         return Some(true);
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
                         self.drag_control = None;
-                        self.persist_prefs();
+                        if let DragControl::SignaturePad(_) = ctrl {
+                            if self.sig_cur.len() >= 2 {
+                                let stroke = std::mem::take(&mut self.sig_cur);
+                                self.sig_capture.push(stroke);
+                            } else {
+                                self.sig_cur.clear();
+                            }
+                        } else {
+                            self.persist_prefs();
+                        }
                         return Some(true);
                     }
                     TouchPhase::Started => {}
@@ -4344,13 +6225,24 @@ impl Screen {
                     return Some(true);
                 }
             }
+            if let Some(r) = self.sig_pad_rect {
+                if x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] {
+                    self.drag_control = Some(DragControl::SignaturePad(id));
+                    self.sig_cur = vec![((x - r[0]) as f32, (y - r[1]) as f32)];
+                    return Some(true);
+                }
+            }
             let hit = self
                 .popover_hits
                 .iter()
                 .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
                 .map(|h| h.0);
             if let Some(h) = hit {
-                self.apply_pop_hit(h);
+                if let PopHit::QuickButton(b) = h {
+                    self.pending_action = self.button(b);
+                } else {
+                    self.apply_pop_hit(h);
+                }
                 return Some(true);
             }
         }
@@ -4389,7 +6281,7 @@ impl Screen {
                     Ink::Highlighter => self.hl_width_idx = k.min(2),
                     Ink::Text => self.text_size_idx = k.min(2),
                     Ink::Eraser => self.eraser_width_idx = k.min(2),
-                    Ink::Lasso | Ink::Cover => {}
+                    Ink::Lasso | Ink::Cover | Ink::Shape => {}
                 }
                 self.persist_prefs();
             }
@@ -4423,6 +6315,213 @@ impl Screen {
                 self.persist_prefs();
                 self.popover = None;
             }
+            PopHit::OpenLang => {
+                self.popover = Some(Popover::Lang);
+            }
+            PopHit::EpubGoto(idx) => {
+                self.epub_goto_chapter(idx);
+            }
+            PopHit::PdfGoto(idx) => {
+                let mut flat: Vec<(String, Option<visor_core::motor::nav::NavTarget>)> = Vec::new();
+                if let Some(v) = self.viewer.as_ref() {
+                    flatten_outline(v.outlines(), 0, &mut flat);
+                }
+                if let Some((_, Some(visor_core::motor::nav::NavTarget::Page { page, .. }))) = flat.get(idx) {
+                    if let Some(v) = self.viewer.as_mut() {
+                        v.goto_page(*page);
+                    }
+                }
+                self.popover = None;
+            }
+            PopHit::ShowAbout => {
+                self.popover = None;
+                let msg = visor_core::i18n::pick(
+                    "Cota PDF — read, sign and annotate your PDFs.",
+                    "Cota PDF — lee, firma y anota tus PDF.",
+                    "Cota PDF — PDFs lesen, unterschreiben und annotieren.",
+                    "Cota PDF — lire, signer et annoter vos PDF.",
+                    "Cota PDF — leia, assine e anote seus PDFs.",
+                    "Cota PDF — leggi, firma e annota i tuoi PDF.",
+                );
+                self.message = Some(msg.to_string());
+            }
+            PopHit::SigClear => {
+                self.sig_capture.clear();
+                self.sig_cur.clear();
+            }
+            PopHit::SigSave => {
+                if !self.sig_capture.is_empty() {
+                    let norm = Self::normalize_signature(&self.sig_capture);
+                    self.saved_signature = Some(norm.clone());
+                    if let Some(dir) = self.library.clone() {
+                        prefs::save_signature(&dir, &norm);
+                    }
+                    self.message = Some(
+                        visor_core::i18n::pick(
+                            "Signature saved",
+                            "Firma guardada",
+                            "Unterschrift gespeichert",
+                            "Signature enregistrée",
+                            "Assinatura salva",
+                            "Firma salvata",
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+            PopHit::SigDelete => {
+                self.saved_signature = None;
+                if let Some(dir) = self.library.clone() {
+                    prefs::clear_signature(&dir);
+                }
+            }
+            PopHit::SigPlace => {
+                self.popover = None;
+                self.place_saved_signature();
+            }
+            PopHit::ToggleLightTheme => {
+                ui_tablet::set_light_theme(!ui_tablet::is_light_theme());
+                self.persist_prefs();
+            }
+            PopHit::ApplyStamp(idx) => {
+                self.popover = None;
+                self.apply_stamp(idx);
+            }
+            PopHit::ToggleAppPin => {
+                self.popover = None;
+                if self.has_app_pin() {
+                    self.clear_app_pin();
+                } else {
+                    let title = self.start_pin_setup();
+                    self.pending_action = Some(Action::AskPin(title));
+                }
+            }
+            PopHit::ToggleDrawLocked => {
+                self.draw_locked = !self.draw_locked;
+            }
+            // Ya se intercepta en `handle_popover` antes de llegar aquí (necesita
+            // `&mut self` dos veces para `self.button(b)`, que esta función no puede dar).
+            PopHit::QuickButton(_) => {}
+        }
+    }
+
+    /// Normaliza trazos (en píxeles locales del panel) a 0..1 preservando la
+    /// proporción (se divide por el lado mayor de su propia caja).
+    fn normalize_signature(strokes: &[Vec<(f32, f32)>]) -> Vec<Vec<(f32, f32)>> {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for s in strokes {
+            for &(x, y) in s {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+        let scale = (max_x - min_x).max(max_y - min_y).max(1.0);
+        strokes
+            .iter()
+            .map(|s| s.iter().map(|&(x, y)| ((x - min_x) / scale, (y - min_y) / scale)).collect())
+            .collect()
+    }
+
+    /// Dibuja la firma guardada en la esquina inferior derecha de la página
+    /// actual (como trazos reales de bolígrafo); el usuario la reubica con el
+    /// lazo (seleccionar, arrastrar o borrar) si quiere otra posición.
+    fn place_saved_signature(&mut self) {
+        let Some(norm) = self.saved_signature.clone() else { return };
+        let s = self.scale as f32;
+        let unit_px = 150.0 * s;
+        let margin = 28.0 * s;
+        let bottom_bar = 86.0 * s;
+        let x_end = self.width as f32 - margin;
+        let y_end = self.height as f32 - margin - bottom_bar;
+        let Some(v) = self.viewer.as_mut() else { return };
+        let page = v.current_page();
+        let zoom = v.zoom();
+        let width_pt = (2.4 * s) as f64 / zoom;
+        let mut placed = 0;
+        for stroke in &norm {
+            let pp: Vec<Pt> = stroke
+                .iter()
+                .filter_map(|&(nx, ny)| {
+                    let sx = (x_end - unit_px + nx * unit_px) as f64;
+                    let sy = (y_end - unit_px + ny * unit_px) as f64;
+                    v.page_point_on(page, sx, sy)
+                })
+                .collect();
+            if pp.len() < 2 {
+                continue;
+            }
+            if v.add_pen_stroke(page, &pp, width_pt, [0.09, 0.1, 0.15], false).is_ok() {
+                placed += 1;
+            }
+        }
+        if placed > 0 {
+            self.schedule_autosave();
+            self.message = Some(
+                visor_core::i18n::pick(
+                    "Signature placed. Use the lasso to move it.",
+                    "Firma colocada. Usa el lazo para moverla.",
+                    "Unterschrift platziert. Mit dem Lasso verschieben.",
+                    "Signature placée. Utilisez le lasso pour la déplacer.",
+                    "Assinatura colocada. Use o laço para movê-la.",
+                    "Firma posizionata. Usa il lazo per spostarla.",
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    /// Inserta un carimbo/sello prestablecido (texto grande en un color fijo)
+    /// cerca de la esquina superior derecha de la página actual.
+    fn apply_stamp(&mut self, idx: usize) {
+        use visor_core::i18n::pick;
+        let (text, rgb): (String, [f32; 3]) = match idx {
+            0 => (
+                pick("APPROVED", "APROBADO", "GENEHMIGT", "APPROUVÉ", "APROVADO", "APPROVATO").to_string(),
+                [0.09, 0.54, 0.28],
+            ),
+            1 => (
+                pick("REJECTED", "RECHAZADO", "ABGELEHNT", "REJETÉ", "REJEITADO", "RESPINTO").to_string(),
+                [0.90, 0.28, 0.30],
+            ),
+            2 => (
+                pick("REVIEWED", "REVISADO", "GEPRÜFT", "VÉRIFIÉ", "REVISADO", "REVISIONATO").to_string(),
+                [0.11, 0.36, 0.90],
+            ),
+            _ => {
+                let today = civil(days(SystemTime::now()));
+                (format!("{:02}/{:02}/{}", today.2, today.1, today.0), [0.33, 0.33, 0.33])
+            }
+        };
+        let s = self.scale as f32;
+        let margin = 30.0 * s;
+        let top_bar = self.bar_height() as f32 + 16.0 * s;
+        let sx = (self.width as f32 - margin - 160.0 * s) as f64;
+        let sy = top_bar as f64;
+        let Some(v) = self.viewer.as_mut() else { return };
+        let page = v.current_page();
+        let Some(pt) = v.page_point_on(page, sx, sy) else { return };
+        let size = 20.0;
+        match v.add_text_colored(page, pt, &text, size, rgb) {
+            Ok(()) => {
+                self.schedule_autosave();
+                self.message = Some(
+                    pick(
+                        "Stamp placed. Use the lasso to move it.",
+                        "Carimbo colocado. Usa el lazo para moverlo.",
+                        "Stempel platziert. Mit dem Lasso verschieben.",
+                        "Tampon placé. Utilisez le lasso pour le déplacer.",
+                        "Carimbo colocado. Use o laço para movê-lo.",
+                        "Timbro posizionato. Usa il lazo per spostarlo.",
+                    )
+                    .to_string(),
+                );
+            }
+            Err(e) => self.message = Some(e.to_string()),
         }
     }
 
@@ -4743,11 +6842,20 @@ impl Screen {
     /// Un dedo (o el ratón) se apoya, se mueve o se levanta.
     pub fn touch(&mut self, id: u64, phase: TouchPhase, x: f64, y: f64) -> (Option<Action>, bool) {
         let t = self.now();
+        if self.app_locked {
+            if phase == TouchPhase::Started {
+                if let Some((b, _)) = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
+                    let b = *b;
+                    return (self.button(b), true);
+                }
+            }
+            return (None, false);
+        }
         if let Some(r) = self.handle_popover(id, phase, x, y) {
             if r {
                 self.invalidate_frame();
             }
-            return (None, r);
+            return (self.pending_action.take(), r);
         }
         if let Some(res) = self.handle_palette(id, phase, x, y) {
             if res.1 || res.0.is_some() {
@@ -4774,32 +6882,55 @@ impl Screen {
             return (None, r);
         }
         let bar = self.bar_height();
-        // Single-finger drag for filled Cover rectangles (allows phone users without a stylus to place boxes).
-        if self.viewer.is_some() && self.ink == Ink::Cover {
+        // Single-finger drag draws/erases with the active tool (Pen, Highlighter,
+        // Eraser, Cover) directly — lets phone users without a stylus mark up the
+        // PDF with a finger instead of only panning/zooming. Cover always works
+        // this way; Pen/Highlighter/Eraser only do when `finger_draw` is on (it
+        // defaults to off so normal one-finger scrolling keeps working). A second
+        // finger joining (pinch-zoom) cancels the in-progress mark and falls
+        // through to the normal gesture recognizer below.
+        if self.viewer.is_some()
+            && !self.draw_locked
+            && (matches!(self.ink, Ink::Cover | Ink::Shape) || (self.finger_draw && matches!(self.ink, Ink::Pen | Ink::Highlighter | Ink::Eraser)))
+        {
             match phase {
-                TouchPhase::Started if y >= bar && t >= self.pen_until && self.cover_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
+                TouchPhase::Started if y >= bar && t >= self.pen_until && self.draw_finger.is_none() && self.stroke.is_none() && !self.gestures.active() => {
                     self.fling = None;
                     self.swipe_drag = None;
-                    self.cover_finger = Some(id);
-                    self.stroke = Some((Ink::Cover, vec![(x, y - bar)]));
+                    self.draw_finger = Some(id);
+                    self.stroke = Some((self.ink, vec![(x, y - bar)]));
+                    if self.ink == Ink::Eraser {
+                        self.eraser_pos = Some((x, y));
+                        self.erase(x, y - bar);
+                    } else {
+                        self.eraser_pos = None;
+                    }
                     self.invalidate_frame();
                     return (None, true);
                 }
-                TouchPhase::Started if self.cover_finger.is_some_and(|cid| cid != id) => {
-                    // Second finger joined (pinch-zoom): cancel Cover box and fall through to gestures.
-                    self.cover_finger = None;
+                TouchPhase::Started if self.draw_finger.is_some_and(|cid| cid != id) => {
+                    // Second finger joined (pinch-zoom): cancel the mark and fall through to gestures.
+                    self.draw_finger = None;
                     self.stroke = None;
+                    self.eraser_pos = None;
                     self.invalidate_frame();
                 }
-                TouchPhase::Moved if self.cover_finger == Some(id) => {
+                TouchPhase::Moved if self.draw_finger == Some(id) => {
+                    if self.ink == Ink::Eraser {
+                        self.eraser_pos = Some((x, y));
+                        self.erase(x, y - bar);
+                        self.invalidate_frame();
+                        return (None, true);
+                    }
                     if let Some((_, pts)) = self.stroke.as_mut() {
                         pts.push((x, y - bar));
                         self.invalidate_frame();
                         return (None, true);
                     }
                 }
-                TouchPhase::Ended if self.cover_finger == Some(id) => {
-                    self.cover_finger = None;
+                TouchPhase::Ended if self.draw_finger == Some(id) => {
+                    self.draw_finger = None;
+                    self.eraser_pos = None;
                     if let Some((_, pts)) = self.stroke.as_mut() {
                         pts.push((x, y - bar));
                     }
@@ -4807,9 +6938,10 @@ impl Screen {
                     self.invalidate_frame();
                     return (None, true);
                 }
-                TouchPhase::Cancelled if self.cover_finger == Some(id) => {
-                    self.cover_finger = None;
+                TouchPhase::Cancelled if self.draw_finger == Some(id) => {
+                    self.draw_finger = None;
                     self.stroke = None;
+                    self.eraser_pos = None;
                     self.invalidate_frame();
                     return (None, true);
                 }
@@ -4858,17 +6990,21 @@ impl Screen {
         let events = match phase {
             TouchPhase::Started => {
                 self.fling = None;
-                // Los botones de la barra responden al apoyar (más rápido).
+                // Los botones responden al apoyar (más rápido que esperar el «Ended»),
+                // sin importar si viven en la barra de arriba o flotan en otra parte de
+                // la pantalla (como el «+» de la biblioteca, abajo del todo).
+                let hit = self
+                    .buttons
+                    .iter()
+                    .find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                    .map(|b| b.0);
+                if let Some(b) = hit {
+                    return (self.button(b), true);
+                }
                 if y < bar {
-                    let hit = self.buttons.iter().find(|(_, r)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).map(|b| b.0);
-                    return match hit {
-                        Some(b) => (self.button(b), true),
-                        None => {
-                            let had = self.popover.take().is_some();
-                            self.drag_control = None;
-                            (None, had)
-                        }
-                    };
+                    let had = self.popover.take().is_some();
+                    self.drag_control = None;
+                    return (None, had);
                 }
                 if self.viewer.is_some() && (t < self.pen_until || self.stroke.is_some()) {
                     return (None, false);
@@ -4937,7 +7073,7 @@ impl Screen {
     pub fn pen(&mut self, phase: TouchPhase, x: f64, y: f64, eraser: bool) -> (Option<Action>, bool) {
         let t = self.now();
         self.pen_until = t + 0.6;
-        if self.viewer.is_none() {
+        if self.viewer.is_none() || self.draw_locked {
             return self.touch(PEN_ID, phase, x, y);
         }
         if let Some(r) = self.handle_popover(PEN_ID, phase, x, y) {
@@ -5026,6 +7162,17 @@ impl Screen {
                     }
                     return (None, true);
                 }
+                // El interruptor "el dedo dibuja" (ver `touch()` más arriba) ahora
+                // también manda sobre el lápiz real para Lápiz/Marcador/Goma: el
+                // usuario pidió explícitamente que escribir -con dedo o con
+                // lápiz- solo sea posible con ese interruptor encendido (antes el
+                // lápiz siempre escribía sin importar el interruptor). Cover/Shape
+                // siguen funcionando siempre, igual que con el dedo.
+                if !self.finger_draw && matches!(tool, Ink::Pen | Ink::Highlighter | Ink::Eraser) {
+                    self.stroke = None;
+                    self.eraser_pos = None;
+                    return (None, false);
+                }
                 self.stroke = Some((tool, vec![(x, y - top)]));
                 if tool == Ink::Eraser {
                     self.eraser_pos = Some((x, y));
@@ -5068,7 +7215,7 @@ impl Screen {
                     self.invalidate_frame();
                     self.eraser_pos = Some((x, y));
                     self.erase(vx, vy);
-                } else if tool == Ink::Cover {
+                } else if tool == Ink::Cover || tool == Ink::Shape {
                     self.invalidate_frame();
                 } else if self.live.drawn_pts > 0 {
                     self.live.dirty_only = true;
@@ -5178,6 +7325,24 @@ impl Screen {
             match v.add_cover_color(page, pa, pb, rgb) {
                 Ok(()) => self.schedule_autosave(),
                 Err(e) => self.message = Some(format!("Could not draw rectangle: {e}")),
+            }
+            return;
+        }
+        if tool == Ink::Shape {
+            let Some(&a_sc) = pts.first() else { return };
+            let Some(&b_sc) = pts.last() else { return };
+            let (px, rgb) = self.stroke_style(Ink::Shape);
+            let kind = self.shape_kind;
+            let Some(v) = self.viewer.as_mut() else { return };
+            let Some((page, pa)) = v.page_point(a_sc.0, a_sc.1) else { return };
+            let Some(pb) = v.page_point_on(page, b_sc.0, b_sc.1) else { return };
+            if (pb.x - pa.x).abs().max((pb.y - pa.y).abs()) < 4.0 {
+                return;
+            }
+            let width = px / v.zoom();
+            match v.add_shape_styled(page, kind, pa, pb, rgb, width) {
+                Ok(()) => self.schedule_autosave(),
+                Err(e) => self.message = Some(format!("Could not draw shape: {e}")),
             }
             return;
         }
@@ -5446,6 +7611,10 @@ impl Screen {
             self.sidebar_scroll = (self.sidebar_scroll - dy).clamp(0.0, self.sidebar_max_scroll);
             return;
         }
+        if let Some(epub) = self.epub.as_mut() {
+            epub.scroll = (epub.scroll - dy).clamp(0.0, epub.max_scroll);
+            return;
+        }
         match self.viewer.as_mut() {
             Some(v) => v.zoom_at(1.0015f64.powf(dy), x, y - bar),
             None => self.list_scroll = (self.list_scroll - dy).clamp(0.0, self.list_max_scroll()),
@@ -5474,7 +7643,7 @@ impl Screen {
             self.invalidate_frame();
             return true;
         }
-        if self.viewer.is_some() {
+        if self.viewer.is_some() || self.epub.is_some() {
             return self.library.is_some() && self.close();
         }
         self.leave_folder()
@@ -5482,6 +7651,25 @@ impl Screen {
 
     fn gesture(&mut self, g: Gesture, t: f64) -> Option<Action> {
         let bar = self.bar_height();
+        if let Some(epub) = self.epub.as_mut() {
+            match g {
+                Gesture::Pan { dy, .. } => {
+                    epub.scroll = (epub.scroll + dy).clamp(0.0, epub.max_scroll);
+                }
+                Gesture::Fling { vx, vy } => self.fling = Some(Fling::new(vx, vy, t)),
+                Gesture::Tap { x, .. } => {
+                    // Zonas táctiles en los bordes para pasar de capítulo (sin botones visibles).
+                    let w = self.width;
+                    if x < w * 0.16 {
+                        self.epub_prev_chapter();
+                    } else if x > w * 0.84 {
+                        self.epub_next_chapter();
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
         if self.viewer.is_none() {
             // Biblioteca.
             match g {
@@ -5493,12 +7681,22 @@ impl Screen {
                     let hit = self
                         .rows
                         .iter()
-                        .find(|(_, r, _, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+                        .find(|(_, r, _, _, _)| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
                         .copied();
-                    let Some((i, _, mv, q)) = hit else {
+                    let Some((i, _, mv, q, fav)) = hit else {
                         self.confirm = None;
                         return None;
                     };
+                    if let Some(f) = fav {
+                        if x >= f[0] && x < f[2] && y >= f[1] && y < f[3] {
+                            if self.merge_mode {
+                                self.toggle_merge_selection(&self.entries[i].path.clone());
+                            } else {
+                                self.toggle_favorite(&self.entries[i].path.clone());
+                            }
+                            return None;
+                        }
+                    }
                     if x >= q[0] && x < q[2] && y >= q[1] && y < q[3] {
                         if self.confirm == Some(i) {
                             self.confirm = None;
@@ -5598,6 +7796,10 @@ impl Screen {
             self.popover = None;
             return self.active_library_dir().map(Action::Import);
         }
+        if b == Button::ImportFolder {
+            self.popover = None;
+            return self.active_library_dir().map(Action::ImportFolder);
+        }
         if b == Button::NewFolder {
             self.popover = None;
             self.confirm = None;
@@ -5616,6 +7818,101 @@ impl Screen {
                 self.popover = Some(Popover::Lang);
             }
             return None;
+        }
+        if b == Button::Menu {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::Menu)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::Menu);
+            }
+            return None;
+        }
+        if b == Button::Add {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::Add)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::Add);
+            }
+            return None;
+        }
+        if b == Button::EpubToc {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::EpubToc)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::EpubToc);
+            }
+            return None;
+        }
+        if b == Button::PdfToc {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::PdfToc)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::PdfToc);
+            }
+            return None;
+        }
+        if b == Button::Signature {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::Signature)) {
+                self.popover = None;
+            } else {
+                self.sig_capture.clear();
+                self.sig_cur.clear();
+                self.popover = Some(Popover::Signature);
+            }
+            return None;
+        }
+        if b == Button::Bookmark {
+            self.confirm = None;
+            self.toggle_current_page_bookmark();
+            return None;
+        }
+        if b == Button::Stamp {
+            self.confirm = None;
+            if matches!(self.popover, Some(Popover::Stamps)) {
+                self.popover = None;
+            } else {
+                self.popover = Some(Popover::Stamps);
+            }
+            return None;
+        }
+        if b == Button::Unlock {
+            return Some(Action::AskPin(self.start_unlock()));
+        }
+        if b == Button::MergeMode {
+            self.merge_mode = !self.merge_mode;
+            self.merge_selection.clear();
+            self.confirm = None;
+            return None;
+        }
+        if b == Button::MergeGo {
+            self.run_merge();
+            return None;
+        }
+        if b == Button::ExtractBookmarks {
+            self.run_extract_bookmarks();
+            return None;
+        }
+        if b == Button::Ocr {
+            return self.start_ocr();
+        }
+        if b == Button::ToggleFingerDraw {
+            self.finger_draw = !self.finger_draw;
+            self.persist_prefs();
+            return None;
+        }
+        if b == Button::LibrarySearch {
+            self.confirm = None;
+            if self.library_search_query.is_some() {
+                self.clear_library_search();
+                return None;
+            }
+            self.library_search_input_open = true;
+            return Some(Action::SearchLibrary(String::new()));
         }
         if b == Button::Back {
             self.close();
@@ -5675,6 +7972,15 @@ impl Screen {
                         } else {
                             self.open_color_picker();
                         }
+                    } else if t == Ink::Shape {
+                        use visor_core::motor::annot::Shape;
+                        self.shape_kind = match self.shape_kind {
+                            Shape::Rect => Shape::Ellipse,
+                            Shape::Ellipse => Shape::Line,
+                            Shape::Line => Shape::Arrow,
+                            Shape::Arrow => Shape::Rect,
+                        };
+                        self.persist_prefs();
                     } else if matches!(self.popover, Some(Popover::Size)) {
                         self.popover = None;
                     } else {
@@ -5771,7 +8077,7 @@ impl Screen {
                         self.eraser_width_idx = k;
                         s
                     }
-                    Ink::Lasso | Ink::Cover => false,
+                    Ink::Lasso | Ink::Cover | Ink::Shape => false,
                 };
                 if !already {
                     self.persist_prefs();
@@ -5898,15 +8204,19 @@ impl Screen {
         if let Some(f) = self.fling.as_mut() {
             match f.step(t) {
                 Some((dx, dy)) => {
-                    match self.viewer.as_mut() {
-                        Some(v) => {
-                            v.scroll_by(dx, dy);
-                            self.show_page_toast();
-                            self.schedule_state_save();
-                        }
-                        None => {
-                            let max = self.list_max_scroll();
-                            self.list_scroll = (self.list_scroll + dy).clamp(0.0, max);
+                    if let Some(epub) = self.epub.as_mut() {
+                        epub.scroll = (epub.scroll + dy).clamp(0.0, epub.max_scroll);
+                    } else {
+                        match self.viewer.as_mut() {
+                            Some(v) => {
+                                v.scroll_by(dx, dy);
+                                self.show_page_toast();
+                                self.schedule_state_save();
+                            }
+                            None => {
+                                let max = self.list_max_scroll();
+                                self.list_scroll = (self.list_scroll + dy).clamp(0.0, max);
+                            }
                         }
                     }
                     again = true;
@@ -6011,17 +8321,70 @@ fn rects_overlap(a: [i32; 4], b: [i32; 4]) -> bool {
     a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
+/// Dibuja una imagen RGBA (de un EPUB) escalada en `[x0, x0+draw_w] x [y0, y0+draw_h]`,
+/// con remuestreo por vecino más cercano y mezcla simple por canal alfa.
+fn blit_rgba(cv: &mut Canvas, x0: f32, y0: f32, draw_w: f32, draw_h: f32, src_w: u32, src_h: u32, rgba: &[u8]) {
+    if src_w == 0 || src_h == 0 || draw_w <= 0.0 || draw_h <= 0.0 {
+        return;
+    }
+    let dst_x0 = x0.round() as i32;
+    let dst_y0 = y0.round() as i32;
+    let dst_x1 = (x0 + draw_w).round() as i32;
+    let dst_y1 = (y0 + draw_h).round() as i32;
+    let cx0 = dst_x0.clamp(0, cv.w as i32);
+    let cx1 = dst_x1.clamp(0, cv.w as i32);
+    let cy0 = dst_y0.clamp(0, cv.h as i32);
+    let cy1 = dst_y1.clamp(0, cv.h as i32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return;
+    }
+    let dw = (dst_x1 - dst_x0).max(1) as f32;
+    let dh = (dst_y1 - dst_y0).max(1) as f32;
+    for py in cy0..cy1 {
+        let v = (py - dst_y0) as f32 / dh;
+        let sy = ((v * src_h as f32) as u32).min(src_h - 1);
+        for px in cx0..cx1 {
+            let u = (px - dst_x0) as f32 / dw;
+            let sx = ((u * src_w as f32) as u32).min(src_w - 1);
+            let idx = ((sy * src_w + sx) * 4) as usize;
+            if idx + 3 >= rgba.len() {
+                continue;
+            }
+            let (r, g, b, a) = (rgba[idx] as u32, rgba[idx + 1] as u32, rgba[idx + 2] as u32, rgba[idx + 3] as u32);
+            let dst_idx = py as usize * cv.w + px as usize;
+            if a == 255 {
+                cv.px[dst_idx] = (r << 16) | (g << 8) | b;
+            } else if a > 0 {
+                let d = cv.px[dst_idx];
+                let ia = 255 - a;
+                let dr = (r * a + ((d >> 16) & 0xFF) * ia + 128) / 255;
+                let dg = (g * a + ((d >> 8) & 0xFF) * ia + 128) / 255;
+                let db = (b * a + (d & 0xFF) * ia + 128) / 255;
+                cv.px[dst_idx] = (dr << 16) | (dg << 8) | db;
+            }
+        }
+    }
+}
+
 /// Lo que pide el usuario y hace la app (con el sistema).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Import(PathBuf),
+    ImportFolder(PathBuf),
     CreateFolder,
     Open(PathBuf),
     Remove(PathBuf),
     EditText { initial: String, allow_delete: bool },
     Search(String),
+    /// Igual que `Search`, pero el resultado se aplica a filtrar la biblioteca
+    /// (no la búsqueda dentro de un PDF abierto).
+    SearchLibrary(String),
     Share(PathBuf),
     SaveOriginal { path: PathBuf, explicit: bool },
+    /// Pide mostrar el cuadro nativo de PIN con este título (crear, confirmar o desbloquear).
+    AskPin(String),
+    /// Pide reconocer el texto (OCR) de una página ya renderizada en RGBA.
+    RunOcr { w: u32, h: u32, rgba: Vec<u8> },
 }
 
 /// "12,3 MB".
@@ -6109,6 +8472,12 @@ impl App {
             self.screen.refresh_library();
             changed = true;
         }
+        if busy {
+            let progress = self.platform.import_progress();
+            if self.screen.set_import_progress(progress) {
+                changed = true;
+            }
+        }
         if let Some(tr) = self.platform.take_text() {
             self.screen.finish_text_edit(tr);
             changed = true;
@@ -6125,6 +8494,11 @@ impl App {
         match a {
             Action::Import(dir) => {
                 if let Err(e) = self.platform.import(&dir) {
+                    self.screen.set_message(e);
+                }
+            }
+            Action::ImportFolder(dir) => {
+                if let Err(e) = self.platform.import_folder(&dir) {
                     self.screen.set_message(e);
                 }
             }
@@ -6158,6 +8532,23 @@ impl App {
                 if let Err(e) = self.platform.search(&initial) {
                     self.screen.cancel_search_input();
                     self.screen.set_message(e);
+                }
+            }
+            Action::SearchLibrary(initial) => {
+                if let Err(e) = self.platform.search(&initial) {
+                    self.screen.cancel_library_search_input();
+                    self.screen.set_message(e);
+                }
+            }
+            Action::AskPin(title) => {
+                if let Err(e) = self.platform.ask_pin(&title) {
+                    self.screen.cancel_pin_input();
+                    self.screen.set_message(e);
+                }
+            }
+            Action::RunOcr { w, h, rgba } => {
+                if let Err(e) = self.platform.run_ocr(&rgba, w, h) {
+                    self.screen.finish_ocr(OcrResult::Error(e));
                 }
             }
             Action::Share(p) => {
@@ -6416,6 +8807,10 @@ mod tests {
         s.paint(&mut buf, w, h);
         let top = s.bar_height();
         let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+        // La prueba usa el lápiz de verdad; desde que "escribir" (dedo o
+        // lápiz) depende del interruptor, hay que encenderlo para probar
+        // bolígrafo/subrayador/goma igual que antes.
+        s.finger_draw = true;
 
         // Bolígrafo con color HEX personalizado y grosor personalizado.
         assert!(s.set_active_hex("#FF6B00"));
@@ -6475,6 +8870,133 @@ mod tests {
         s2.open(&pdf, Box::new(|| {}));
         assert_eq!(inks(&s2), 2);
         s2.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interruptor_dedo_dibuja_permite_marcar_con_el_dedo_sin_lapiz() {
+        let dir = std::env::temp_dir().join(format!("cota-dedo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+
+        // Por omisión, el dedo sigue sin pintar (no rompe el desplazamiento normal).
+        assert!(!s.finger_draw);
+        s.set_ink(Ink::Pen);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 0, "con el interruptor apagado, el dedo no debe pintar");
+
+        // Activa el interruptor desde la barra flotante de herramientas (el mismo
+        // botón que toca el usuario en la pantalla).
+        let toggle_r = s.palette_buttons.iter().find(|(b, _)| *b == Button::ToggleFingerDraw).expect("interruptor de dedo").1;
+        let (tx, ty) = ((toggle_r[0] + toggle_r[2]) * 0.5, (toggle_r[1] + toggle_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, tx, ty);
+        s.touch(1, TouchPhase::Ended, tx, ty);
+        assert!(s.finger_draw);
+
+        // Ahora el mismo arrastre con el dedo sí pinta con el Lápiz.
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 1, "con el interruptor encendido, el dedo debe pintar con el Lápiz");
+
+        // Un segundo dedo (pellizco) cancela el trazo en curso en vez de pintarlo.
+        s.touch(8, TouchPhase::Started, 210.0, top + 705.0);
+        s.touch(9, TouchPhase::Started, 400.0, top + 705.0);
+        s.touch(8, TouchPhase::Cancelled, 210.0, top + 705.0);
+        s.touch(9, TouchPhase::Cancelled, 400.0, top + 705.0);
+        assert_eq!(inks(&s), 1, "pellizco con dos dedos no debe agregar un trazo");
+
+        // Persiste tras reabrir la biblioteca.
+        s.close();
+        let mut s2 = Screen::new(1.0);
+        s2.set_library(dir.clone());
+        assert!(s2.finger_draw, "el interruptor debe persistir");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn herramienta_forma_dibuja_rectangulo_ovalo_linea_y_flecha_con_el_dedo() {
+        let dir = std::env::temp_dir().join(format!("cota-forma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let count_sub = |s: &Screen, sub: &str| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == sub).count();
+
+        // Selecciona la herramienta Forma desde la barra flotante.
+        let tool_r = s.palette_buttons.iter().find(|(b, _)| *b == Button::Tool(Ink::Shape)).expect("botón de forma").1;
+        let (tx, ty) = ((tool_r[0] + tool_r[2]) * 0.5, (tool_r[1] + tool_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, tx, ty);
+        s.touch(1, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.ink, Ink::Shape);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Arrow, "por omisión dibuja flechas");
+
+        // Con el dedo (sin activar el interruptor «el dedo dibuja») ya se puede marcar.
+        assert!(!s.finger_draw);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Line"), 1, "la flecha se guarda como anotación Line con punta abierta");
+
+        // Toca otra vez el botón ya activo para ciclar: Arrow -> Rect.
+        s.touch(2, TouchPhase::Started, tx, ty);
+        s.touch(2, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Rect);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Square"), 1);
+
+        // Rect -> Ellipse.
+        s.touch(3, TouchPhase::Started, tx, ty);
+        s.touch(3, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Ellipse);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Circle"), 1);
+
+        // Ellipse -> Line.
+        s.touch(4, TouchPhase::Started, tx, ty);
+        s.touch(4, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Line);
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(count_sub(&s, "Line"), 2, "ya había 1 Line de la flecha; ahora hay 2");
+
+        // Line -> Arrow (vuelve al principio del ciclo).
+        s.touch(5, TouchPhase::Started, tx, ty);
+        s.touch(5, TouchPhase::Ended, tx, ty);
+        assert_eq!(s.shape_kind, visor_core::motor::annot::Shape::Arrow);
+
+        // Un arrastre demasiado corto no deja nada (igual que Cover).
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Ended, 201.0, top + 701.0);
+        assert_eq!(count_sub(&s, "Square") + count_sub(&s, "Circle") + count_sub(&s, "Line"), 4, "el arrastre mínimo no debe crear nada nuevo");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6545,7 +9067,7 @@ mod tests {
         let mut buf = vec![0u32; w * h];
         s.paint(&mut buf, w, h);
         // Tocar la fila: abrir.
-        let (_, row_r, _, q_r) = s.rows[0];
+        let (_, row_r, _, q_r, _) = s.rows[0];
         let y = (row_r[1] + row_r[3]) * 0.5;
         s.touch(1, TouchPhase::Started, row_r[0] + 80.0, y);
         let (a, _) = s.touch(1, TouchPhase::Ended, row_r[0] + 80.0, y);
@@ -6555,12 +9077,443 @@ mod tests {
         s.touch(1, TouchPhase::Started, qx, y);
         assert_eq!(s.touch(1, TouchPhase::Ended, qx, y).0, None);
         s.paint(&mut buf, w, h);
-        let (_, _, _, q_r2) = s.rows[0];
+        let (_, _, _, q_r2, _) = s.rows[0];
         let qx2 = (q_r2[0] + q_r2[2]) * 0.5;
         s.touch(1, TouchPhase::Started, qx2, y);
         std::thread::sleep(std::time::Duration::from_millis(350));
         let (a, _) = s.touch(1, TouchPhase::Ended, qx2, y);
         assert_eq!(a, Some(Action::Remove(dir.join("Planta baja.pdf"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_protegido_pide_contrasena_y_reintenta() {
+        let dir = std::env::temp_dir().join(format!("cota-pwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/aes_256_clave.pdf");
+        let pdf_path = dir.join("secreto.pdf");
+        std::fs::copy(&src, &pdf_path).unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+
+        // 1. Abrir sin contraseña: no debe mostrarse como error genérico, sino
+        // dejar pendiente la pregunta de contraseña.
+        s.open(&pdf_path, Box::new(|| {}));
+        assert!(s.is_asking_password());
+        assert!(s.viewer.is_none());
+
+        // 2. Contraseña incorrecta: sigue pidiéndola, y avisa que estuvo mal.
+        assert!(s.finish_password_input(PasswordResult::Submit("mala".into()), Box::new(|| {})));
+        assert!(s.is_asking_password());
+        assert!(s.viewer.is_none());
+        assert!(s.message.is_some(), "debe avisar que la contraseña no sirvió");
+
+        // 3. Contraseña correcta: abre el documento y deja de pedirla.
+        assert!(s.finish_password_input(PasswordResult::Submit("abc".into()), Box::new(|| {})));
+        assert!(!s.is_asking_password());
+        assert!(s.viewer.is_some(), "debió abrir el PDF con la contraseña correcta");
+
+        s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_protegido_cancelar_no_reintenta() {
+        let dir = std::env::temp_dir().join(format!("cota-pwd-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/aes_256_clave.pdf");
+        let pdf_path = dir.join("secreto.pdf");
+        std::fs::copy(&src, &pdf_path).unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert!(s.is_asking_password());
+        assert!(s.finish_password_input(PasswordResult::Cancel, Box::new(|| {})));
+        assert!(!s.is_asking_password());
+        assert!(s.viewer.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sumario_pdf_navega_entre_capitulos() {
+        let dir = std::env::temp_dir().join(format!("cota-toc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("con_sumario.pdf");
+
+        // PDF mínimo de 2 páginas con /Outlines: «Capítulo 1» (pág. 1, con un hijo
+        // «Sección 1.1») y «Capítulo 2» (pág. 2).
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offs = vec![0usize];
+        let mut add = |body: &[u8], out: &mut Vec<u8>| -> usize {
+            let id = offs.len();
+            offs.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+            id
+        };
+        add(b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>", &mut out);
+        add(b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] >>", &mut out);
+        add(b"<< /Type /Pages /Kids [1 0 R 2 0 R] /Count 2 >>", &mut out);
+        add(b"<< /Type /Outlines /First 5 0 R /Last 6 0 R /Count 2 >>", &mut out);
+        add(
+            b"<< /Title (Capitulo 1) /Parent 4 0 R /Next 6 0 R /First 7 0 R /Last 7 0 R /Count 1 /Dest [1 0 R /XYZ 0 750 0] >>",
+            &mut out,
+        );
+        add(b"<< /Title (Capitulo 2) /Parent 4 0 R /Prev 5 0 R /Dest [2 0 R /XYZ 0 750 0] >>", &mut out);
+        add(b"<< /Title (Seccion 1.1) /Parent 5 0 R /Dest [1 0 R /FitH 500] >>", &mut out);
+        add(b"<< /Type /Catalog /Pages 3 0 R /Outlines 4 0 R >>", &mut out);
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offs.len()).as_bytes());
+        for &o in &offs[1..] {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 8 0 R >>\nstartxref\n{xref}\n%%EOF\n", offs.len()).as_bytes());
+        std::fs::write(&pdf_path, &out).unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert!(s.viewer.is_some(), "el PDF con sumario debe abrir sin problemas");
+        assert!(s.viewer.as_ref().unwrap().has_outlines());
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let toc_r = s.buttons.iter().find(|(b, _)| *b == Button::PdfToc).expect("botón de sumario").1;
+        s.touch(1, TouchPhase::Started, (toc_r[0] + toc_r[2]) * 0.5, (toc_r[1] + toc_r[3]) * 0.5);
+        assert_eq!(s.popover, Some(Popover::PdfToc));
+
+        s.paint(&mut buf, w, h);
+        // Debe listar 3 filas (2 capítulos + 1 sección hija, sangrada) en orden.
+        assert_eq!(s.popover_hits.iter().filter(|(h, _)| matches!(h, PopHit::PdfGoto(_))).count(), 3);
+        // Orden del aplanado (profundidad primero): Capítulo 1 (0), Sección 1.1 (1,
+        // hija de Capítulo 1), Capítulo 2 (2).
+        let cap2_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::PdfGoto(2))
+            .expect("fila «Capítulo 2»")
+            .1;
+        s.touch(2, TouchPhase::Started, (cap2_r[0] + cap2_r[2]) * 0.5, (cap2_r[1] + cap2_r[3]) * 0.5);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 1, "debió saltar a la página 2");
+        assert_eq!(s.popover, None, "el sumario se cierra al tocar un elemento");
+
+        s.viewer = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tema_claro_se_activa_desde_el_menu_y_persiste() {
+        let dir = std::env::temp_dir().join(format!("cota-tema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        ui_tablet::set_light_theme(false);
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        assert!(!ui_tablet::is_light_theme(), "oscuro por defecto");
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        // Abre el menú ☰ y toca la fila «Tema claro».
+        assert!(s.button(Button::Menu).is_none());
+        s.paint(&mut buf, w, h);
+        let row = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::ToggleLightTheme)
+            .map(|h| h.1)
+            .expect("fila de tema claro en el menú");
+        let (rx, ry) = ((row[0] + row[2]) * 0.5, (row[1] + row[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, rx, ry);
+        s.touch(1, TouchPhase::Ended, rx, ry);
+        assert!(ui_tablet::is_light_theme(), "se activó al tocar la fila");
+
+        // Persiste: una Screen nueva sobre la misma biblioteca lo carga activado.
+        let mut s2 = Screen::new(1.0);
+        ui_tablet::set_light_theme(false); // simula reinicio de la app (variable global reseteada)
+        s2.set_library(dir.clone());
+        assert!(ui_tablet::is_light_theme(), "la preferencia persistida reactiva el tema claro");
+
+        // Lo apaga de nuevo y deja el estado global limpio para el resto de tests.
+        ui_tablet::set_light_theme(false);
+        s2.persist_prefs();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trabar_desenho_impide_marcar_con_el_dedo_y_con_el_lapiz() {
+        let dir = std::env::temp_dir().join(format!("cota-traba-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../motor/tests/fixtures/formulario.pdf");
+        let pdf = dir.join("plano.pdf");
+        std::fs::copy(&src, &pdf).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        s.open(&pdf, Box::new(|| {}));
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let top = s.bar_height();
+        let inks = |s: &Screen| s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "Ink").count();
+
+        // Activa el interruptor «el dedo dibuja» y selecciona el Lápiz: sin la
+        // traba, un arrastre con el dedo ya pintaría (lo confirmamos luego).
+        s.finger_draw = true;
+        s.set_ink(Ink::Pen);
+        assert!(!s.draw_locked);
+
+        // Activa «Trabar el dibujo» desde el menú ☰.
+        assert!(s.button(Button::Menu).is_none());
+        s.paint(&mut buf, w, h);
+        let row = s.popover_hits.iter().find(|(h, _)| *h == PopHit::ToggleDrawLocked).map(|h| h.1).expect("fila de trabar el dibujo");
+        let (rx, ry) = ((row[0] + row[2]) * 0.5, (row[1] + row[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, rx, ry);
+        s.touch(1, TouchPhase::Ended, rx, ry);
+        assert!(s.draw_locked, "se activó al tocar la fila");
+
+        // Con el dedo y Lápiz + «el dedo dibuja» ON: ya no pinta nada (antes sí pintaría).
+        s.touch(7, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(7, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(7, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 0, "trabado: el dedo no debe pintar aunque el interruptor esté activo");
+
+        // Con Cover (que normalmente siempre pinta con cualquier toque) tampoco.
+        s.set_ink(Ink::Cover);
+        s.touch(8, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(8, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(8, TouchPhase::Ended, 500.0, top + 760.0);
+        assert!(s.viewer.as_ref().unwrap().annotations(0).iter().all(|a| a.subtype != "Square"), "trabado: ni Cover debe pintar");
+
+        // El lápiz (S Pen) de verdad tampoco pinta: cae en el camino de desplazamiento.
+        s.set_ink(Ink::Pen);
+        let (r0, _) = s.pen(TouchPhase::Started, 300.0, top + 500.0, false);
+        assert!(r0.is_none());
+        s.pen(TouchPhase::Moved, 300.0, top + 650.0, false);
+        s.pen(TouchPhase::Ended, 300.0, top + 650.0, false);
+        assert_eq!(inks(&s), 0, "trabado: ni el lápiz real debe pintar");
+
+        // Al destrabar, todo vuelve a funcionar igual que antes.
+        s.draw_locked = false;
+        s.pen_until = 0.0; // simula que pasó el período de gracia tras usar el lápiz real arriba.
+        s.touch(9, TouchPhase::Started, 200.0, top + 700.0);
+        s.touch(9, TouchPhase::Moved, 500.0, top + 760.0);
+        s.touch(9, TouchPhase::Ended, 500.0, top + 760.0);
+        assert_eq!(inks(&s), 1, "destrabado: el dedo vuelve a pintar con el Lápiz");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn firma_reutilizable_se_dibuja_guarda_coloca_y_persiste() {
+        let dir = std::env::temp_dir().join(format!("cota-firma-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("contrato.pdf");
+        {
+            use visor_core::motor::object::{Dict, Object};
+            use visor_core::motor::writer::write_fresh;
+            let mut cat = Dict::new();
+            cat.insert(b"Type".to_vec(), Object::Name(b"Catalog".to_vec()));
+            cat.insert(b"Pages".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            let mut pages = Dict::new();
+            pages.insert(b"Type".to_vec(), Object::Name(b"Pages".to_vec()));
+            pages.insert(b"Kids".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(3, 0))]));
+            pages.insert(b"Count".to_vec(), Object::Int(1));
+            let mut pg = Dict::new();
+            pg.insert(b"Type".to_vec(), Object::Name(b"Page".to_vec()));
+            pg.insert(b"Parent".to_vec(), Object::Ref(ObjRef::new(2, 0)));
+            pg.insert(
+                b"MediaBox".to_vec(),
+                Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(595), Object::Int(842)]),
+            );
+            let bytes = write_fresh(&[Object::Dict(cat), Object::Dict(pages), Object::Dict(pg)], ObjRef::new(1, 0), None);
+            std::fs::write(&pdf_path, bytes).unwrap();
+        }
+
+        let (w, h) = (1000, 1400);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 0);
+
+        // 1. Abre el panel de firma y dibuja 2 trazos dentro del cuadro.
+        assert!(s.button(Button::Signature).is_none());
+        assert!(matches!(s.popover, Some(Popover::Signature)));
+        s.paint(&mut buf, w, h);
+        let pad = s.sig_pad_rect.expect("panel de dibujo de firma");
+        let (px, py) = (pad[0] + 20.0, pad[1] + 60.0);
+        s.touch(1, TouchPhase::Started, px, py);
+        s.touch(1, TouchPhase::Moved, px + 40.0, py - 20.0);
+        s.touch(1, TouchPhase::Ended, px + 40.0, py - 20.0);
+        s.touch(1, TouchPhase::Started, px + 10.0, py + 10.0);
+        s.touch(1, TouchPhase::Moved, px + 60.0, py + 10.0);
+        s.touch(1, TouchPhase::Ended, px + 60.0, py + 10.0);
+        assert_eq!(s.sig_capture.len(), 2, "2 trazos capturados en el panel");
+
+        // 2. Guardar la firma: queda normalizada y persistida en disco.
+        s.paint(&mut buf, w, h);
+        let save_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::SigSave)
+            .map(|h| h.1)
+            .expect("botón Guardar habilitado con trazos dibujados");
+        let (sx, sy) = ((save_r[0] + save_r[2]) * 0.5, (save_r[1] + save_r[3]) * 0.5);
+        s.touch(2, TouchPhase::Started, sx, sy);
+        s.touch(2, TouchPhase::Ended, sx, sy);
+        assert!(s.saved_signature.is_some());
+        assert!(dir.join(".cota_firma.txt").exists());
+
+        // 3. Colocar la firma guardada en la página actual: añade trazos reales.
+        s.paint(&mut buf, w, h);
+        let place_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::SigPlace)
+            .map(|h| h.1)
+            .expect("botón «Colocar en la página» visible con firma guardada");
+        let (plx, ply) = ((place_r[0] + place_r[2]) * 0.5, (place_r[1] + place_r[3]) * 0.5);
+        s.touch(3, TouchPhase::Started, plx, ply);
+        s.touch(3, TouchPhase::Ended, plx, ply);
+        assert!(s.popover.is_none(), "el panel se cierra al colocar");
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).len(), 2, "2 trazos de la firma insertados");
+
+        // 4. La firma sigue disponible al recargar la biblioteca desde cero.
+        s.viewer = None;
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        assert!(s2.saved_signature.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn estrella_de_favorito_fija_pdf_primero_y_persiste() {
+        let dir = std::env::temp_dir().join(format!("cota-fav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a_viejo.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("z_nuevo.pdf"), b"%PDF-1.4").unwrap();
+        // Fuerza orden por nombre distinto del de fecha para notar el cambio al fijar.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let f = std::fs::File::open(dir.join("z_nuevo.pdf")).unwrap();
+        f.set_modified(old).unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        // Sin favoritos: el más reciente (a_viejo.pdf, mtime real/ahora) va primero.
+        assert_eq!(s.entries()[0].name, "a_viejo");
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        // Toca la estrella de la 2ª tarjeta (z_nuevo) para fijarla como favorita.
+        let fav_r = s.rows[1].4.expect("estrella de favorito en tarjeta PDF");
+        let (fx, fy) = ((fav_r[0] + fav_r[2]) * 0.5, (fav_r[1] + fav_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, fx, fy);
+        s.touch(1, TouchPhase::Ended, fx, fy);
+        assert!(s.is_favorite(&dir.join("z_nuevo.pdf")));
+        assert_eq!(s.entries()[0].name, "z_nuevo", "favorito debe ir primero aunque sea más viejo");
+
+        // Persiste tras recargar la biblioteca desde cero.
+        let mut s2 = Screen::new(1.0);
+        s2.set_library(dir.clone());
+        assert!(s2.is_favorite(&dir.join("z_nuevo.pdf")));
+        assert_eq!(s2.entries()[0].name, "z_nuevo");
+
+        // Tocar la estrella otra vez lo quita.
+        s2.paint(&mut buf, w, h);
+        let fav_r2 = s2.rows[0].4.expect("estrella en la tarjeta ahora fijada");
+        let (fx2, fy2) = ((fav_r2[0] + fav_r2[2]) * 0.5, (fav_r2[1] + fav_r2[3]) * 0.5);
+        s2.touch(2, TouchPhase::Started, fx2, fy2);
+        s2.touch(2, TouchPhase::Ended, fx2, fy2);
+        assert!(!s2.is_favorite(&dir.join("z_nuevo.pdf")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn busqueda_de_biblioteca_encuentra_en_subcarpetas() {
+        let dir = std::env::temp_dir().join(format!("cota-search-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join("Matemáticas")).unwrap();
+        std::fs::create_dir_all(dir.join("Historia")).unwrap();
+        std::fs::write(dir.join("Matemáticas").join("Cálculo avanzado.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("Historia").join("Revolución francesa.pdf"), b"%PDF-1.4").unwrap();
+        std::fs::write(dir.join("notas sueltas.pdf"), b"%PDF-1.4").unwrap();
+
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        assert_eq!(s.entries().len(), 3, "2 carpetas + 1 PDF en la raíz");
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+        let search_r = s.buttons.iter().find(|(b, _)| *b == Button::LibrarySearch).expect("botón de buscar").1;
+        s.touch(1, TouchPhase::Started, (search_r[0] + search_r[2]) * 0.5, (search_r[1] + search_r[3]) * 0.5);
+        assert!(s.is_searching_library_input());
+
+        // Busca «cálculo»: debe encontrar el PDF en Matemáticas, sin importar la carpeta.
+        assert!(s.finish_library_search_input(SearchResult::Query("cálculo".into())));
+        assert_eq!(s.entries().len(), 1);
+        assert_eq!(s.entries()[0].name, "Cálculo avanzado");
+        assert_eq!(s.library_search_query(), Some("cálculo"));
+
+        // Limpiar la búsqueda vuelve a la navegación normal de la carpeta actual.
+        s.clear_library_search();
+        assert_eq!(s.entries().len(), 3);
+        assert_eq!(s.library_search_query(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn boton_fab_mas_abre_menu_y_dispara_importar() {
+        let dir = std::env::temp_dir().join(format!("cota-fab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Screen::new(1.0);
+        s.set_library(dir.clone());
+        let (w, h) = (800, 1280);
+        let mut buf = vec![0u32; w * h];
+        s.paint(&mut buf, w, h);
+
+        // El «+» vive abajo del todo, lejos de la barra superior: antes se perdía
+        // porque el toque solo miraba `self.buttons` dentro de la barra.
+        let fab_r = s.buttons.iter().find(|(b, _)| *b == Button::Add).expect("botón +").1;
+        assert!(fab_r[1] > s.bar_height(), "el FAB debe estar fuera de la barra para que esta prueba valga algo");
+        let (fx, fy) = ((fab_r[0] + fab_r[2]) * 0.5, (fab_r[1] + fab_r[3]) * 0.5);
+        let (a0, redraw0) = s.touch(1, TouchPhase::Started, fx, fy);
+        s.touch(1, TouchPhase::Ended, fx, fy);
+        assert_eq!(a0, None);
+        assert!(redraw0);
+        assert_eq!(s.popover, Some(Popover::Add));
+
+        // El menú debe listar las 3 acciones y disparar Import() al tocar «Importar archivo».
+        s.paint(&mut buf, w, h);
+        let imp_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::QuickButton(Button::Import))
+            .expect("fila «Importar archivo»")
+            .1;
+        let (ix, iy) = ((imp_r[0] + imp_r[2]) * 0.5, (imp_r[1] + imp_r[3]) * 0.5);
+        let (a1, _) = s.touch(2, TouchPhase::Started, ix, iy);
+        assert_eq!(a1, Some(Action::Import(dir.clone())));
+        assert_eq!(s.popover, None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6600,7 +9553,7 @@ mod tests {
             s.set_library(dir.clone());
             s.open(&pdf_path, Box::new(|| {}));
             s.paint(&mut buf, w, h);
-
+            s.finger_draw = true; // la prueba dibuja con el lápiz real.
             // Personalizar color HEX y grosor del bolígrafo y del borrador.
             assert!(s.set_active_hex("#FF6B00"));
             s.set_active_width(6.4);
@@ -6689,7 +9642,7 @@ mod tests {
 
         // En biblioteca: la franja superior se pinta del fondo de barra y los botones quedan debajo.
         s.paint(&mut buf, w, h);
-        assert_eq!(buf[10 * w + 40], TOP_BAR_BG);
+        assert_eq!(buf[10 * w + 40], TOP_BAR_BG());
         assert!(!s.buttons.is_empty());
         for (_, r) in &s.buttons {
             assert!(r[1] >= 64.0, "botón de biblioteca solapado con barra de estado: {r:?}");
@@ -6698,7 +9651,7 @@ mod tests {
         // En documento: los botones de navegación y herramientas también quedan bajo la barra de estado.
         s.open(&pdf_path, Box::new(|| {}));
         s.paint(&mut buf, w, h);
-        assert_eq!(buf[10 * w + 40], TOP_BAR_BG);
+        assert_eq!(buf[10 * w + 40], TOP_BAR_BG());
         for (_, r) in &s.buttons {
             assert!(r[1] >= 64.0, "botón de documento solapado con barra de estado: {r:?}");
         }
@@ -7176,6 +10129,7 @@ mod tests {
             s.set_library(dir.clone());
             s.open(&pdf_path, Box::new(|| {}));
             s.paint(&mut buf, w, h);
+            s.finger_draw = true; // la prueba dibuja con el lápiz real.
 
             let top = s.bar_height();
             // Trazo 1 -> lanzar autoguardado en segundo plano.
@@ -7240,6 +10194,7 @@ mod tests {
 
         let top = s.bar_height();
         let y = top + 360.0;
+        s.finger_draw = true; // la prueba dibuja con el lápiz real.
 
         // 1. Bolígrafo: Started pinta fotograma completo; Moved usa camino rápido O(1) con caja sucia pequeña.
         s.set_ink(Ink::Pen);
@@ -7685,12 +10640,16 @@ mod tests {
         s.set_library(dir.clone());
         s.paint(&mut buf, w, h);
 
-        // 1. Pulsar «+ Carpeta» emite Action::CreateFolder y crear «Matemáticas».
+        // 1. Pulsar «+» y luego «Nueva carpeta» emite Action::CreateFolder y crea «Matemáticas».
+        let fab_r = s.buttons.iter().find(|(b, _)| *b == Button::Add).expect("botón +").1;
+        s.touch(1, TouchPhase::Started, (fab_r[0] + fab_r[2]) * 0.5, (fab_r[1] + fab_r[3]) * 0.5);
+        assert_eq!(s.popover, Some(Popover::Add));
+        s.paint(&mut buf, w, h);
         let nf_r = s
-            .buttons
+            .popover_hits
             .iter()
-            .find(|(b, _)| *b == Button::NewFolder)
-            .expect("botón + Carpeta")
+            .find(|(h, _)| *h == PopHit::QuickButton(Button::NewFolder))
+            .expect("fila «Nueva carpeta» en el menú del +")
             .1;
         let (act, _) = s.touch(1, TouchPhase::Started, (nf_r[0] + nf_r[2]) * 0.5, (nf_r[1] + nf_r[3]) * 0.5);
         assert_eq!(act, Some(Action::CreateFolder));
@@ -7726,7 +10685,7 @@ mod tests {
         assert_eq!(s.entries().len(), 1);
         assert_eq!(s.entries()[0].item_count, 1);
 
-        // 3. Tocar la carpeta entra dentro; «+ Importar» apunta a la carpeta actual; Atrás sube.
+        // 3. Tocar la carpeta entra dentro; el «+ → Importar archivo» apunta a la carpeta actual; Atrás sube.
         s.paint(&mut buf, w, h);
         let folder_r = s.rows[0].1;
         let (fx, fy) = (folder_r[0] + 60.0, (folder_r[1] + folder_r[3]) * 0.5);
@@ -7737,7 +10696,10 @@ mod tests {
         assert_eq!(s.entries()[0].name, "tema1");
 
         s.paint(&mut buf, w, h);
-        let imp_r = s.buttons.iter().find(|(b, _)| *b == Button::Import).unwrap().1;
+        let fab_r2 = s.buttons.iter().find(|(b, _)| *b == Button::Add).unwrap().1;
+        s.touch(5, TouchPhase::Started, (fab_r2[0] + fab_r2[2]) * 0.5, (fab_r2[1] + fab_r2[3]) * 0.5);
+        s.paint(&mut buf, w, h);
+        let imp_r = s.popover_hits.iter().find(|(h, _)| *h == PopHit::QuickButton(Button::Import)).unwrap().1;
         let (act_imp, _) = s.touch(5, TouchPhase::Started, (imp_r[0] + imp_r[2]) * 0.5, (imp_r[1] + imp_r[3]) * 0.5);
         assert_eq!(act_imp, Some(Action::Import(dir.join("Matemáticas"))));
 
@@ -7898,6 +10860,400 @@ mod tests {
         let mut s2 = Screen::new(2.0);
         s2.set_library(dir.clone());
         assert!(s2.horizontal_swipe(), "horizontal_swipe preference should persist");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_continuo_vertical_cruza_paginas_sin_saltos() {
+        let dir = std::env::temp_dir().join(format!("cota_vscroll_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("multi.pdf");
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+            0000000127 00000 n \n0000000202 00000 n \n0000000277 00000 n \n\
+            trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n352\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (900, 1200);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        s.paint(&mut buf, w, h);
+        // Modo por defecto: scroll vertical continuo (NO paginado por toques horizontales).
+        assert!(!s.horizontal_swipe());
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+
+        // Arrastre vertical largo hacia arriba (lejos de la paleta de colores del
+        // borde superior): sin soltar ni «pasar de página», el contenido se
+        // desplaza en continuo y cruza a la página 2 (índice 1).
+        let bar = s.bar_height();
+        s.touch(1, TouchPhase::Started, 450.0, bar + 1150.0);
+        s.touch(1, TouchPhase::Moved, 450.0, bar + 50.0);
+        s.touch(1, TouchPhase::Ended, 450.0, bar + 50.0);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 1, "el arrastre continuo debe cruzar a la página 2");
+
+        // Arrastre en sentido contrario (empieza bien dentro del contenido, no
+        // sobre la paleta): vuelve a la página 1 (índice 0), de forma continua.
+        s.touch(2, TouchPhase::Started, 450.0, bar + 300.0);
+        s.touch(2, TouchPhase::Moved, 450.0, bar + 1400.0);
+        s.touch(2, TouchPhase::Ended, 450.0, bar + 1400.0);
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0, "el arrastre en sentido contrario debe volver a la página 1");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marcador_manual_de_pagina_persiste_y_se_puede_quitar() {
+        let dir = std::env::temp_dir().join(format!("cota_marcador_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("multi.pdf");
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+            0000000127 00000 n \n0000000202 00000 n \n0000000277 00000 n \n\
+            trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n352\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1400, 1800);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s.viewer.as_ref().unwrap().current_page(), 0);
+        assert!(s.current_bookmarks().is_empty());
+
+        // Marca la página 1 (índice 0) tocando el botón de la barra.
+        s.paint(&mut buf, w, h);
+        let bm_r = s.buttons.iter().find(|(b, _)| *b == Button::Bookmark).expect("botón de marcador").1;
+        let (bx, by) = ((bm_r[0] + bm_r[2]) * 0.5, (bm_r[1] + bm_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, bx, by);
+        s.touch(1, TouchPhase::Ended, bx, by);
+        assert!(s.is_page_bookmarked(0));
+        assert_eq!(s.current_bookmarks(), vec![0]);
+
+        // Salta a la página 2 (índice 1) y márcala también.
+        s.viewer.as_mut().unwrap().goto_page(1);
+        s.paint(&mut buf, w, h);
+        let bm_r2 = s.buttons.iter().find(|(b, _)| *b == Button::Bookmark).expect("botón de marcador").1;
+        let (bx2, by2) = ((bm_r2[0] + bm_r2[2]) * 0.5, (bm_r2[1] + bm_r2[3]) * 0.5);
+        s.touch(2, TouchPhase::Started, bx2, by2);
+        s.touch(2, TouchPhase::Ended, bx2, by2);
+        assert!(s.is_page_bookmarked(1));
+        assert_eq!(s.current_bookmarks(), vec![0, 1]);
+
+        // Persiste tras recargar la biblioteca y reabrir el mismo PDF desde cero.
+        s.viewer = None;
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        s2.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s2.current_bookmarks(), vec![0, 1]);
+
+        // Quitar el marcador de la página actual (0) lo elimina y persiste.
+        s2.paint(&mut buf, w, h);
+        let bm_r3 = s2.buttons.iter().find(|(b, _)| *b == Button::Bookmark).expect("botón de marcador").1;
+        let (bx3, by3) = ((bm_r3[0] + bm_r3[2]) * 0.5, (bm_r3[1] + bm_r3[3]) * 0.5);
+        s2.touch(3, TouchPhase::Started, bx3, by3);
+        s2.touch(3, TouchPhase::Ended, bx3, by3);
+        assert!(!s2.is_page_bookmarked(0));
+        assert_eq!(s2.current_bookmarks(), vec![1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn carimbo_prestablecido_inserta_texto_coloreado_en_la_pagina() {
+        let dir = std::env::temp_dir().join(format!("cota_carimbo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("contrato.pdf");
+        let pdf = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] >>\nendobj\n\
+            xref\n0 4\n0000000000 65535 f\r\n0000000009 00000 n\r\n0000000058 00000 n\r\n0000000115 00000 n\r\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n182\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1400, 1800);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+        assert_eq!(s.viewer.as_ref().unwrap().annotations(0).iter().filter(|a| a.subtype == "FreeText").count(), 0);
+
+        // Abre el panel de carimbos y aplica «Aprobado» (índice 0).
+        s.paint(&mut buf, w, h);
+        let stamp_btn = s.buttons.iter().find(|(b, _)| *b == Button::Stamp).expect("botón de carimbos").1;
+        s.touch(1, TouchPhase::Started, (stamp_btn[0] + stamp_btn[2]) * 0.5, (stamp_btn[1] + stamp_btn[3]) * 0.5);
+        s.touch(1, TouchPhase::Ended, (stamp_btn[0] + stamp_btn[2]) * 0.5, (stamp_btn[1] + stamp_btn[3]) * 0.5);
+        assert!(matches!(s.popover, Some(Popover::Stamps)));
+
+        s.paint(&mut buf, w, h);
+        let approved_r = s
+            .popover_hits
+            .iter()
+            .find(|(h, _)| *h == PopHit::ApplyStamp(0))
+            .map(|h| h.1)
+            .expect("fila «Aprobado»");
+        let (ax, ay) = ((approved_r[0] + approved_r[2]) * 0.5, (approved_r[1] + approved_r[3]) * 0.5);
+        s.touch(2, TouchPhase::Started, ax, ay);
+        s.touch(2, TouchPhase::Ended, ax, ay);
+        assert!(s.popover.is_none(), "el panel se cierra al aplicar el carimbo");
+
+        let texts = s.viewer.as_ref().unwrap().annotations(0);
+        let stamp = texts.iter().find(|a| a.subtype == "FreeText").expect("carimbo insertado como texto");
+        assert!(stamp.contents.to_uppercase().contains("APROBADO") || stamp.contents.to_uppercase().contains("APPROVED"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pin_de_la_app_se_crea_bloquea_y_desbloquea_y_persiste() {
+        let dir = std::env::temp_dir().join(format!("cota_pin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (1400, 1800);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        assert!(!s.has_app_pin());
+        assert!(!s.is_app_locked());
+
+        // Abre el menú y activa el interruptor de PIN -> arranca el flujo de creación.
+        s.paint(&mut buf, w, h);
+        assert!(s.button(Button::Menu).is_none());
+        s.paint(&mut buf, w, h);
+        let pin_r = s.popover_hits.iter().find(|(h, _)| *h == PopHit::ToggleAppPin).expect("fila de PIN").1;
+        let (act, _) = s.touch(1, TouchPhase::Started, (pin_r[0] + pin_r[2]) * 0.5, (pin_r[1] + pin_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Ended, (pin_r[0] + pin_r[2]) * 0.5, (pin_r[1] + pin_r[3]) * 0.5);
+        assert!(matches!(act, Some(Action::AskPin(_))));
+        assert!(s.is_asking_pin());
+
+        // Primer PIN (4 dígitos) -> pide confirmación.
+        let confirm_title = s.finish_pin_input(PinResult::Submit("1234".into()));
+        assert!(confirm_title.is_some(), "debe pedir confirmación");
+        assert!(s.is_asking_pin());
+
+        // Confirmación correcta -> PIN creado y guardado.
+        let done = s.finish_pin_input(PinResult::Submit("1234".into()));
+        assert!(done.is_none());
+        assert!(!s.is_asking_pin());
+        assert!(s.has_app_pin());
+
+        // Al reabrir la biblioteca desde cero, la app aparece bloqueada.
+        let mut s2 = Screen::new(2.0);
+        s2.set_library(dir.clone());
+        assert!(s2.has_app_pin());
+        assert!(s2.is_app_locked());
+
+        // PIN incorrecto: sigue bloqueada y pide reintentar.
+        let title = s2.start_unlock();
+        assert!(!title.is_empty());
+        let retry = s2.finish_pin_input(PinResult::Submit("0000".into()));
+        assert!(retry.is_some(), "PIN incorrecto debe reintentar");
+        assert!(s2.is_app_locked());
+
+        // PIN correcto: desbloquea.
+        let _ = s2.finish_pin_input(PinResult::Submit("1234".into()));
+        assert!(!s2.is_app_locked());
+
+        // Quitar el PIN lo borra y persiste.
+        s2.clear_app_pin();
+        assert!(!s2.has_app_pin());
+        let mut s3 = Screen::new(2.0);
+        s3.set_library(dir.clone());
+        assert!(!s3.has_app_pin());
+        assert!(!s3.is_app_locked());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fusionar_pdfs_seleccionados_combina_todas_las_paginas() {
+        let dir = std::env::temp_dir().join(format!("cota_fusion_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let one_page = |n: u32| -> Vec<u8> {
+            format!(
+                "%PDF-1.7\n\
+                1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+                2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+                3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} 600] >>\nendobj\n\
+                trailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n",
+                300 + n
+            )
+            .into_bytes()
+        };
+        let pdf_a = dir.join("a.pdf");
+        let pdf_b = dir.join("b.pdf");
+        std::fs::write(&pdf_a, one_page(1)).unwrap();
+        std::fs::write(&pdf_b, one_page(2)).unwrap();
+
+        let (w, h) = (1400, 1800);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+
+        // Activa el modo de selección desde el encabezado de la biblioteca.
+        s.paint(&mut buf, w, h);
+        let merge_btn = s.buttons.iter().find(|(b, _)| *b == Button::MergeMode).expect("botón de selección").1;
+        s.touch(1, TouchPhase::Started, (merge_btn[0] + merge_btn[2]) * 0.5, (merge_btn[1] + merge_btn[3]) * 0.5);
+        s.touch(1, TouchPhase::Ended, (merge_btn[0] + merge_btn[2]) * 0.5, (merge_btn[1] + merge_btn[3]) * 0.5);
+        assert!(s.merge_mode);
+
+        // Selecciona las dos tarjetas tocando su insignia (ahora una casilla).
+        s.paint(&mut buf, w, h);
+        for row in s.rows.clone() {
+            let (idx, row_r, _, _, badge) = row;
+            if let Some(b) = badge {
+                let y = (row_r[1] + row_r[3]) * 0.5;
+                let (bx, by) = ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5);
+                let _ = y;
+                s.touch(10 + idx as u64, TouchPhase::Started, bx, by);
+                s.touch(10 + idx as u64, TouchPhase::Ended, bx, by);
+            }
+        }
+        assert_eq!(s.merge_selection.len(), 2);
+
+        // Toca el botón flotante «Fusionar» y confirma el resultado.
+        s.paint(&mut buf, w, h);
+        let go = s.buttons.iter().find(|(b, _)| *b == Button::MergeGo).expect("botón de fusionar").1;
+        s.touch(1, TouchPhase::Started, (go[0] + go[2]) * 0.5, (go[1] + go[3]) * 0.5);
+        s.touch(1, TouchPhase::Ended, (go[0] + go[2]) * 0.5, (go[1] + go[3]) * 0.5);
+        assert!(!s.merge_mode, "debe salir del modo de selección");
+        assert!(s.message.is_some(), "debe mostrar un mensaje de resultado");
+
+        let merged_path = dir.join("Fusionado.pdf");
+        assert!(merged_path.exists(), "debe crear Fusionado.pdf");
+        let merged_bytes = std::fs::read(&merged_path).unwrap();
+        let doc = visor_core::motor::document::Document::from_bytes(merged_bytes).unwrap();
+        assert_eq!(doc.page_count(), 2, "debe combinar las páginas de los dos PDF");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extraer_paginas_marcadas_crea_un_pdf_nuevo_con_esas_paginas() {
+        let dir = std::env::temp_dir().join(format!("cota_extraer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("multi.pdf");
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            5 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            xref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n\
+            0000000127 00000 n \n0000000202 00000 n \n0000000277 00000 n \n\
+            trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n352\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let (w, h) = (1400, 1800);
+        let mut buf = vec![0u32; w * h];
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+
+        // Marca las páginas 1 y 3 (índices 0 y 2).
+        s.paint(&mut buf, w, h);
+        let bm_r = s.buttons.iter().find(|(b, _)| *b == Button::Bookmark).expect("marcador").1;
+        let (bx, by) = ((bm_r[0] + bm_r[2]) * 0.5, (bm_r[1] + bm_r[3]) * 0.5);
+        s.touch(1, TouchPhase::Started, bx, by);
+        s.touch(1, TouchPhase::Ended, bx, by);
+        s.viewer.as_mut().unwrap().goto_page(2);
+        s.paint(&mut buf, w, h);
+        let bm_r2 = s.buttons.iter().find(|(b, _)| *b == Button::Bookmark).expect("marcador").1;
+        let (bx2, by2) = ((bm_r2[0] + bm_r2[2]) * 0.5, (bm_r2[1] + bm_r2[3]) * 0.5);
+        s.touch(2, TouchPhase::Started, bx2, by2);
+        s.touch(2, TouchPhase::Ended, bx2, by2);
+        assert_eq!(s.current_bookmarks(), vec![0, 2]);
+
+        // Toca el botón de extraer (icono de compartir, junto al de marcador).
+        s.paint(&mut buf, w, h);
+        let ex_r = s.buttons.iter().find(|(b, _)| *b == Button::ExtractBookmarks).expect("botón de extraer").1;
+        s.touch(3, TouchPhase::Started, (ex_r[0] + ex_r[2]) * 0.5, (ex_r[1] + ex_r[3]) * 0.5);
+        s.touch(3, TouchPhase::Ended, (ex_r[0] + ex_r[2]) * 0.5, (ex_r[1] + ex_r[3]) * 0.5);
+        assert!(s.message.is_some());
+
+        let out_path = dir.join("multi (extracted).pdf");
+        assert!(out_path.exists(), "debe crear el PDF extraído");
+        let out_bytes = std::fs::read(&out_path).unwrap();
+        let doc = visor_core::motor::document::Document::from_bytes(out_bytes).unwrap();
+        assert_eq!(doc.page_count(), 2, "debe tener solo las 2 páginas marcadas");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ocr_de_la_pagina_actual_reconoce_texto_y_guarda_el_txt() {
+        let dir = std::env::temp_dir().join(format!("cota_ocr_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("recibo.pdf");
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+            2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+            3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] >>\nendobj\n\
+            trailer\n<< /Size 4 /Root 1 0 R >>\n%%EOF\n";
+        std::fs::write(&pdf_path, pdf).unwrap();
+
+        let mut s = Screen::new(2.0);
+        s.set_library(dir.clone());
+        s.open(&pdf_path, Box::new(|| {}));
+
+        // Arranca el OCR desde el botón: debe renderizar la página y marcar «ocupado».
+        let act = s.button(Button::Ocr);
+        let Some(Action::RunOcr { w, h, rgba }) = act else {
+            panic!("se esperaba Action::RunOcr, llegó {act:?}");
+        };
+        assert!(w > 0 && h > 0);
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert!(s.is_ocr_busy());
+
+        // Un segundo toque mientras está ocupado no arranca otro OCR.
+        assert_eq!(s.button(Button::Ocr), None);
+
+        // Resultado con texto: se guarda en un .txt junto al PDF.
+        s.finish_ocr(OcrResult::Done("Total: 42,00\nGracias por su compra".into()));
+        assert!(!s.is_ocr_busy());
+        assert!(s.message.is_some());
+        let out = dir.join("recibo (OCR p1).txt");
+        assert!(out.exists(), "debe crear el .txt con el texto reconocido");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "Total: 42,00\nGracias por su compra");
+
+        // Resultado vacío: avisa pero no crea un segundo archivo.
+        let act2 = s.button(Button::Ocr).expect("debe poder reintentar");
+        assert!(matches!(act2, Action::RunOcr { .. }));
+        s.finish_ocr(OcrResult::Done("   ".into()));
+        assert!(!s.is_ocr_busy());
+        let siblings: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("OCR"))
+            .collect();
+        assert_eq!(siblings.len(), 1, "texto vacío no debe crear otro .txt");
+
+        // Resultado con error: avisa con el mensaje del error.
+        let act3 = s.button(Button::Ocr).expect("debe poder reintentar");
+        assert!(matches!(act3, Action::RunOcr { .. }));
+        s.finish_ocr(OcrResult::Error("ML Kit no disponible".into()));
+        assert!(!s.is_ocr_busy());
+        assert_eq!(s.message.as_deref(), Some("ML Kit no disponible"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

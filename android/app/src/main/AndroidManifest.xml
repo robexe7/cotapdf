@@ -1,5 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Para leer/escribir el PDF original en su carpeta real (Descargas, tarjeta SD...)
+         en vez de duplicarlo dentro de la app. Solo se usa si el usuario la concede
+         manualmente (no se pide nada si no la tiene; se sigue copiando como antes). -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage" />
 
     <application
         android:label="Cota PDF"
