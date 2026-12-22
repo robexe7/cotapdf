@@ -759,22 +759,22 @@ fn main() -> ExitCode {
         }
     };
     match (a(1), a(2), a(3), a(4)) {
-        (Some("paginas"), Some(f), Some(spec), Some(out)) => return run(pages_cmd(f, spec, out)),
-        (Some("extraer"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
-        (Some("unir"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
-        (Some("campos"), Some(f), _, _) => return run(fields_cmd(f)),
-        (Some("anotaciones"), Some(f), _, _) => return run(annots_cmd(f)),
-        (Some("escala"), Some(f), _, _) => return run(scale_cmd(f)),
-        (Some("rellenar"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
+        (Some("paginas" | "pages"), Some(f), Some(spec), Some(out)) => return run(pages_cmd(f, spec, out)),
+        (Some("extraer" | "extract"), Some(f), Some(spec), Some(out)) => return run(extract_cmd(f, spec, out)),
+        (Some("unir" | "merge"), Some(x), Some(y), Some(out)) => return run(merge_cmd(x, y, out)),
+        (Some("campos" | "fields"), Some(f), _, _) => return run(fields_cmd(f)),
+        (Some("anotaciones" | "annotations"), Some(f), _, _) => return run(annots_cmd(f)),
+        (Some("escala" | "scale"), Some(f), _, _) => return run(scale_cmd(f)),
+        (Some("rellenar" | "fill"), Some(f), Some(out), _) => return run(fill_cmd(f, out, &args[4..])),
         _ => {}
     }
-    if let (Some(cmd @ ("medir" | "area")), Some(f), Some(out), Some(n)) = (a(1), a(2), a(3), a(4)) {
+    if let (Some(cmd @ ("medir" | "area" | "measure")), Some(f), Some(out), Some(n)) = (a(1), a(2), a(3), a(4)) {
         return run(measure_cmd(f, out, n, cmd == "area", &args[5..]));
     }
-    if let (Some("anotar"), Some(f), Some(out), Some(n), Some(k)) = (a(1), a(2), a(3), a(4), a(5)) {
+    if let (Some("anotar" | "annotate"), Some(f), Some(out), Some(n), Some(k)) = (a(1), a(2), a(3), a(4), a(5)) {
         return run(annotate_cmd(f, out, n, k, &args[6..]));
     }
-    if let (Some("resaltar"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {
+    if let (Some("resaltar" | "highlight"), Some(f), Some(n), Some(w), Some(out)) = (a(1), a(2), a(3), a(4), a(5)) {
         return match highlight_cmd(f, n, w, out) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -783,7 +783,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let (Some("editar"), Some(f), Some(n), Some(old), Some(new), Some(out)) =
+    if let (Some("editar" | "edit"), Some(f), Some(n), Some(old), Some(new), Some(out)) =
         (a(1), a(2), a(3), a(4), a(5), a(6))
     {
         return match edit_cmd(f, n, old, new, out) {
@@ -799,10 +799,10 @@ fn main() -> ExitCode {
         (Some("page"), Some(f), Some(n)) => page(f, n),
         (Some("obj"), Some(f), Some(n)) => obj(f, n),
         (Some("bench"), Some(f), _) => bench(f),
-        (Some("capas"), Some(f), _) => layers(f),
-        (Some("texto"), Some(f), Some(n)) => text_cmd(f, n),
-        (Some("buscar"), Some(f), Some(q)) => search_cmd(f, q),
-        (Some("reescribir"), Some(f), Some(o)) => rewrite_cmd(f, o),
+        (Some("capas" | "layers"), Some(f), _) => layers(f),
+        (Some("texto" | "text"), Some(f), Some(n)) => text_cmd(f, n),
+        (Some("buscar" | "search"), Some(f), Some(q)) => search_cmd(f, q),
+        (Some("reescribir" | "rewrite"), Some(f), Some(o)) => rewrite_cmd(f, o),
         _ => return usage(),
     };
     match r {
