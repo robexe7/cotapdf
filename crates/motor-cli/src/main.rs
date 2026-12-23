@@ -771,6 +771,9 @@ fn main() -> ExitCode {
     if let (Some(cmd @ ("medir" | "area")), Some(f), Some(out), Some(n)) = (a(1), a(2), a(3), a(4)) {
         return run(measure_cmd(f, out, n, cmd == "area", &args[5..]));
     }
+    if let (Some("exportar-md" | "export-md"), Some(f), out) = (a(1), a(2), a(3)) {
+        return run(export_md_cmd(f, out));
+    }
     if let (Some("anotar"), Some(f), Some(out), Some(n), Some(k)) = (a(1), a(2), a(3), a(4), a(5)) {
         return run(annotate_cmd(f, out, n, k, &args[6..]));
     }
@@ -812,4 +815,87 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Exporta las anotaciones a Markdown: el texto bajo cada marca y las notas.
+/// Uso: motor exportar-md <fichero.pdf> [salida.md]  (sin salida, escribe por stdout)
+fn export_md_cmd(path: &str, out: Option<&str>) -> Result<(), String> {
+    let t0 = Instant::now();
+    let (doc, _) = open(path)?;
+    let mut md = format!("# Anotaciones: {path}\n");
+    let mut total = 0usize;
+    for p in 0..doc.page_count() {
+        let page = doc.page(p).map_err(|e| e.to_string())?;
+        let text = render::extract_text(&doc, &page).map_err(|e| e.to_string())?;
+        let mut bloques: Vec<String> = Vec::new();
+        for a in motor::annot::list(&doc, p).map_err(|e| e.to_string())? {
+            if a.hidden {
+                continue;
+            }
+            // caracteres cuya caja solapa el rectángulo de la anotación
+            let sel: Vec<usize> = text
+                .chars
+                .iter()
+                .enumerate()
+                .filter(|(_, ch)| {
+                    let (mut x0, mut y0) = (f32::MAX, f32::MAX);
+                    let (mut x1, mut y1) = (f32::MIN, f32::MIN);
+                    for q in ch.quad.iter() {
+                        x0 = x0.min(q.x);
+                        y0 = y0.min(q.y);
+                        x1 = x1.max(q.x);
+                        y1 = y1.max(q.y);
+                    }
+                    (x1 as f64) > a.rect[0]
+                        && (x0 as f64) < a.rect[2]
+                        && (y1 as f64) > a.rect[1]
+                        && (y0 as f64) < a.rect[3]
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if sel.is_empty() {
+                if !a.contents.is_empty() {
+                    bloques.push(format!("- **{}**: {}", a.subtype, a.contents));
+                }
+                continue;
+            }
+            // reconstruye el texto línea a línea (el motor ya calcula `line` por carácter)
+            let mut grupos: Vec<(u32, String)> = Vec::new();
+            for &i in &sel {
+                let ch = &text.chars[i];
+                if let Some((l, s)) = grupos.last_mut() {
+                    if *l == ch.line {
+                        s.push(ch.c);
+                        continue;
+                    }
+                }
+                grupos.push((ch.line, ch.c.to_string()));
+            }
+            let cita: Vec<String> = grupos
+                .iter()
+                .map(|(_, s)| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let cita = cita.join(" ");
+            if !cita.is_empty() {
+                bloques.push(format!("- **{}**: \"{}\"", a.subtype, cita));
+            } else if !a.contents.is_empty() {
+                bloques.push(format!("- **{}**: {}", a.subtype, a.contents));
+            }
+        }
+        if !bloques.is_empty() {
+            total += bloques.len();
+            md.push_str(&format!("\n## Page {}\n\n", p + 1));
+            md.push_str(&bloques.join("\n"));
+            md.push('\n');
+        }
+    }
+    if let Some(o) = out {
+        std::fs::write(o, md).map_err(|e| format!("no se pudo escribir {o}: {e}"))?;
+        println!("{total} anotaciones → {o} ({:.2?})", t0.elapsed());
+    } else {
+        print!("{md}");
+        eprintln!("{total} anotaciones ({:.2?})", t0.elapsed());
+    }
+    Ok(())
 }
